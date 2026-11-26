@@ -81,8 +81,7 @@ impl App {
                 if self.info.settings.provider != settings.provider
                     || self.info.settings.model != settings.model
                 {
-                    self.info.preferences.effective.service_tier =
-                        crate::preferences::ServiceTier::Auto;
+                    self.info.preferences.effective.service_tier = None;
                 }
                 self.info.settings = settings;
                 self.info.limits = None;

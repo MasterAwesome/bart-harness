@@ -332,7 +332,7 @@ impl App {
             return;
         }
         let mut preferences = self.info.preferences.clone();
-        preferences.effective.service_tier = crate::preferences::ServiceTier::Auto;
+        preferences.effective.service_tier = None;
         self.start_task(Task::Open(Box::new(crate::tui::tasks::Opening {
             opener: self.shared.opener.clone(),
             settings,

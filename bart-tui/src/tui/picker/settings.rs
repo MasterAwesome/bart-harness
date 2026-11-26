@@ -12,18 +12,18 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
     approval::Mode,
-    preferences::{Change, ContextWindow, Preferences, ServiceTier},
-    provider::{Model, Provider},
+    preferences::{Change, ContextWindow, Preferences},
+    provider::{Model, Provider, ServiceTier},
     tool::Network,
 };
 
 const CONTEXT: &str = "Context window";
-const TIER: &str = "Responses service tier";
+const TIER: &str = "Service tier";
 const SEARCH: &str = "Web search";
 const RETRY_MCP: &str = "MCP restart";
 
 struct Target {
-    tiers: Vec<ServiceTier>,
+    tiers: Vec<Option<ServiceTier>>,
     provider: String,
     model: String,
     catalog: Option<Model>,
@@ -118,8 +118,16 @@ impl SettingsPicker {
         model: String,
         catalog: Option<Model>,
     ) {
+        let advertised = provider.service_tiers(catalog.as_ref());
+        let tiers = if advertised.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(None)
+                .chain(advertised.iter().cloned().map(Some))
+                .collect()
+        };
         self.context = Some(Target {
-            tiers: provider.service_tiers(catalog.as_ref()),
+            tiers,
             provider: provider.name().into(),
             model,
             catalog,
@@ -180,14 +188,16 @@ impl SettingsPicker {
         )
     }
 
-    fn tier_choices(&self) -> Option<(&[ServiceTier], usize)> {
+    fn tier_choices(&self) -> Option<(&[Option<ServiceTier>], usize)> {
         let tiers = &self.context.as_ref()?.tiers;
         if tiers.len() < 2 {
             return None;
         }
         let index = tiers
             .iter()
-            .position(|&t| t == self.preferences.service_tier)
+            .position(|t| {
+                t.as_ref().map(|tier| tier.id.as_str()) == self.preferences.service_tier.as_deref()
+            })
             .unwrap_or(0);
         Some((tiers, index))
     }
@@ -197,7 +207,11 @@ impl SettingsPicker {
             return Choice::Stay;
         };
         let step = if backwards { tiers.len() - 1 } else { 1 };
-        Choice::Prefer(Change::ServiceTier(tiers[(index + step) % tiers.len()]))
+        Choice::Prefer(Change::ServiceTier(
+            tiers[(index + step) % tiers.len()]
+                .as_ref()
+                .map(|tier| tier.id.clone()),
+        ))
     }
 
     fn sections(&self) -> Vec<Section> {
@@ -208,8 +222,19 @@ impl SettingsPicker {
             tier.options = tiers
                 .iter()
                 .enumerate()
-                .map(|(i, t)| (Clean::literal(t.as_str()), i == index))
+                .map(|(i, t)| {
+                    (
+                        Clean::new(t.as_ref().map_or("default", |tier| tier.id.as_str())),
+                        i == index,
+                    )
+                })
                 .collect();
+            if let Some(description) = tiers[index]
+                .as_ref()
+                .and_then(|tier| tier.description.as_deref())
+            {
+                tier.detail = Clean::new(description);
+            }
             rows.push(tier);
         }
         rows.push(self.context_row());
@@ -814,7 +839,6 @@ mod tests {
 
     #[test]
     fn service_tier_picker_cycles_only_available_options() {
-        use ServiceTier::{Default, Flex, Ultrafast};
         let mut picker = SettingsPicker::new(Preferences::default(), None);
         picker.context_loaded(
             &fixture_provider(crate::provider::HttpProtocol::Chat),
@@ -838,7 +862,7 @@ mod tests {
             verbosity: None,
             images: crate::provider::ImageInput::Supported,
             context_window: Some(128_000),
-            service_tiers: Some(Vec::new()),
+            service_tiers: Vec::new(),
             max_context_window: None,
             max_output_tokens: None,
         };
@@ -851,22 +875,54 @@ mod tests {
                 .flat_map(|s| &s.rows)
                 .any(|r| r.key == TIER)
         );
-        model.service_tiers = Some(vec![Flex]);
+        picker.context_loaded(&responses, "m".into(), None);
+        assert!(
+            !picker
+                .sections()
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|r| r.key == TIER)
+        );
+        model.service_tiers = vec![
+            ServiceTier {
+                id: "priority".into(),
+                description: Some("1.5x speed".into()),
+            },
+            ServiceTier {
+                id: "turbo".into(),
+                description: None,
+            },
+        ];
         picker.context_loaded(&responses, "m".into(), Some(model));
         picker.menu.select_key(TIER);
-        assert_eq!(
-            picker.key(key(KeyCode::Left), None),
-            Choice::Prefer(Change::ServiceTier(Flex))
+        assert!(
+            picker
+                .sections()
+                .iter()
+                .flat_map(|s| &s.rows)
+                .find(|r| r.key == TIER)
+                .unwrap()
+                .detail
+                .is_empty()
         );
-        picker.context_loaded(&responses, "m".into(), None);
-        picker.menu.select_key(TIER);
         assert_eq!(
             picker.key(key(KeyCode::Left), None),
-            Choice::Prefer(Change::ServiceTier(Ultrafast))
+            Choice::Prefer(Change::ServiceTier(Some("turbo".into())))
         );
         assert_eq!(
             picker.key(key(KeyCode::Right), None),
-            Choice::Prefer(Change::ServiceTier(Default))
+            Choice::Prefer(Change::ServiceTier(Some("priority".into())))
+        );
+        picker.preferences.service_tier = Some("priority".into());
+        assert_eq!(
+            &*picker
+                .sections()
+                .iter()
+                .flat_map(|s| &s.rows)
+                .find(|r| r.key == TIER)
+                .unwrap()
+                .detail,
+            "1.5x speed"
         );
     }
 

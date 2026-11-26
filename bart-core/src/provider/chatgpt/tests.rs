@@ -63,25 +63,20 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
 
 #[test]
 fn service_tier_on_the_wire() {
-    use crate::preferences::ServiceTier;
     let provider = provider("https://fixture.invalid/v1");
     let mut request = request(&provider, &[]);
-    for tier in ServiceTier::ALL {
+    for tier in [None, Some("priority"), Some("turbo")] {
         request.service_tier = tier;
         let snapshot = super::super::prepare::Snapshot::new(&request);
         let body =
             responses::body(&snapshot.request(&[]), provider.endpoint().unwrap(), false).unwrap();
-        assert_eq!(
-            body.get("service_tier"),
-            (tier != ServiceTier::Auto).then(|| json!(tier)).as_ref()
-        );
+        assert_eq!(body.get("service_tier"), tier.map(|t| json!(t)).as_ref());
     }
 }
 
 #[test]
-fn service_tier_choices_follow_responses_protocol_and_catalog() {
+fn service_tier_choices_follow_provider_catalog() {
     use super::super::{Custom, HttpProtocol, data_models};
-    use crate::preferences::ServiceTier::{self, Auto, Flex};
     let custom = |protocol| {
         Provider::custom(
             "test",
@@ -97,8 +92,15 @@ fn service_tier_choices_follow_responses_protocol_and_catalog() {
         .unwrap()
         .remove(0);
     let responses = custom(HttpProtocol::Responses);
-    assert_eq!(responses.service_tiers(None), ServiceTier::ALL);
-    assert_eq!(responses.service_tiers(Some(&model)), [Auto, Flex]);
+    assert!(responses.service_tiers(None).is_empty());
+    assert_eq!(
+        responses
+            .service_tiers(Some(&model))
+            .iter()
+            .map(|tier| tier.id.as_str())
+            .collect::<Vec<_>>(),
+        ["flex", "turbo"]
+    );
     assert!(
         custom(HttpProtocol::Chat)
             .service_tiers(Some(&model))
@@ -108,16 +110,34 @@ fn service_tier_choices_follow_responses_protocol_and_catalog() {
 
 #[test]
 fn service_tier_is_limited_to_codex_catalog() {
-    use crate::preferences::ServiceTier::{Auto, Flex, Priority};
     let provider = provider("http://localhost");
     let models = responses::codex_models(&json!({"models":[
-        {"slug":"one","service_tiers":[{"id":"flex"},{"id":"unknown"}]},
+        {"slug":"one","service_tiers":[{"id":"flex","description":"0.5x cost"},{"id":"custom_tier"}]},
         {"slug":"none", "service_tiers":[]}
     ]}))
     .unwrap();
-    assert_eq!(provider.service_tiers(Some(&models[0])), [Auto, Flex]);
-    assert_eq!(provider.service_tiers(Some(&models[1])), [Auto]);
-    assert_eq!(provider.effective_tier(Some(&models[0]), Priority), Auto);
+    assert_eq!(
+        provider.service_tiers(Some(&models[0])),
+        [
+            super::super::ServiceTier {
+                id: "flex".into(),
+                description: Some("0.5x cost".into()),
+            },
+            super::super::ServiceTier {
+                id: "custom_tier".into(),
+                description: None,
+            },
+        ]
+    );
+    assert!(provider.service_tiers(Some(&models[1])).is_empty());
+    assert_eq!(
+        provider.effective_tier(Some(&models[0]), Some("custom_tier")),
+        Some("custom_tier")
+    );
+    assert_eq!(
+        provider.effective_tier(Some(&models[0]), Some("priority")),
+        None
+    );
 }
 
 /// Serves Responses over WebSocket. Only the first connection sends a turn state.

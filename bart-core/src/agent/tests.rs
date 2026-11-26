@@ -298,7 +298,7 @@ fn model(window: u64) -> crate::provider::Model {
         verbosity: None,
         images: crate::provider::ImageInput::Supported,
         context_window: Some(window),
-        service_tiers: None,
+        service_tiers: Vec::new(),
         max_context_window: None,
         max_output_tokens: Some(32_000),
     }

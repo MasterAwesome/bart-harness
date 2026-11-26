@@ -328,7 +328,7 @@ mod tests {
                 id: "gpt-5.4".into(),
                 name: None,
                 context_window: Some(128_000),
-                service_tiers: None,
+                service_tiers: Vec::new(),
                 max_context_window: None,
                 max_output_tokens: None,
                 images: crate::provider::ImageInput::Supported,

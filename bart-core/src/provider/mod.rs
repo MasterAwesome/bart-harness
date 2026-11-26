@@ -7,7 +7,6 @@ use tokio::time;
 use crate::{
     auth::{self, Credential, Secret, Store},
     history::{Assistant, Message, ToolDefinition as Definition},
-    preferences::ServiceTier,
 };
 
 mod catalog;
@@ -25,7 +24,7 @@ pub(crate) mod search;
 mod sse;
 mod transport;
 
-pub use catalog::{ImageInput, Model, Visibility, model, models};
+pub use catalog::{ImageInput, Model, ServiceTier, Visibility, model, models};
 use catalog::{Page, Paging, data_models};
 pub use claude_code::available as claude_code_available;
 pub(crate) use config::is_builtin;
@@ -229,27 +228,23 @@ impl Provider {
         }
     }
 
-    fn supports_tier(&self, model: Option<&Model>, tier: ServiceTier) -> bool {
-        self.protocol() == Protocol::Responses
-            && (tier == ServiceTier::Auto
-                || model
-                    .and_then(|m| m.service_tiers.as_ref())
-                    .is_none_or(|tiers| tiers.contains(&tier)))
-    }
-
-    pub fn service_tiers(&self, model: Option<&Model>) -> Vec<ServiceTier> {
-        ServiceTier::ALL
-            .into_iter()
-            .filter(|&tier| self.supports_tier(model, tier))
-            .collect()
-    }
-
-    pub(crate) fn effective_tier(&self, model: Option<&Model>, tier: ServiceTier) -> ServiceTier {
-        if self.supports_tier(model, tier) {
-            tier
-        } else {
-            ServiceTier::Auto
+    pub fn service_tiers<'a>(&self, model: Option<&'a Model>) -> &'a [ServiceTier] {
+        if self.protocol() != Protocol::Responses {
+            return &[];
         }
+        model.map_or(&[], |model| model.service_tiers.as_slice())
+    }
+
+    pub(crate) fn effective_tier<'a>(
+        &self,
+        model: Option<&Model>,
+        tier: Option<&'a str>,
+    ) -> Option<&'a str> {
+        tier.filter(|tier| {
+            self.service_tiers(model)
+                .iter()
+                .any(|allowed| allowed.id == *tier)
+        })
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -356,7 +351,7 @@ pub(crate) struct Request<'a> {
     pub(crate) instructions: &'a str,
     pub(crate) history: &'a [Message],
     pub(crate) tools: Tools<'a>,
-    pub(crate) service_tier: ServiceTier,
+    pub(crate) service_tier: Option<&'a str>,
     pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) summaries: bool,
     pub(crate) verbosity: Option<&'a str>,

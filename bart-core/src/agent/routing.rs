@@ -61,7 +61,7 @@ impl Routing {
 
     pub(super) fn select(&mut self, settings: Settings) {
         if self.settings.provider != settings.provider || self.settings.model != settings.model {
-            self.preferences.effective.service_tier = crate::preferences::ServiceTier::Auto;
+            self.preferences.effective.service_tier = None;
         }
         self.settings = settings;
         self.catalog = Catalog::NotLooked;
@@ -149,10 +149,10 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
-            service_tier: self
-                .settings
-                .provider
-                .effective_tier(entry, self.preferences.effective.service_tier),
+            service_tier: self.settings.provider.effective_tier(
+                entry,
+                self.preferences.effective.service_tier.as_deref(),
+            ),
             reasoning_effort: self
                 .settings
                 .reasoning_effort
@@ -174,7 +174,7 @@ impl Routing {
         mcp_pending: bool,
     ) -> Result<Preferred, String> {
         if let Change::ServiceTier(tier) = change {
-            self.preferences.effective.service_tier = *tier;
+            self.preferences.effective.service_tier.clone_from(tier);
             return Ok(Preferred {
                 confinement: None,
                 warning: None,
@@ -258,7 +258,6 @@ impl Routing {
 mod tests {
     use super::*;
     use crate::{
-        preferences::ServiceTier,
         provider::{Custom, HttpProtocol, Provider},
         tool::test_support::TempDir,
     };
@@ -288,7 +287,7 @@ mod tests {
         );
         routing
             .prefer(
-                &Change::ServiceTier(ServiceTier::Flex),
+                &Change::ServiceTier(Some("flex".into())),
                 dir.path(),
                 Confinement::Unrestricted,
                 false,
@@ -296,8 +295,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            routing.preferences().effective.service_tier,
-            ServiceTier::Flex
+            routing.preferences().effective.service_tier.as_deref(),
+            Some("flex")
         );
         assert!(!dir.path().join("settings.json").exists());
 
@@ -307,8 +306,8 @@ mod tests {
             reasoning_effort: Some("high".into()),
         });
         assert_eq!(
-            routing.preferences().effective.service_tier,
-            ServiceTier::Flex
+            routing.preferences().effective.service_tier.as_deref(),
+            Some("flex")
         );
 
         routing.select(Settings {
@@ -316,9 +315,6 @@ mod tests {
             model: "m2".into(),
             reasoning_effort: None,
         });
-        assert_eq!(
-            routing.preferences().effective.service_tier,
-            ServiceTier::Auto
-        );
+        assert_eq!(routing.preferences().effective.service_tier, None);
     }
 }
