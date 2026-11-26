@@ -1,4 +1,6 @@
-use serde::Deserialize;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Delta, Error, Request};
@@ -108,68 +110,152 @@ pub(super) fn openai_api(url: &reqwest::Url) -> bool {
     super::at(url, "api.openai.com", "/v1")
 }
 
-pub(super) fn body(
-    request: &Request,
-    endpoint: &reqwest::Url,
-    codex: bool,
-) -> std::io::Result<Value> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Routing {
+    model: String,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct StableOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Reasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include: Option<Vec<&'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<Text>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Options {
+    routing: Routing,
+    rest: StableOptions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Reasoning {
+    effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Text {
+    verbosity: String,
+}
+
+// Keep routing fields first so gateways can inspect them before large input arrays.
+#[derive(Serialize)]
+pub(super) struct Payload<'a> {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    #[serde(flatten)]
+    routing: &'a Routing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<&'a str>,
+    input: Vec<Value>,
+    #[serde(flatten)]
+    rest: &'a StableOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_metadata: Option<BTreeMap<String, String>>,
+}
+
+impl Options {
+    pub(super) fn payload<'a>(
+        &'a self,
+        kind: Option<&'static str>,
+        previous_response_id: Option<&'a str>,
+        input: Vec<Value>,
+        generate: Option<bool>,
+        client_metadata: Option<BTreeMap<String, String>>,
+    ) -> Payload<'a> {
+        Payload {
+            kind,
+            routing: &self.routing,
+            previous_response_id,
+            input,
+            rest: &self.rest,
+            generate,
+            client_metadata,
+        }
+    }
+}
+
+pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -> Options {
     let openai = codex || openai_api(endpoint);
-    let mut body = json!({
-        "model": request.model,
-        "stream": true,
-    });
-    if let Some(tier) = request.service_tier {
-        body["service_tier"] = tier.into();
-    }
-    body["input"] = Value::Array(input(request)?);
-    if let Some(tokens) = request.max_output_tokens.filter(|_| !codex) {
-        body["max_output_tokens"] = tokens.into();
-    }
+    let service_tier = request.service_tier.map(str::to_owned);
     let mut include = Vec::new();
+    let store = openai.then_some(false);
     if openai {
-        body["store"] = false.into();
         include.push("reasoning.encrypted_content");
     }
-    if !request.instructions.is_empty() {
-        body["instructions"] = request.instructions.into();
-    }
-    match request.tools {
+    let (tools, tool_choice, parallel_tool_calls) = match request.tools {
         super::Tools::WebSearch => {
-            body["tools"] = json!([{ "type": "web_search" }]);
-            body["tool_choice"] = "required".into();
             include.push("web_search_call.action.sources");
+            (
+                Some(vec![json!({ "type": "web_search" })]),
+                Some("required"),
+                None,
+            )
         }
-        super::Tools::Functions(tools) | super::Tools::Disabled(tools) if !tools.is_empty() => {
-            body["tools"] = tools.iter().map(tool).collect();
-            body["tool_choice"] = if matches!(request.tools, super::Tools::Disabled(_)) {
+        super::Tools::Functions(tools) | super::Tools::Disabled(tools) if !tools.is_empty() => (
+            Some(tools.iter().map(tool).collect()),
+            Some(if matches!(request.tools, super::Tools::Disabled(_)) {
                 "none"
             } else {
                 "auto"
-            }
-            .into();
-            body["parallel_tool_calls"] = true.into();
-        }
-        super::Tools::Disabled(_) => {
-            body["tool_choice"] = "none".into();
-        }
-        super::Tools::Functions(_) => {}
+            }),
+            Some(true),
+        ),
+        super::Tools::Disabled(_) => (None, Some("none"), None),
+        super::Tools::Functions(_) => (None, None, None),
+    };
+    Options {
+        routing: Routing {
+            model: request.model.to_owned(),
+            stream: true,
+            service_tier,
+        },
+        rest: StableOptions {
+            instructions: (!request.instructions.is_empty())
+                .then(|| request.instructions.to_owned()),
+            max_output_tokens: request.max_output_tokens.filter(|_| !codex),
+            tools,
+            tool_choice,
+            parallel_tool_calls,
+            reasoning: request.reasoning_effort.map(|effort| Reasoning {
+                effort: effort.to_owned(),
+                summary: request.summaries.then_some("auto"),
+            }),
+            store,
+            include: (!include.is_empty()).then_some(include),
+            prompt_cache_key: request
+                .cache
+                .filter(|_| openai)
+                .map(|cache| cache.key.to_owned()),
+            text: request.verbosity.map(|verbosity| Text {
+                verbosity: verbosity.to_owned(),
+            }),
+        },
     }
-    if !include.is_empty() {
-        body["include"] = include.into();
-    }
-    if let Some(cache) = request.cache.filter(|_| openai) {
-        body["prompt_cache_key"] = cache.key.into();
-    }
-    if let Some(effort) = request.reasoning_effort {
-        body["reasoning"] = json!({ "effort": effort });
-        if request.summaries {
-            body["reasoning"]["summary"] = "auto".into();
-        }
-    }
-    if let Some(verbosity) = request.verbosity {
-        body["text"] = json!({ "verbosity": verbosity });
-    }
-    Ok(body)
 }
 
 fn tool(definition: &Definition) -> Value {

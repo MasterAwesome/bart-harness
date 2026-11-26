@@ -3,6 +3,12 @@ use std::{sync::LazyLock, time::Duration};
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::{Client, Url, redirect::Policy};
 
+mod chatgpt_cookies;
+pub(crate) use chatgpt_cookies::{
+    header as chatgpt_cookie_header, remove as remove_chatgpt_cookies,
+    store as store_chatgpt_cookies,
+};
+
 pub const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn new() -> Client {

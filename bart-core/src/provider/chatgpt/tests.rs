@@ -68,8 +68,10 @@ fn service_tier_on_the_wire() {
     for tier in [None, Some("priority"), Some("turbo")] {
         request.service_tier = tier;
         let snapshot = super::super::prepare::Snapshot::new(&request);
-        let body =
-            responses::body(&snapshot.request(&[]), provider.endpoint().unwrap(), false).unwrap();
+        let options =
+            responses::options(&snapshot.request(&[]), provider.endpoint().unwrap(), false);
+        let payload = options.payload(None, None, Vec::new(), None, None);
+        let body = serde_json::to_value(&payload).unwrap();
         assert_eq!(body.get("service_tier"), tier.map(|t| json!(t)).as_ref());
     }
 }
@@ -116,8 +118,9 @@ fn service_tier_is_limited_to_codex_catalog() {
         {"slug":"none", "service_tiers":[]}
     ]}))
     .unwrap();
+    let tiers = provider.service_tiers(Some(&models[0]));
     assert_eq!(
-        provider.service_tiers(Some(&models[0])),
+        tiers,
         [
             super::super::ServiceTier {
                 id: "flex".into(),
@@ -140,7 +143,7 @@ fn service_tier_is_limited_to_codex_catalog() {
     );
 }
 
-/// Serves Responses over WebSocket. Only the first connection sends a turn state.
+/// Serves Responses over WebSocket. Emits `response.metadata` turn state on each response.
 async fn serve() -> (String, Frames) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -158,6 +161,10 @@ async fn serve() -> (String, Frames) {
                 head.extend_from_slice(&bytes[..read]);
             }
             let head = String::from_utf8(head).unwrap();
+            assert!(
+                !head.to_ascii_lowercase().contains("x-codex-turn-state:"),
+                "WS handshake must not carry x-codex-turn-state: {head}"
+            );
             let key = head
                 .lines()
                 .filter_map(|line| line.split_once(':'))
@@ -169,7 +176,7 @@ async fn serve() -> (String, Frames) {
                 format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
             ));
             let route = if connection == 0 {
-                "x-codex-turn-state: route-A\r\n"
+                "x-codex-turn-state: ignored-101-token\r\n"
             } else {
                 ""
             };
@@ -194,6 +201,18 @@ async fn serve() -> (String, Frames) {
                         ws.send(WsMessage::text(lost.to_string())).await.unwrap();
                         continue;
                     }
+                    let number = {
+                        let mut responses = responses.lock().unwrap();
+                        *responses += 1;
+                        *responses
+                    };
+                    let (meta_type, token) = if number == 1 {
+                        ("codex.response.metadata", "route-A")
+                    } else {
+                        ("response.metadata", "route-B")
+                    };
+                    let meta = json!({"type":meta_type,"headers":{"x-codex-turn-state":token}});
+                    ws.send(WsMessage::text(meta.to_string())).await.unwrap();
                     let item = if said == Some(json!("tool")) {
                         json!({"type":"function_call", "id":"fc", "call_id":"call", "name":"python", "arguments":"{\"code\":\"1\"}", "status":"completed"})
                     } else {
@@ -206,11 +225,6 @@ async fn serve() -> (String, Frames) {
                     };
                     let mut events: Vec<_> = output.iter().map(|item| json!({"type":"response.output_item.done", "sequence_number":1, "output_index":0, "item":item})).collect();
                     let mut done = completed("m", &output);
-                    let number = {
-                        let mut responses = responses.lock().unwrap();
-                        *responses += 1;
-                        *responses
-                    };
                     done["response"]["id"] = format!("resp{number}").into();
                     events.push(done);
                     for event in events {
@@ -329,7 +343,12 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let connections: Vec<_> = frames.iter().map(|(connection, _)| *connection).collect();
     assert_eq!(connections, [0, 0, 0, 0, 1, 1, 1, 1, 1, 2]);
     assert!(
-        frames[..9]
+        frames[0].1["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
+    assert!(
+        frames[1..9]
             .iter()
             .all(|(_, frame)| frame["client_metadata"]["x-codex-turn-state"] == "route-A")
     );
@@ -749,4 +768,223 @@ async fn ping_only_websocket_still_hits_idle_timeout() {
         "periodic Pings must not reset IDLE_TIMEOUT"
     );
     pinger.abort();
+}
+
+#[tokio::test]
+async fn startup_prewarm_turn_state_survives_first_turn_and_resets_next_turn() {
+    let (origin, frames) = serve().await;
+    let provider = provider(&origin);
+    let client = crate::http_client::new();
+    let transport = Transport::default();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth.json"));
+    save_account(&store, "account-prewarm").await;
+
+    let prewarm_req = request(&provider, &[]);
+    transport
+        .prewarm(&client, &store, &prewarm_req)
+        .await
+        .unwrap();
+    transport.begin_turn().await.unwrap();
+    let history = [Message::User("first".into())];
+    transport
+        .stream(
+            &client,
+            &store,
+            &request(&provider, &history),
+            |_: super::Delta<'_>| {},
+            None,
+        )
+        .await
+        .unwrap();
+    transport.begin_turn().await.unwrap();
+    let history2 = [Message::User("second".into())];
+    transport
+        .stream(
+            &client,
+            &store,
+            &request(&provider, &history2),
+            |_: super::Delta<'_>| {},
+            None,
+        )
+        .await
+        .unwrap();
+
+    let frames = frames.lock().unwrap();
+    assert!(
+        frames[0].1["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
+    assert_eq!(
+        frames[1].1["client_metadata"]["x-codex-turn-state"],
+        "route-A"
+    );
+    assert!(
+        frames[2].1["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!(
+        "http://{}/backend-api/codex",
+        listener.local_addr().unwrap()
+    );
+    let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let log = Arc::clone(&captured);
+    tokio::spawn(async move {
+        let mut post_count = 0usize;
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 4096];
+                let n = tcp.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let mut body_bytes = buf[end + 4..].to_vec();
+            if let Some(len) = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            {
+                while body_bytes.len() < len {
+                    let mut chunk = [0u8; 4096];
+                    let n = tcp.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body_bytes.extend_from_slice(&chunk[..n]);
+                }
+            }
+            let body = String::from_utf8_lossy(&body_bytes).into_owned();
+            log.lock().unwrap().push((head.clone(), body));
+            if head.starts_with("GET ") {
+                let body = r#"{"error":{"message":"upgrade required"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 426 Upgrade Required\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(resp.as_bytes()).await.unwrap();
+                continue;
+            }
+            post_count += 1;
+            let token = format!("http-route-{post_count}");
+            let msg = json!({"type":"message","id":format!("msg_{post_count}"),"role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]});
+            let done_item = json!({"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":msg});
+            let mut comp = completed("gpt-6.1-terra", &[msg]);
+            comp["response"]["id"] = format!("resp_http_{post_count}").into();
+            let sse = format!("data: {done_item}\n\ndata: {comp}\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            tcp.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let provider = provider(&origin);
+    let client = crate::http_client::new();
+    let transport = Transport::default();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("auth.json"));
+    save_account(&store, "account-http").await;
+
+    let history = [Message::User("hello".into())];
+    let mut req = request(&provider, &history);
+    req.model = "gpt-6.1-terra";
+    req.service_tier = Some("priority");
+
+    transport.begin_turn().await.unwrap();
+    transport
+        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .await
+        .unwrap();
+    transport
+        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .await
+        .unwrap();
+    transport.begin_turn().await.unwrap();
+    transport
+        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .await
+        .unwrap();
+
+    let seen = captured.lock().unwrap();
+    let posts: Vec<_> = seen
+        .iter()
+        .filter(|(head, _)| head.starts_with("POST "))
+        .collect();
+    assert_eq!(posts.len(), 3);
+    let has = |head: &str, expected: &str| {
+        head.lines()
+            .any(|line| line.trim_end_matches('\r').eq_ignore_ascii_case(expected))
+    };
+    assert!(has(&posts[0].0, "originator: codex_cli_rs"));
+    assert!(has(&posts[0].0, "user-agent: bart"));
+    assert!(has(
+        &posts[0].0,
+        "x-codex-routing-hint: model=gpt-6.1-terra;tier=priority"
+    ));
+    assert!(
+        !posts[0]
+            .0
+            .to_ascii_lowercase()
+            .contains("x-codex-turn-state:")
+    );
+    assert!(has(&posts[1].0, "x-codex-turn-state: http-route-1"));
+    assert!(
+        !posts[2]
+            .0
+            .to_ascii_lowercase()
+            .contains("x-codex-turn-state:")
+    );
+
+    let raw = &posts[0].1;
+    let p_model = raw.find(r#""model":"gpt-6.1-terra""#).unwrap();
+    let p_tier = raw.find(r#""service_tier":"priority""#).unwrap();
+    let p_input = raw.find(r#""input":["#).unwrap();
+    assert!(p_model < p_tier && p_tier < p_input, "{raw}");
+}
+
+#[test]
+fn responses_stream_handles_excluded_delta_sequence_numbers_and_added_reasoning() {
+    let mut stream = responses::Stream::new("chatgpt", "m", true);
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut collect = |delta: super::Delta<'_>| match delta {
+        super::Delta::Text(s) => text.push_str(s),
+        super::Delta::Reasoning(s) => reasoning.push_str(s),
+        _ => {}
+    };
+    let events = [
+        json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_1","type":"reasoning"}}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"enc","summary":[{"type":"summary_text","text":"thinking"}]}}),
+        json!({"type":"response.output_item.added","sequence_number":3,"output_index":1,"item":{"id":"msg_1","type":"message"}}),
+        json!({"type":"response.output_text.delta","delta":"hello"}),
+        json!({"type":"response.output_item.done","sequence_number":4,"output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hello","annotations":[]}]}}),
+        completed("m", &[]),
+    ];
+    let mut finished = None;
+    for event in events {
+        finished = stream.event(&event.to_string(), &mut collect).unwrap();
+    }
+    let assistant = finished.unwrap();
+    assert_eq!(reasoning, "thinking");
+    assert_eq!(text, "hello");
+    assert_eq!(
+        assistant.parts[0].replay.as_deref().unwrap()["encrypted_content"],
+        "enc"
+    );
 }

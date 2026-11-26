@@ -47,7 +47,10 @@ impl Server {
                     }
                 }
                 let index = count.fetch_add(1, Ordering::SeqCst);
-                assert!(String::from_utf8_lossy(&bytes).contains("refresh_token=A"));
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    text.contains("refresh_token=A") || text.contains(r#""refresh_token":"A""#)
+                );
                 if index == 0 {
                     seen.notify_one();
                     go.notified().await;

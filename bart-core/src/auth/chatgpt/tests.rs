@@ -18,7 +18,7 @@ fn authorization_requests_carry_state_and_s256_without_exposing_the_verifier() {
         ),
         ("id_token_add_organizations", "true"),
         ("codex_cli_simplified_flow", "true"),
-        ("originator", "codex-tui"),
+        ("originator", "codex_cli_rs"),
     ];
     assert_eq!(
         query
@@ -29,6 +29,7 @@ fn authorization_requests_carry_state_and_s256_without_exposing_the_verifier() {
         "the authorize request matches Codex's field for field and in order"
     );
     assert_eq!(pkce.challenge, challenge(&pkce.verifier));
+    assert!((43..=128).contains(&pkce.verifier.len()));
     assert!(!request.as_str().contains(&pkce.verifier));
 }
 

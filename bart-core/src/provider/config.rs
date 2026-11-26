@@ -129,11 +129,18 @@ pub async fn commit_identity(
     let locked = store.lock().await.map_err(|error| error.to_string())?;
     let mut after = locked.load().map_err(|error| error.to_string())?;
     let had_credential = after.providers.contains_key(name);
+    let mut removed_chatgpt = None;
     let state = if let Some(credential) = credential {
-        after.providers.insert(name.into(), credential);
+        if let Some(crate::auth::Credential::Chatgpt(old)) =
+            after.providers.insert(name.into(), credential)
+        {
+            removed_chatgpt = Some(old.account_id);
+        }
         "credentials were saved"
     } else {
-        after.providers.remove(name);
+        if let Some(crate::auth::Credential::Chatgpt(old)) = after.providers.remove(name) {
+            removed_chatgpt = Some(old.account_id);
+        }
         if had_credential {
             "credentials were removed"
         } else {
@@ -143,6 +150,9 @@ pub async fn commit_identity(
     locked
         .save(&after)
         .map_err(|error| format!("{error}; provider configuration was not changed"))?;
+    if let Some(account_id) = removed_chatgpt {
+        crate::http_client::remove_chatgpt_cookies(&account_id);
+    }
     let had_provider = update
         .map(CustomUpdate::save)
         .transpose()

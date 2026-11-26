@@ -1,0 +1,143 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, RwLock},
+};
+
+use reqwest::{
+    Url,
+    cookie::{CookieStore as _, Jar},
+    header::{HeaderMap, HeaderValue, SET_COOKIE},
+};
+
+static JARS: LazyLock<RwLock<HashMap<String, Arc<Jar>>>> = LazyLock::new(RwLock::default);
+
+pub(crate) fn header(account_id: &str, url: &Url) -> Option<HeaderValue> {
+    if !is_chatgpt_cookie_url(url) {
+        return None;
+    }
+    let jar = JARS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(account_id)
+        .cloned()?;
+    let mut cookies = jar.cookies(url)?;
+    cookies.set_sensitive(true);
+    Some(cookies)
+}
+
+pub(crate) fn store(account_id: &str, url: &Url, headers: &HeaderMap) {
+    if !is_chatgpt_cookie_url(url) {
+        return;
+    }
+    let allowed: Vec<&HeaderValue> = headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter(|header| is_allowed_set_cookie(header))
+        .collect();
+    if allowed.is_empty() {
+        return;
+    }
+    let jar = {
+        let mut jars = JARS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(jars.entry(account_id.to_owned()).or_default())
+    };
+    jar.set_cookies(&mut allowed.into_iter(), url);
+}
+
+pub(crate) fn remove(account_id: &str) {
+    JARS.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(account_id);
+}
+
+fn is_chatgpt_cookie_url(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(is_allowed_chatgpt_host)
+}
+
+fn is_allowed_chatgpt_host(host: &str) -> bool {
+    const EXACT: &[&str] = &["chatgpt.com", "chat.openai.com", "chatgpt-staging.com"];
+    const SUFFIXES: &[&str] = &[".chatgpt.com", ".chatgpt-staging.com"];
+    EXACT.contains(&host) || SUFFIXES.iter().any(|suffix| host.ends_with(suffix))
+}
+
+fn is_allowed_set_cookie(header: &HeaderValue) -> bool {
+    header
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once('='))
+        .map(|(name, _)| name.trim())
+        .is_some_and(is_allowed_cookie_name)
+}
+
+fn is_allowed_cookie_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__cf_bm"
+            | "__cflb"
+            | "__cfruid"
+            | "__cfseq"
+            | "__cfwaitingroom"
+            | "__oailb"
+            | "_cfuvid"
+            | "cf_clearance"
+            | "cf_ob_info"
+            | "cf_use_ob"
+    ) || name.starts_with("cf_chl_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlists_and_isolates_infrastructure_cookies_per_account() {
+        let url = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__oailb=route1; Path=/backend-api; Max-Age=3600; Secure"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__cflb=edge1; Path=/; Secure"),
+        );
+        headers.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__Secure-next-auth.session-token=secret; Path=/; Secure"),
+        );
+        store("acct-cookie-a", &url, &headers);
+
+        let value = header("acct-cookie-a", &url).unwrap();
+        assert!(value.is_sensitive());
+        let mut pairs: Vec<_> = value.to_str().unwrap().split("; ").collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, ["__cflb=edge1", "__oailb=route1"]);
+
+        assert_eq!(header("acct-cookie-b", &url), None);
+
+        for blocked in [
+            "http://chatgpt.com/backend-api/codex/responses",
+            "https://api.openai.com/v1/responses",
+            "https://evilchatgpt.com/backend-api/codex/responses",
+        ] {
+            let blocked = Url::parse(blocked).unwrap();
+            assert_eq!(header("acct-cookie-a", &blocked), None);
+        }
+
+        let mut clear = HeaderMap::new();
+        clear.append(
+            SET_COOKIE,
+            HeaderValue::from_static("__oailb=; Path=/backend-api; Max-Age=0; Secure"),
+        );
+        store("acct-cookie-a", &url, &clear);
+        assert_eq!(
+            header("acct-cookie-a", &url),
+            Some(HeaderValue::from_static("__cflb=edge1"))
+        );
+
+        remove("acct-cookie-a");
+        assert_eq!(header("acct-cookie-a", &url), None);
+    }
+}

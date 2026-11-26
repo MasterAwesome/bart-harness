@@ -1,13 +1,18 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use reqwest::{
+    Client,
+    header::{COOKIE, HeaderMap, HeaderName, HeaderValue},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{sync::Mutex, time};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, Utf8Bytes, error::ProtocolError};
-
-use reqwest::Client;
 
 use super::{
     Cache, Delta, Error, IDLE_TIMEOUT, Limits, Observer, RESPONSE_BYTES, Request, Resolved,
@@ -22,8 +27,16 @@ use crate::{
     history::{Assistant, Message as Item},
 };
 
+#[cfg(test)]
+mod tests;
+mod upgrade;
+
 const BETA: &str = "responses_websockets=2026-02-06";
-const TURN_STATE: &str = "x-codex-turn-state";
+pub(super) const TURN_STATE: &str = "x-codex-turn-state";
+const TURN_METADATA: &str = "x-codex-turn-metadata";
+const MAX_TURN_METADATA_BYTES: usize = 8096;
+const EXCLUDE: &str = "tools,usage.attribution";
+const EXCLUDE_STREAM_FIELDS: &str = "delta.sequence_number,reasoning.added.encrypted_content";
 const CONTINUATION_LOST: [&str; 2] = [
     "previous_response_not_found",
     "websocket_connection_limit_reached",
@@ -32,13 +45,108 @@ const CONTINUATION_LOST: [&str; 2] = [
 #[derive(Default)]
 pub(super) struct Route(Mutex<State>);
 
+#[derive(Clone, Default)]
+pub(super) struct Turn {
+    pub(super) id: Option<String>,
+    pub(super) state: Arc<OnceLock<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RequestKind<'a> {
+    Turn(Option<&'a str>),
+    Prewarm,
+}
+
+impl<'a> RequestKind<'a> {
+    fn turn_id(self) -> Option<&'a str> {
+        match self {
+            Self::Turn(id) => id,
+            Self::Prewarm => Some(""),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Turn(_) => "turn",
+            Self::Prewarm => "prewarm",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     owner: Option<String>,
     connection: Option<Connection>,
-    turn: String,
-    turn_state: Option<String>,
+    turn: Option<Turn>,
+    turn_fresh: bool,
+    prewarm: Option<Arc<OnceLock<String>>>,
     http: bool,
+}
+
+impl State {
+    fn sync_owner(&mut self, account_id: &str) {
+        if self.owner.as_deref() != Some(account_id) {
+            self.connection = None;
+            self.prewarm = None;
+            if let Some(turn) = &mut self.turn {
+                turn.state = Arc::new(OnceLock::new());
+            }
+            self.owner = Some(account_id.to_owned());
+        }
+    }
+
+    fn current_turn(&mut self) -> Turn {
+        self.turn.get_or_insert_with(Turn::default).clone()
+    }
+
+    fn slot(&mut self, generate: bool) -> Slot {
+        if generate {
+            self.turn_fresh = false;
+            let turn = self.current_turn();
+            Slot::Turn {
+                id: turn.id,
+                state: turn.state,
+            }
+        } else if self.turn_fresh
+            && let Some(turn) = &self.turn
+        {
+            Slot::Prewarm {
+                state: Arc::clone(&turn.state),
+                save: false,
+            }
+        } else {
+            Slot::Prewarm {
+                state: Arc::new(OnceLock::new()),
+                save: true,
+            }
+        }
+    }
+}
+
+enum Slot {
+    Turn {
+        id: Option<String>,
+        state: Arc<OnceLock<String>>,
+    },
+    Prewarm {
+        state: Arc<OnceLock<String>>,
+        save: bool,
+    },
+}
+
+impl Slot {
+    fn kind(&self) -> RequestKind<'_> {
+        match self {
+            Self::Turn { id, .. } => RequestKind::Turn(id.as_deref()),
+            Self::Prewarm { .. } => RequestKind::Prewarm,
+        }
+    }
+
+    fn state(&self) -> &OnceLock<String> {
+        match self {
+            Self::Turn { state, .. } | Self::Prewarm { state, .. } => state,
+        }
+    }
 }
 
 struct Connection {
@@ -50,14 +158,14 @@ struct Connection {
 // What the server stored for `response_id`: the history we sent, its output and the options used.
 struct Last {
     response_id: String,
-    options: Value,
+    options: responses::Options,
     prefix: Vec<Item>,
     images: bool,
 }
 
 struct Prepared {
     text: String,
-    options: Value,
+    options: responses::Options,
     history: Vec<Item>,
     images: bool,
 }
@@ -70,7 +178,7 @@ struct Head<'a> {
 
 enum Outcome {
     Done(Assistant),
-    Http,
+    Http(Turn),
 }
 
 enum Read {
@@ -100,8 +208,17 @@ impl Route {
         .await?
         {
             Outcome::Done(assistant) => Ok(assistant),
-            Outcome::Http => {
-                super::http::send(endpoint, client, credential, request, on_delta, trace).await
+            Outcome::Http(turn) => {
+                super::http::send(
+                    endpoint,
+                    client,
+                    credential,
+                    request,
+                    Some(&turn),
+                    on_delta,
+                    trace,
+                )
+                .await
             }
         }
     }
@@ -127,12 +244,31 @@ impl Route {
     }
 
     pub(super) async fn begin_turn(&self) -> Result<(), Error> {
-        let id = crate::random::bytes::<16>()
+        use std::fmt::Write as _;
+
+        let bytes = crate::random::bytes::<16>()
             .map_err(|error| Error::Invalid(format!("no randomness: {error}")))?;
+        let mut id = String::with_capacity(32);
+        for byte in bytes {
+            let _ = write!(id, "{byte:02x}");
+        }
         let mut state = self.0.lock().await;
-        state.turn_state = None;
-        state.turn = id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let slot = state
+            .prewarm
+            .take()
+            .unwrap_or_else(|| Arc::new(OnceLock::new()));
+        state.turn = Some(Turn {
+            id: Some(id),
+            state: slot,
+        });
+        state.turn_fresh = true;
         Ok(())
+    }
+
+    pub(super) async fn http_turn(&self, tokens: &chatgpt::Tokens) -> Turn {
+        let mut state = self.0.lock().await;
+        state.sync_owner(&tokens.account_id);
+        state.current_turn()
     }
 
     pub(super) async fn fall_back(&self) -> bool {
@@ -154,41 +290,45 @@ async fn receive(
     let Some(Resolved::Chatgpt(tokens)) = credential else {
         return Err(Error::wrong_credential());
     };
+    let version = super::catalog::codex_version().await;
     let mut state = route.0.lock().await;
-    let state = &mut *state;
-    if state.owner.as_deref() != Some(tokens.account_id.as_str()) {
-        state.connection = None;
-        state.turn_state = None;
-        state.owner = Some(tokens.account_id.clone());
-    }
+    state.sync_owner(&tokens.account_id);
     if state.http {
-        return Ok(Outcome::Http);
+        return Ok(Outcome::Http(state.current_turn()));
     }
+    let slot = state.slot(generate);
+    let kind = slot.kind();
+    let turn_metadata = turn_metadata_json(request, tokens, kind);
     let mut connection = state
         .connection
         .take()
         .filter(|connection| connection.cache == owned(request.cache));
     let mut retried = false;
     loop {
-        let mut connection = match connection.take() {
-            Some(connection) => connection,
-            None => {
-                match connect(endpoint, request, tokens, &mut state.turn_state, on_delta).await? {
-                    Some(connection) => connection,
-                    None => {
-                        state.http = true;
-                        return Ok(Outcome::Http);
-                    }
-                }
-            }
+        let mut connection = if let Some(connection) = connection.take() {
+            connection
+        } else if let Some(connection) = connect(
+            endpoint,
+            request,
+            tokens,
+            version,
+            turn_metadata.as_deref(),
+            on_delta,
+        )
+        .await?
+        {
+            connection
+        } else {
+            state.http = true;
+            return Ok(Outcome::Http(state.current_turn()));
         };
-        let mut metadata = request
-            .cache
-            .map_or(Value::Null, |cache| metadata(cache, tokens));
-        metadata["turn_id"] = state.turn.as_str().into();
-        if let Some(turn_state) = &state.turn_state {
-            metadata[TURN_STATE] = turn_state.as_str().into();
-        }
+        let metadata = client_metadata(
+            request,
+            tokens,
+            kind,
+            slot.state().get().map(String::as_str),
+            turn_metadata.as_deref(),
+        );
         let last = connection.last.take();
         let url = endpoint.base_url().clone();
         let codex = endpoint.codex();
@@ -205,11 +345,11 @@ async fn receive(
         )
         .await
         .map_err(|_| Error::Interrupted("websocket send timed out".into()))?;
-        let read = match sent {
+        let outcome = match sent {
             Ok(()) => {
                 read(
                     &mut connection,
-                    &mut state.turn_state,
+                    slot.state(),
                     request,
                     on_delta,
                     trace.as_deref_mut(),
@@ -218,11 +358,16 @@ async fn receive(
             }
             Err(error) => Read::Lost(format!("send failed: {error}")),
         };
-        match read {
+        match outcome {
             Read::Done(assistant, response_id) => {
                 let mut prefix = prepared.history;
-                if generate {
-                    prefix.push(Item::Assistant(assistant.clone()));
+                match slot {
+                    Slot::Turn { .. } => prefix.push(Item::Assistant(assistant.clone())),
+                    Slot::Prewarm {
+                        state: prewarm,
+                        save: true,
+                    } => state.prewarm = Some(prewarm),
+                    Slot::Prewarm { save: false, .. } => {}
                 }
                 connection.last = (!response_id.is_empty()).then_some(Last {
                     response_id,
@@ -250,31 +395,29 @@ fn frame(
     endpoint: &reqwest::Url,
     codex: bool,
     last: Option<Last>,
-    metadata: Value,
+    metadata: Option<BTreeMap<String, String>>,
     generate: bool,
 ) -> Result<Prepared, Error> {
     let image = |error: std::io::Error| Error::Failed {
         code: "image_file".into(),
         message: error.to_string(),
     };
-    let options = responses::body(&snapshot.request(&[]), endpoint, codex).map_err(image)?;
+    let options = responses::options(&snapshot.request(&[]), endpoint, codex);
     let previous = last.filter(|last| {
         !last.images && last.options == options && snapshot.history.starts_with(&last.prefix)
     });
     let suffix = previous.as_ref().map_or(&snapshot.history[..], |last| {
         &snapshot.history[last.prefix.len()..]
     });
-    let mut frame = options.clone();
-    frame["input"] = Value::Array(responses::input(&snapshot.request(suffix)).map_err(image)?);
-    frame["type"] = "response.create".into();
-    if !generate {
-        frame["generate"] = false.into();
-    }
-    if let Some(last) = &previous {
-        frame["previous_response_id"] = last.response_id.as_str().into();
-    }
-    frame["client_metadata"] = metadata;
-    let text = serde_json::to_string(&frame)
+    let input = responses::input(&snapshot.request(suffix)).map_err(image)?;
+    let payload = options.payload(
+        Some("response.create"),
+        previous.as_ref().map(|last| last.response_id.as_str()),
+        input,
+        (!generate).then_some(false),
+        metadata,
+    );
+    let text = serde_json::to_string(&payload)
         .map_err(|error| Error::Invalid(format!("cannot encode the request: {error}")))?;
     let images = snapshot
         .history
@@ -292,24 +435,125 @@ fn owned(cache: Option<Cache<'_>>) -> Option<(String, u64)> {
     cache.map(|cache| (cache.key.to_owned(), cache.window))
 }
 
-pub(super) fn identity(request: &Request<'_>) -> Vec<(&'static str, String)> {
-    let mut headers = vec![("x-codex-routing-hint", format!("model={}", request.model))];
+#[derive(Serialize)]
+struct TurnMetadata<'a> {
+    installation_id: &'a str,
+    session_id: &'a str,
+    thread_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a str>,
+    window_id: String,
+    window_number: u64,
+    request_kind: &'static str,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+}
+
+pub(super) fn turn_metadata_json(
+    request: &Request<'_>,
+    tokens: &chatgpt::Tokens,
+    kind: RequestKind<'_>,
+) -> Option<String> {
+    let cache = request.cache?;
+    let json = serde_json::to_string(&TurnMetadata {
+        installation_id: &tokens.installation_id,
+        session_id: cache.key,
+        thread_id: cache.key,
+        turn_id: kind.turn_id(),
+        window_id: window(cache),
+        window_number: cache.window,
+        request_kind: kind.label(),
+        model: request.model,
+        reasoning_effort: request.reasoning_effort,
+    })
+    .ok()?;
+    let ascii = escape_non_ascii(&json);
+    (ascii.len() <= MAX_TURN_METADATA_BYTES).then_some(ascii)
+}
+
+fn escape_non_ascii(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
+}
+
+fn routing_hint(request: &Request<'_>) -> String {
+    match request.service_tier {
+        Some(tier) => format!("model={};tier={tier}", request.model),
+        None => format!("model={}", request.model),
+    }
+}
+
+pub(super) fn codex_headers(
+    request: &Request<'_>,
+    version: &str,
+    turn_metadata: Option<&str>,
+    turn_state: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::with_capacity(10);
+    headers.push(("version", version.to_owned()));
+    headers.push(("x-codex-routing-hint", routing_hint(request)));
+    headers.push(("x-codex-exclude", EXCLUDE.to_owned()));
+    headers.push((
+        "x-codex-exclude-stream-fields",
+        EXCLUDE_STREAM_FIELDS.to_owned(),
+    ));
     if let Some(cache) = request.cache {
         for name in ["session-id", "thread-id", "x-client-request-id"] {
             headers.push((name, cache.key.to_owned()));
         }
         headers.push(("x-codex-window-id", window(cache)));
     }
+    if let Some(turn_metadata) = turn_metadata {
+        headers.push((TURN_METADATA, turn_metadata.to_owned()));
+    }
+    if let Some(turn_state) = turn_state {
+        headers.push((TURN_STATE, turn_state.to_owned()));
+    }
     headers
 }
 
-pub(super) fn metadata(cache: Cache<'_>, tokens: &chatgpt::Tokens) -> Value {
-    json!({
-        "x-codex-installation-id": tokens.installation_id,
-        "session_id": cache.key,
-        "thread_id": cache.key,
-        "x-codex-window-id": window(cache),
-    })
+pub(super) fn client_metadata(
+    request: &Request<'_>,
+    tokens: &chatgpt::Tokens,
+    kind: RequestKind<'_>,
+    turn_state: Option<&str>,
+    turn_metadata: Option<&str>,
+) -> Option<BTreeMap<String, String>> {
+    let mut metadata = BTreeMap::new();
+    if let Some(cache) = request.cache {
+        metadata.insert(
+            "x-codex-installation-id".into(),
+            tokens.installation_id.clone(),
+        );
+        metadata.insert("session_id".into(), cache.key.to_owned());
+        metadata.insert("thread_id".into(), cache.key.to_owned());
+        metadata.insert("x-codex-window-id".into(), window(cache));
+    }
+    if let Some(turn_metadata) = turn_metadata {
+        metadata.insert(TURN_METADATA.into(), turn_metadata.to_owned());
+    }
+    if let Some(turn_id) = kind.turn_id() {
+        metadata.insert("turn_id".into(), turn_id.to_owned());
+    }
+    if let Some(turn_state) = turn_state {
+        metadata.insert(TURN_STATE.into(), turn_state.to_owned());
+    }
+    (!metadata.is_empty()).then_some(metadata)
 }
 
 fn window(cache: Cache<'_>) -> String {
@@ -320,7 +564,8 @@ async fn connect(
     endpoint: super::HttpEndpoint<'_>,
     request: &Request<'_>,
     tokens: &chatgpt::Tokens,
-    turn_state: &mut Option<String>,
+    version: &str,
+    turn_metadata: Option<&str>,
     on_delta: &mut impl Observer,
 ) -> Result<Option<Connection>, Error> {
     let url = endpoint.stream_url(request.model)?;
@@ -341,8 +586,11 @@ async fn connect(
     if let Some(residency) = &tokens.residency {
         add("x-openai-internal-codex-residency", residency);
     }
-    for (name, value) in identity(request) {
+    for (name, value) in codex_headers(request, version, turn_metadata, None) {
         add(name, &value);
+    }
+    if let Some(cookies) = crate::http_client::chatgpt_cookie_header(&tokens.account_id, &url) {
+        headers.insert(COOKIE, cookies);
     }
     let upgrade = time::timeout(IDLE_TIMEOUT, upgrade::connect(&url, &headers))
         .await
@@ -356,6 +604,7 @@ async fn connect(
             body,
             complete,
         } => {
+            crate::http_client::store_chatgpt_cookies(&tokens.account_id, &url, &headers);
             observe_limits(&headers, on_delta).await;
             if status == StatusCode::UPGRADE_REQUIRED {
                 return Ok(None);
@@ -363,13 +612,8 @@ async fn connect(
             return Err(from_http(status, &headers, &body, complete));
         }
     };
+    crate::http_client::store_chatgpt_cookies(&tokens.account_id, &url, &headers);
     observe_limits(&headers, on_delta).await;
-    if let Some(value) = headers
-        .get(TURN_STATE)
-        .and_then(|value| value.to_str().ok())
-    {
-        *turn_state = Some(value.to_owned());
-    }
     Ok(Some(Connection {
         stream,
         cache: owned(request.cache),
@@ -401,7 +645,7 @@ async fn next_incoming(stream: &mut upgrade::Stream) -> Result<Incoming, WsError
 
 async fn read(
     connection: &mut Connection,
-    turn_state: &mut Option<String>,
+    turn_state: &OnceLock<String>,
     request: &Request<'_>,
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
@@ -473,6 +717,7 @@ async fn read(
                 | "response.failed"
                 | "codex.rate_limits"
                 | "response.metadata"
+                | "codex.response.metadata"
                 | "response.created"
                 | "response.completed"
                 | "response.incomplete"
@@ -542,7 +787,7 @@ async fn read(
                 on_delta.flush().await;
                 continue;
             }
-            Some("response.metadata") => {
+            Some("response.metadata" | "codex.response.metadata") => {
                 if let Some(value) = event["headers"]
                     .as_object()
                     .and_then(|headers| {
@@ -550,9 +795,14 @@ async fn read(
                             .iter()
                             .find(|(name, _)| name.eq_ignore_ascii_case(TURN_STATE))
                     })
-                    .and_then(|(_, value)| value.as_str())
+                    .and_then(|(_, value)| {
+                        value
+                            .as_str()
+                            .or_else(|| value.as_array()?.first()?.as_str())
+                    })
+                    .filter(|value| HeaderValue::from_str(value).is_ok())
                 {
-                    *turn_state = Some(value.to_owned());
+                    let _ = turn_state.set(value.to_owned());
                 }
                 continue;
             }
@@ -604,7 +854,3 @@ fn event_headers(value: &Value) -> HeaderMap {
     }
     headers
 }
-
-#[cfg(test)]
-mod tests;
-mod upgrade;

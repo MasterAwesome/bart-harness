@@ -18,7 +18,7 @@ const CALLBACK_PORT: u16 = 1455;
 const REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
 const SCOPES: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
-pub const ORIGINATOR: &str = "codex-tui";
+pub const ORIGINATOR: &str = "codex_cli_rs";
 pub const USER_AGENT: &str = "bart";
 
 const REFRESH_MARGIN_SECS: i64 = 300;
@@ -47,7 +47,7 @@ struct Pkce {
 
 impl Pkce {
     fn new() -> Result<Self, Error> {
-        let verifier = random_token()?;
+        let verifier = random_token::<64>()?;
         let challenge = challenge(&verifier);
         Ok(Self {
             verifier,
@@ -60,8 +60,8 @@ fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-fn random_token() -> Result<String, Error> {
-    Ok(URL_SAFE_NO_PAD.encode(crate::random::bytes::<32>()?))
+fn random_token<const N: usize>() -> Result<String, Error> {
+    Ok(URL_SAFE_NO_PAD.encode(crate::random::bytes::<N>()?))
 }
 
 fn authorize_url(pkce: &Pkce, state: &str) -> Url {
@@ -88,24 +88,12 @@ pub async fn login(client: &Client, show_url: impl FnOnce(&str)) -> Result<Token
         .await
         .map_err(|error| Error::Login(format!("cannot listen on port {CALLBACK_PORT}: {error}")))?;
     let pkce = Pkce::new()?;
-    let state = random_token()?;
+    let state = random_token::<32>()?;
     show_url(authorize_url(&pkce, &state).as_str());
     let code = callback::receive(&listener, "/auth/callback", &state)
         .await?
         .code;
-    exchange(
-        client,
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", REDIRECT_URI),
-            ("client_id", CLIENT_ID),
-            ("code_verifier", &pkce.verifier),
-        ],
-        None,
-        &format!("{ISSUER}/oauth/token"),
-    )
-    .await
+    exchange_code(client, &code, REDIRECT_URI, &pkce.verifier).await
 }
 
 pub async fn login_device(client: &Client, show: impl FnOnce(&str, &str)) -> Result<Tokens, Error> {
@@ -178,17 +166,11 @@ pub async fn login_device(client: &Client, show: impl FnOnce(&str, &str)) -> Res
         }
         time::sleep(Duration::from_secs(interval)).await;
     };
-    exchange(
+    exchange_code(
         client,
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", &approved.authorization_code),
-            ("redirect_uri", &format!("{ISSUER}/deviceauth/callback")),
-            ("client_id", CLIENT_ID),
-            ("code_verifier", &approved.code_verifier),
-        ],
-        None,
-        &format!("{ISSUER}/oauth/token"),
+        &approved.authorization_code,
+        &format!("{ISSUER}/deviceauth/callback"),
+        &approved.code_verifier,
     )
     .await
 }
@@ -200,6 +182,7 @@ async fn post_json(
 ) -> Result<(reqwest::StatusCode, Vec<u8>), Error> {
     let response = client
         .post(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body.to_string())
         .timeout(TOKEN_REQUEST_TIMEOUT)
@@ -272,17 +255,16 @@ async fn credential_at(
 }
 
 async fn refresh(client: &Client, tokens: &Tokens, endpoint: &str) -> Result<Tokens, Error> {
-    exchange(
-        client,
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", tokens.refresh.expose()),
-            ("client_id", CLIENT_ID),
-        ],
-        Some(tokens),
-        endpoint,
-    )
-    .await
+    let request = client
+        .post(endpoint)
+        .header("originator", ORIGINATOR)
+        .json(&serde_json::json!({
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_reason": "proactive_expiry",
+            "refresh_token": tokens.refresh.expose(),
+        }));
+    finish_exchange(request, &[tokens.refresh.expose()], Some(tokens)).await
 }
 
 #[derive(Deserialize)]
@@ -293,15 +275,29 @@ struct TokenResponse {
     expires_in: Option<i64>,
 }
 
-async fn exchange(
+async fn exchange_code(
     client: &Client,
-    form: &[(&str, &str)],
-    previous: Option<&Tokens>,
-    endpoint: &str,
+    code: &str,
+    redirect_uri: &str,
+    verifier: &str,
 ) -> Result<Tokens, Error> {
-    let response = client
-        .post(endpoint)
-        .form(form)
+    let request = client.post(format!("{ISSUER}/oauth/token")).form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", CLIENT_ID),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ]);
+    finish_exchange(request, &[code, verifier], None).await
+}
+
+async fn finish_exchange(
+    request: reqwest::RequestBuilder,
+    secrets: &[&str],
+    previous: Option<&Tokens>,
+) -> Result<Tokens, Error> {
+    let response = request
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .send()
         .await
@@ -319,12 +315,7 @@ async fn exchange(
             })
             .unwrap_or_else(|| "no details".into());
         // A server that echoes what it was sent would print a credential.
-        let secrets: Vec<&str> = form
-            .iter()
-            .filter(|(key, _)| matches!(*key, "code" | "code_verifier" | "refresh_token"))
-            .map(|(_, value)| *value)
-            .collect();
-        let message = crate::terminal_text::printable(&message, &secrets);
+        let message = crate::terminal_text::printable(&message, secrets);
         return Err(Error::Http { status, message });
     }
     let tokens: TokenResponse = serde_json::from_slice(&body)

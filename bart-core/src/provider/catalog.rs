@@ -84,8 +84,10 @@ pub struct Model {
     pub max_output_tokens: Option<u64>,
 }
 
+#[cfg(not(test))]
 const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/latest";
 const CODEX_FALLBACK_VERSION: &str = "0.200.0";
+#[cfg(not(test))]
 static CODEX_VERSION: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 const MAX_MODELS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MODEL_PAGES: usize = 16;
@@ -207,7 +209,13 @@ async fn lookup<T>(
     }
 }
 
-async fn codex_version() -> &'static str {
+#[cfg(test)]
+pub(super) async fn codex_version() -> &'static str {
+    CODEX_FALLBACK_VERSION
+}
+
+#[cfg(not(test))]
+pub(super) async fn codex_version() -> &'static str {
     CODEX_VERSION
         .get_or_init(|| async {
             let latest = async {
@@ -245,10 +253,13 @@ async fn catalog(
     credential: Option<&Resolved>,
 ) -> Result<Vec<Model>, Error> {
     let mut url = endpoint.url("/models");
-    if endpoint.codex() {
+    let version = if endpoint.codex() {
         let version = codex_version().await;
         url.query_pairs_mut().append_pair("client_version", version);
-    }
+        Some(version)
+    } else {
+        None
+    };
     let paging = match endpoint.protocol() {
         super::HttpProtocol::Messages => Some(messages::PAGING),
         super::HttpProtocol::Gemini => Some(gemini::PAGING),
@@ -264,7 +275,7 @@ async fn catalog(
         if let (Some(cursor), Some(paging)) = (&cursor, paging) {
             page.query_pairs_mut().append_pair(paging.cursor, cursor);
         }
-        let list = model_page(client, endpoint, credential, page).await?;
+        let list = model_page(client, endpoint, credential, page, version).await?;
         let Page {
             models: listed,
             next,
@@ -383,13 +394,18 @@ async fn model_page(
     endpoint: super::HttpEndpoint<'_>,
     credential: Option<&Resolved>,
     url: reqwest::Url,
+    version: Option<&str>,
 ) -> Result<Value, Error> {
-    let builder = authorize(client.get(url), endpoint, credential)?;
+    let mut builder = authorize(client.get(url.clone()), &url, endpoint, credential)?;
+    if let Some(version) = version {
+        builder = builder.header("version", version);
+    }
     let deadline = time::Instant::now() + ERROR_BODY_TIMEOUT;
     let response = time::timeout_at(deadline, builder.send())
         .await
         .map_err(|_| Error::Interrupted("no response for the model list".into()))?
         .map_err(Error::Transport)?;
+    super::http::store_cookies(response.url(), credential, response.headers());
     if !response.status().is_success() {
         return Err(http_error(response).await);
     }

@@ -149,10 +149,10 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
-            service_tier: self.settings.provider.effective_tier(
-                entry,
-                self.preferences.effective.service_tier.as_deref(),
-            ),
+            service_tier: self
+                .settings
+                .provider
+                .effective_tier(entry, self.preferences.effective.service_tier.as_deref()),
             reasoning_effort: self
                 .settings
                 .reasoning_effort

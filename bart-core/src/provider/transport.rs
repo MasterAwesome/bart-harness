@@ -115,11 +115,20 @@ impl Transport {
                 }
                 Some(endpoint) => {
                     self.claude.close().await;
+                    let turn = match (scope, credential) {
+                        (Scope::Conversation, Some(super::Resolved::Chatgpt(tokens)))
+                            if endpoint.codex() =>
+                        {
+                            Some(self.chatgpt.http_turn(tokens).await)
+                        }
+                        _ => None,
+                    };
                     http::send(
                         endpoint,
                         client,
                         credential,
                         request,
+                        turn.as_ref(),
                         &mut on_delta,
                         trace.as_mut(),
                     )
