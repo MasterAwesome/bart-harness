@@ -89,7 +89,10 @@ impl Argv {
                 .sum::<usize>()
                 > COMMAND_BYTES
         {
-            return Err("argv must be nonempty, with a nonempty executable, no NUL, and at most 32 KiB total".into());
+            return Err(
+                "argv must be nonempty, with a nonempty executable, no NUL, and at most 32 KiB total; write large scripts or data to a file with write() and pass its path"
+                    .into(),
+            );
         }
         Ok(Self {
             args: argv,

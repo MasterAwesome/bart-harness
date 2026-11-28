@@ -251,6 +251,8 @@ class Result:
         self._output = output_file
         self._reference = reference
         self._state = state
+        self._head = None
+        self._tail = None
 
     def _snapshot(self):
         return self
@@ -278,6 +280,16 @@ class Result:
     def stderr(self):
         return self._complete_text(self._snapshot().stderr_file, "stderr")
 
+    @property
+    def output(self):
+        result = self._snapshot()
+        incomplete = (
+            result._output["completeness"]
+            if result._output["completeness"] != "complete"
+            else (result.stdout_file.incomplete or result.stderr_file.incomplete)
+        )
+        return self._complete_text(SavedStream(result._output["path"], incomplete, result._reference), "output")
+
     def __repr__(self):
         return "".join(self._view_parts())
 
@@ -292,6 +304,7 @@ class Result:
 
     def _view_parts(self):
         result = self._snapshot()
+        head, tail = getattr(self, "_head", None), getattr(self, "_tail", None)
         try:
             file = pathlib.Path(result._output["path"]).open("rb")
         except OSError as error:
@@ -299,6 +312,11 @@ class Result:
             return
         with file:
             yield result._heading()
+            if head is not None or tail is not None:
+                text = self._slice_view(file, result, head, tail)
+                if text:
+                    yield "\n" + text
+                return
             remaining = os.fstat(file.fileno()).st_size
             decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
             if remaining:
@@ -310,6 +328,38 @@ class Result:
                 remaining -= len(part)
                 yield decoder.decode(part)
             yield decoder.decode(b"", final=True)
+
+    @staticmethod
+    def _slice_view(file, result, head, tail):
+        head_lines = []
+        tail_lines = collections.deque(maxlen=tail) if tail is not None else None
+        total = 0
+        for raw in file:
+            total += 1
+            if head is not None and total <= head:
+                head_lines.append(raw)
+            if tail_lines is not None:
+                tail_lines.append(raw)
+        if not total:
+            return ""
+        decode = lambda rows: b"".join(rows).decode("utf-8", errors="backslashreplace").rstrip("\r\n")
+        if head is not None and tail is not None:
+            if head + tail >= total:
+                extra = total - len(head_lines)
+                tail_part = list(tail_lines)[-extra:] if extra > 0 else []
+                return decode(head_lines + tail_part)
+            omitted = total - head - tail
+            marker = _bart(result._kind(), f"{result._reference} {omitted} lines omitted")
+            return "\n".join(p for p in (decode(head_lines), marker, decode(list(tail_lines))) if p)
+        if head is not None:
+            if head >= total:
+                return decode(head_lines)
+            marker = _bart(result._kind(), f"{result._reference} {total - head} lines omitted")
+            return "\n".join(p for p in (decode(head_lines), marker) if p)
+        if tail >= total:
+            return decode(list(tail_lines))
+        marker = _bart(result._kind(), f"{result._reference} {total - tail} lines omitted")
+        return "\n".join(p for p in (marker, decode(list(tail_lines))) if p)
 
     def _display(self):
         for part in self._view_parts():
@@ -368,7 +418,14 @@ class RunError(BartError):
 def _argv(argv):
     if isinstance(argv, (str, bytes)) or not isinstance(argv, collections.abc.Sequence):
         raise BartError("argv must be a nonempty sequence of strings")
-    return list(argv)
+    items = []
+    for item in argv:
+        if isinstance(item, os.PathLike):
+            item = os.fspath(item)
+        if not isinstance(item, str):
+            raise BartError("argv entries must be strings or path objects")
+        items.append(item)
+    return items
 
 
 def _cwd(cwd):
@@ -380,13 +437,17 @@ def _cwd(cwd):
     return path
 
 
-def _run(argv, timeout, check, **options):
+def _run(argv, timeout, check, head, tail, **options):
     if not isinstance(check, bool):
         raise BartError("check must be True or False")
+    head = None if head is None else _count(head, "head")
+    tail = None if tail is None else _count(tail, "tail")
     try:
         result = Result(**_call("run", argv=_argv(argv), timeout=timeout, **options))
     finally:
         importlib.invalidate_caches()
+    result._head = head
+    result._tail = tail
     if (result.timed_out or not isinstance(result.outcome, dict)
             or not ({"exit", "signal"} & result.outcome.keys())
             or (check and result.return_code != 0)):
@@ -394,12 +455,12 @@ def _run(argv, timeout, check, **options):
     return result
 
 
-def run(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None):
-    return _run(argv, timeout, check, cwd=_cwd(cwd), env={} if env is None else dict(env))
+def run(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None, head=None, tail=None):
+    return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env))
 
 
-def run_escaping(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None, sandbox=True, reason=None):
-    return _run(argv, timeout, check, cwd=_cwd(cwd), env={} if env is None else dict(env), sandbox=sandbox, reason=reason)
+def run_escaping(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None, head=None, tail=None, sandbox=True, reason=None):
+    return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env), sandbox=sandbox, reason=reason)
 
 
 class Job(Result):
@@ -698,42 +759,74 @@ def read(path, offset=1, limit=None):
     path = _path(path)
     if name is None:
         name = path
-    first = max(1, _count(offset, "offset"))
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise BartError("offset must be an integer")
     limit = None if limit is None else _count(limit, "limit")
-    last = None if limit is None else first + limit - 1
     data, scanned, total, started, counted_all = bytearray(), 0, 0, False, False
     try:
         file, info = _open_regular(path)
         with file:
-            if limit != 0:
-                if first == 1 and limit is None and info.st_size > MAX_FILE_BYTES:
-                    raise BartError(f"{path} exceeds the {MAX_FILE_BYTES >> 20} MiB text limit; "
-                                    "read a smaller range with offset and limit")
-                while scanned < MAX_SCAN_BYTES:
-                    chunked = last is None and total + 1 >= first
-                    size = min(_CHUNK, MAX_SCAN_BYTES - scanned)
-                    part = file.read(size) if chunked else file.readline(size)
-                    if not part:
-                        counted_all = True
-                        break
-                    scanned += len(part)
-                    if first <= total + 1 and (last is None or total < last):
-                        if len(data) + len(part) > MAX_FILE_BYTES:
+            if offset < 0:
+                first = 1
+                if limit != 0:
+                    ring = collections.deque(maxlen=-offset)
+                    while scanned < MAX_SCAN_BYTES:
+                        part = file.readline(min(_CHUNK, MAX_SCAN_BYTES - scanned))
+                        if not part:
+                            counted_all = True
+                            break
+                        scanned += len(part)
+                        if ring and not ring[-1].endswith(b"\n"):
+                            ring[-1] = ring[-1] + part
+                        else:
+                            ring.append(part)
+                            total += 1
+                    else:
+                        counted_all = not file.peek(1)
+                    if not counted_all:
+                        raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
+                                        f"the end of {path} was reached")
+                    rows = list(ring)
+                    if limit is not None:
+                        rows = rows[:limit]
+                    first = max(1, total - len(ring) + 1)
+                    for row in rows:
+                        if len(data) + len(row) > MAX_FILE_BYTES:
                             raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
                                             "read a smaller range with offset and limit")
-                        data.extend(part)
-                    total += part.count(b"\n")
-                    started = not part.endswith(b"\n")
-                    if last is not None and total >= last:
+                        data.extend(row)
+            else:
+                first = max(1, offset)
+                last = None if limit is None else first + limit - 1
+                if limit != 0:
+                    if first == 1 and limit is None and info.st_size > MAX_FILE_BYTES:
+                        raise BartError(f"{path} exceeds the {MAX_FILE_BYTES >> 20} MiB text limit; "
+                                        "read a smaller range with offset and limit")
+                    while scanned < MAX_SCAN_BYTES:
+                        chunked = last is None and total + 1 >= first
+                        size = min(_CHUNK, MAX_SCAN_BYTES - scanned)
+                        part = file.read(size) if chunked else file.readline(size)
+                        if not part:
+                            counted_all = True
+                            break
+                        scanned += len(part)
+                        if first <= total + 1 and (last is None or total < last):
+                            if len(data) + len(part) > MAX_FILE_BYTES:
+                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
+                                                "read a smaller range with offset and limit")
+                            data.extend(part)
+                        total += part.count(b"\n")
+                        started = not part.endswith(b"\n")
+                        if last is not None and total >= last:
+                            counted_all = not file.peek(1)
+                            break
+                    else:
                         counted_all = not file.peek(1)
-                        break
-                else:
-                    counted_all = not file.peek(1)
-                if counted_all and started:
-                    total += 1
-                if not counted_all and (last is None or total < last):
-                    raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
-                                    f"the requested range of {path} was complete")
+                    if counted_all and started:
+                        total += 1
+                    if not counted_all and (last is None or total < last):
+                        raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
+                                        f"the requested range of {path} was complete")
     except OSError as error:
         raise BartError(f"cannot read {path}: {_reason(error)}") from None
     if b"\0" in data:
@@ -1137,11 +1230,8 @@ def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None)
         crlf = _uses_crlf(text)
         if sum(len(item[0]) + len(item[1]) for item in items) * (2 if crlf else 1) > MAX_FILE_BYTES:
             raise _too_large(path)
-        for index, item in enumerate(items):
+        for item in items:
             item[0], item[1] = _with_line_endings(item[0], crlf), _with_line_endings(item[1], crlf)
-            if item[0] == item[1]:
-                raise BartError(f"{f'edit #{index + 1}: ' if len(items) > 1 else ''}old and new are identical after line-ending conversion; "
-                                "omit this unchanged pair. No changes from this edit call")
         regions, size = [], len(text)
         for index, (old, new, every, within) in enumerate(items):
             begin, end = _line_range(text, *within) if within else (0, len(text))
@@ -1167,6 +1257,8 @@ def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None)
         for (_, end, a), (begin, _, b) in zip(regions, regions[1:]):
             if end > begin:
                 raise BartError(f"edits #{min(a, b) + 1} and #{max(a, b) + 1} overlap in {path}; combine them into one replacement in edit(path, [...]). No changes from this edit call")
+        if all(item[0] == item[1] for item in items):
+            return
         parts, previous = [], 0
         for begin, end, index in regions:
             parts += (text[previous:begin], items[index][1])

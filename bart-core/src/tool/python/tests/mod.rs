@@ -1189,8 +1189,11 @@ async fn edit_batches_match_the_original_and_report_where_they_fail() {
         "a much longer line\r\nα\r\nα\r\n\r\n"
     );
     let unchanged = fs::read_to_string(dir.path().join("f")).unwrap();
+    let noop = cell(&context, "edit('f', 'α\\n', 'α\\r\\n', replace_all=True)").await;
+    assert!(!noop.is_error(), "{}", noop.text);
+    assert_eq!(fs::read_to_string(dir.path().join("f")).unwrap(), unchanged);
     for code in [
-        "edit('f', 'α\\n', 'α\\r\\n', replace_all=True)",
+        "edit('f', 'absent', 'absent')",
         "edit('f', edits=[('a much', 'b'), ('absent', 'c')])",
         "edit('f', edits=[('a much', 'x'), ('much longer', 'y')])",
         "edit('f', 'α', 'b', within=(4, 4))",
@@ -3237,4 +3240,70 @@ async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
     context.set_image_input(ImageInput::Unsupported);
     let stashed = cell(&context, "stashed('pixel.png')").await;
     assert!(stashed.is_error() && stashed.text.contains("does not accept image input"));
+}
+
+#[tokio::test]
+async fn run_slicing_combined_output_negative_read_offset_and_path_argv() {
+    let dir = TempDir::new("helper-run-slice-read-tail");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    fs::write(
+        dir.path().join("lines.txt"),
+        "one\ntwo\nthree\nfour\nfive\n",
+    )
+    .unwrap();
+
+    let tail_read = cell(&context, "read('lines.txt', offset=-2)").await;
+    assert!(!tail_read.is_error(), "{}", tail_read.text);
+    assert!(
+        tail_read.text.contains("[Bart read: lines.txt:4-5]")
+            && tail_read.text.contains("     4\tfour")
+            && tail_read.text.contains("     5\tfive")
+            && !tail_read.text.contains("three"),
+        "{}",
+        tail_read.text
+    );
+
+    let clamped = cell(
+        &context,
+        "assert read('lines.txt', offset=-99) == 'one\\ntwo\\nthree\\nfour\\nfive\\n'\nprint('ok')",
+    )
+    .await;
+    assert!(
+        !clamped.is_error() && clamped.text.trim() == "ok",
+        "{}",
+        clamped.text
+    );
+
+    let sliced = cell(
+        &context,
+        r#"from pathlib import Path
+run(['cat', Path('lines.txt')], head=1, tail=2)"#,
+    )
+    .await;
+    assert!(!sliced.is_error(), "{}", sliced.text);
+    assert!(
+        sliced.text.contains("2 lines omitted")
+            && sliced.text.contains("one")
+            && sliced.text.contains("four")
+            && sliced.text.contains("five")
+            && !sliced.text.contains("two")
+            && !sliced.text.contains("three"),
+        "{}",
+        sliced.text
+    );
+
+    let combined = cell(
+        &context,
+        r#"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1)
+assert r.stdout == 'out1\nout2\n'
+assert r.stderr == 'err1\n'
+assert r.output == 'out1\nout2\nerr1\n'
+print('verified')"#,
+    )
+    .await;
+    assert!(
+        !combined.is_error() && combined.text.trim() == "verified",
+        "{}",
+        combined.text
+    );
 }

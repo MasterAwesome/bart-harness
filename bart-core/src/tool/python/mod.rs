@@ -135,6 +135,7 @@ def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -
 
         read("src/main.rs")                        # whole file
         read("src/main.rs", offset=59, limit=59)   # lines 59-117: limit is a count, not an end line
+        read("server.log", offset=-40)             # last 40 lines (negative offset counts from end)
         config = json.loads(read("config.json"))   # silent, for processing
 
     Raises BartError for a missing file, NUL bytes, invalid UTF-8 or more than {data_mib} MiB
@@ -193,15 +194,17 @@ fn commands(escape: bool, mode: super::TurnMode) -> String {
     };
     format!(
         r#"@auto_display
-def run(argv: Sequence[str], *, timeout: float = {default}, check: bool = True,
+def run(argv: Sequence[str | PathLike[str]], *, timeout: float = {default}, check: bool = True,
+        head: int | None = None, tail: int | None = None,
         cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{run_escape}) -> Result:
     """Run one program and wait for it. argv is passed literally: no shell, no globbing.
 
-        run(["rg", "-n", r"TODO|FIXME", "src"], check=False)            # raw strings; check=False for probes with expected nonzero exits (rg, grep, diff)
-        run(["bash", "-o", "pipefail", "-c", "make 2>&1 | tail -20"])   # pipes and redirects need a shell
+        run(["rg", "-n", r"TODO|FIXME", "src"], check=False)     # raw strings; check=False for probes (rg, grep, diff)
+        run(["make"], tail=20)                                   # labeled exit code + last 20 lines of combined output
         data = json.loads(run(["cargo", "metadata", "--format-version=1"]).stdout)   # assigned: silent
 
-    The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr.
+    The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr (sliced by
+    head=/tail= when set; full output stays on .output/.stdout/.stderr and cell[N].run[M]).
     A nonzero exit or signal raises RunError and stops the cell unless caught; its .result
     holds the outcome and captured output; the error message is its view (long failures show
     head + [Bart run: cell[N].run[M] N bytes omitted] + tail; read(cell[N].run[M]) inspects
@@ -214,15 +217,17 @@ def run(argv: Sequence[str], *, timeout: float = {default}, check: bool = True,
     os.chdir and os.environ do not change that. cwd= selects a directory (relative paths
     resolve from the session directory); env= overrides variables. Neither changes the
     defaults for later commands or expands sandbox access.
-    timeout is {min}-{max} seconds. Processes the program leaves running become a
-    background job, named by r.retained_job.{run_doc}"""
+    Anything that may take over ~60s goes in bg_run; timeout ({min}-{max}s) is a safety limit,
+    not a way to wait. Processes the program leaves running become a background job, named by
+    r.retained_job.{run_doc}"""
 
-def bg_run(argv: Sequence[str], *, notify: str | None = None,
+def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
            cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{bg_escape}) -> Job:
     """Start a long-running program without waiting; prints [Bart job: job[ID] started].
     build or print(build) shows [Bart job: job[ID] running] (or exit E), then its output so far.
     Completion shows [Bart job: job[ID] exit 0 after 0.3s; make test].
-    Use it, not subprocess, for servers, watchers and slow builds or tests.
+    Use it, not subprocess or run(timeout=...), for servers, watchers, delegated processes, and
+    builds or tests over ~60s. Do not redirect bg_run output to files; use read(job[ID], offset=-40).
 
         build = bg_run(["cargo", "test", "--locked"])
         server = bg_run(["npm", "run", "dev"], notify=r"listening on")
@@ -230,8 +235,8 @@ def bg_run(argv: Sequence[str], *, notify: str | None = None,
     A message arrives when the job ends, and once when a line of its output first matches
     notify (a Rust regex: no look-around or backreferences). Meanwhile do independent work.
     {ending}
-    Do not poll with sleep or repeated status reads.
-    build.stdout raises until it ends.
+    Do not poll with sleep or wait scripts.
+    build.output/stdout/stderr raise until it ends.
     build.kill() stops it. job[ID] is the same Job, also after an interpreter restart.
     No shell and no time limit; cwd and env as in run.{bg_doc}"""
 
@@ -267,6 +272,7 @@ fn types(one_turn: bool, display: bool) -> String {
     format!(
         r#"class Result:
     return_code: int | None      # negative for a signal; None while a Job is running
+    output: str                  # combined stdout and stderr; raises BartError if incomplete or not UTF-8
     stdout: str                  # complete text; raises BartError if capture is incomplete or not UTF-8
     stderr: str
     stdout_file: SavedStream     # exact bytes at .path; .incomplete is None or the reason
