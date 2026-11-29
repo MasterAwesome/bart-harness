@@ -446,6 +446,7 @@ async fn run(
     let prior = prior.map(|earlier| {
         let output = *earlier.output;
         capture.effects.jobs = output.jobs;
+        capture.effects.waited_jobs = output.waited_jobs;
         capture.effects.images = output.images;
         capture.effects.diffs = output.diffs;
         EarlierNotes {

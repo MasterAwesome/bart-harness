@@ -42,6 +42,7 @@ fn result(id: &str, text: &str) -> Message {
         is_error: false,
         notes: String::new(),
         jobs: vec![],
+        waited_jobs: vec![],
         saved: None,
         cell: None,
     })

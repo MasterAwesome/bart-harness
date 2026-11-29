@@ -510,6 +510,8 @@ pub struct ToolResult {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waited_jobs: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<SavedArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

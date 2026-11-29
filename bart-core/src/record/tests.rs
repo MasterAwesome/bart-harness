@@ -75,6 +75,7 @@ async fn records_privately_and_resumes_the_same_history() {
             output: "text".to_owned().into(),
             is_error: false,
             jobs: vec![3],
+            waited_jobs: Vec::new(),
             saved: Some(crate::history::SavedArtifact {
                 path: dir.path().join("partial.log"),
                 completeness: crate::history::Completeness::Incomplete(

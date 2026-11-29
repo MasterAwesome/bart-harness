@@ -343,6 +343,7 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
             output: "tool-observation".to_owned().into(),
             is_error: false,
             jobs: vec![],
+            waited_jobs: vec![],
             saved: None,
             cell: None,
         }),

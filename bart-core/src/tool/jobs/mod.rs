@@ -539,6 +539,18 @@ impl Jobs {
         std::mem::take(&mut self.state().notifications)
     }
 
+    pub fn dismiss_finished(&self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.state().notifications.retain(|notice| {
+            !matches!(
+                notice.kind,
+                NotificationKind::JobFinished { id, .. } if ids.contains(&id)
+            )
+        });
+    }
+
     pub async fn keep_background(&self) -> Result<(), String> {
         let pending: Vec<_> = self
             .state()

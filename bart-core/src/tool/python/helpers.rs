@@ -191,7 +191,7 @@ pub(super) async fn finish(
                         .jobs
                         .wait(id, timeout, review.context)
                         .await
-                        .map(Helped::Value),
+                        .map(|value| Helped::JobWaited(id, value)),
                     Work::Background(arguments) => job(arguments, review).await,
                     Work::Other(call) => helper(call, review.context, live).await,
                     Work::Resume | Work::Program(..) => unreachable!("handled above"),
@@ -208,6 +208,12 @@ pub(super) async fn finish(
     };
     let answer = match helped {
         Ok(Helped::Value(value)) => Ok(value),
+        Ok(Helped::JobWaited(id, value)) => {
+            if !effects.waited_jobs.contains(&id) {
+                effects.waited_jobs.push(id);
+            }
+            Ok(value)
+        }
         Ok(Helped::Program(name, result)) => {
             effects.jobs.extend(result.adopted);
             let mut summary = json!({"process": effects.processes, "return_code": result.code});
@@ -276,6 +282,7 @@ fn admit(images: &mut Vec<InlineImage>, image: InlineImage) -> Result<(), String
 
 pub(super) enum Helped {
     Value(Value),
+    JobWaited(u32, Value),
     Program(Name, crate::tool::process::ProgramResult),
     Job(crate::tool::jobs::Started),
     Image(InlineImage),

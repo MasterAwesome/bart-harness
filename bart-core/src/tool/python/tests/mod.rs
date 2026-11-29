@@ -1435,6 +1435,8 @@ async fn job_wait_exists_only_in_one_turn_sessions() {
                 output.text,
                 "[Bart job: job[1] started]\n[Bart job: job[1] exit 0]\nwaited"
             );
+            assert_eq!(output.waited_jobs, [1]);
+            assert!(context.jobs.has_notifications());
         }
     }
 }

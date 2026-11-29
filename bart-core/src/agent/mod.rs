@@ -996,6 +996,9 @@ impl Session {
             match message {
                 Message::Image(image) => on_event.event(Event::Image(image)),
                 Message::Notification(note) => on_event.event(Event::Notification(note)),
+                Message::ToolResult(result) => {
+                    self.context.jobs.dismiss_finished(&result.waited_jobs);
+                }
                 _ => {}
             }
         }

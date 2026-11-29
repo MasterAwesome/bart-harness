@@ -15,13 +15,18 @@ pub(super) const INTERRUPTED_BY_EXIT: &str =
     "interrupted when Bart exited before a result was recorded; any effects are unknown.";
 
 pub(super) fn notices(history: &[Message]) -> Vec<Notification> {
-    let finished: HashSet<u32> = history
-        .iter()
-        .filter_map(|message| match message {
-            Message::Notification(notification) => notification.terminal_job(),
-            _ => None,
-        })
-        .collect();
+    let mut finished = HashSet::new();
+    for message in history {
+        match message {
+            Message::Notification(notification) => {
+                finished.extend(notification.terminal_job());
+            }
+            Message::ToolResult(result) => {
+                finished.extend(result.waited_jobs.iter().copied());
+            }
+            _ => {}
+        }
+    }
     let lost: Vec<u32> = history
         .iter()
         .flat_map(|message| match message {
@@ -81,6 +86,7 @@ pub(super) fn orphaned_calls(history: &[Message], output: &str) -> Repairs {
                 output: output.to_owned().into(),
                 is_error: true,
                 jobs: Vec::new(),
+                waited_jobs: Vec::new(),
                 saved: None,
                 cell: None,
             });

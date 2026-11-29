@@ -73,6 +73,7 @@ fn result(id: &str, cell: Option<u64>, text: &str, saved: Completeness, chars: u
         output: text.into(),
         is_error: false,
         jobs: Vec::new(),
+        waited_jobs: Vec::new(),
         saved: cell.map(|_| SavedArtifact {
             path: "unused".into(),
             completeness: saved,

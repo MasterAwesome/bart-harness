@@ -289,6 +289,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
             output: "out".into(),
             is_error: false,
             jobs: Vec::new(),
+            waited_jobs: Vec::new(),
             saved: None,
             cell: None,
         }),

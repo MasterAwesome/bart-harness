@@ -30,6 +30,7 @@ fn tool_result(id: &str, output: &str, jobs: Vec<u32>) -> Message {
         output: output.to_owned().into(),
         is_error: false,
         jobs,
+        waited_jobs: Vec::new(),
         saved: None,
         cell: None,
     })
@@ -772,6 +773,19 @@ async fn resuming_reports_jobs_that_died_with_the_previous_process() {
             },
         }),
         result("c", &[]),
+        result("d", &[6]),
+        Message::ToolResult(ToolResult {
+            activities: Default::default(),
+            diffs: Vec::new(),
+            notes: String::new(),
+            call_id: "e".into(),
+            output: "[waited]".into(),
+            is_error: false,
+            jobs: Vec::new(),
+            waited_jobs: vec![6],
+            saved: None,
+            cell: None,
+        }),
     ];
     session
         .resume(
@@ -2452,6 +2466,7 @@ async fn summarizing_after_a_summary_updates_the_handoff_and_archives_evidence()
                 is_error: false,
                 notes: output.notes,
                 jobs: vec![],
+                waited_jobs: vec![],
                 saved: output.saved,
                 cell: Some(cell),
             }),
