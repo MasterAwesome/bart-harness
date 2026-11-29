@@ -40,11 +40,11 @@ Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Python
 
 ## Benchmarks
 
-Across 62 tasks on [FrontierHarness v1.1](https://frontierharness.org) using the same `gpt-6.1-terra` model at medium reasoning effort, Bart passed **68.7%** of tasks at **$0.060** estimated cost per passed task—highest pass rate of the four harnesses tested (vs. **60.0%** Pi, **59.7%** Codex and **53.5%** OpenCode; estimated cost includes failed attempts at list token prices). OpenCode (**$0.037**) and Pi (**$0.043**) cost less per solved task at lower completion rates, while Bart beat Codex on both pass rate (**+9.0 pp**) and cost per passed task (**≈20% lower** than **$0.075**).
+Across 62 tasks on [FrontierHarness v1.1](https://frontierharness.org) using the same `gpt-6.1-terra` model at medium reasoning effort (all run same-day), Bart passed **72.0%** of tasks (3×62) at **$0.065** estimated cost per passed task—highest pass rate of the four harnesses tested (vs. **67.7%** OpenCode 2.4.2, **61.8%** Codex 0.172.0 (3×62), and **61.3%** Pi 1.7.0 with `+codemode` / **58.1%** default; estimated cost includes failed attempts at list token prices). Pi (**$0.041**) and OpenCode (**$0.056**) cost less per solved task at lower completion rates, while Bart beat Codex on both pass rate (**+10.2 pp**) and cost per passed task (**≈27% lower** than **$0.089**).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmark-dark.svg">
-  <img alt="FrontierHarness v1.1: Bart 68.7%, Pi 60.0%, Codex 59.7%, OpenCode 53.5% pass rate. Estimated cost per passed task, including failed attempts: Bart $0.060, Pi $0.043, Codex $0.075, OpenCode $0.037. Same gpt-6.1-terra model at medium reasoning effort." src=".github/assets/benchmark-light.svg">
+  <img alt="FrontierHarness v1.1: Bart 72.0%, OpenCode 67.7%, Codex 61.8%, Pi 61.3% pass rate. Estimated cost per passed task, including failed attempts: Bart $0.065, OpenCode $0.056, Codex $0.089, Pi $0.041. Same gpt-6.1-terra model at medium reasoning effort." src=".github/assets/benchmark-light.svg">
 </picture>
 
 <sub>Tested across several Claude and other GPT models in interactive use but benchmarks are expensive, would love contributions here!</sub>
