@@ -160,14 +160,12 @@ struct Last {
     response_id: String,
     options: responses::Options,
     prefix: Vec<Item>,
-    images: bool,
 }
 
 struct Prepared {
     text: String,
     options: responses::Options,
     history: Vec<Item>,
-    images: bool,
 }
 
 #[derive(Deserialize)]
@@ -373,7 +371,6 @@ async fn receive(
                     response_id,
                     options: prepared.options,
                     prefix,
-                    images: prepared.images,
                 });
                 state.connection = Some(connection);
                 return Ok(Outcome::Done(assistant));
@@ -388,8 +385,6 @@ async fn receive(
     }
 }
 
-// Continue from `last` only when the history extends it exactly, the shared part has no
-// images and the options are unchanged. An image path doesn't prove the file is unchanged.
 fn frame(
     snapshot: Snapshot,
     endpoint: &reqwest::Url,
@@ -403,9 +398,8 @@ fn frame(
         message: error.to_string(),
     };
     let options = responses::options(&snapshot.request(&[]), endpoint, codex);
-    let previous = last.filter(|last| {
-        !last.images && last.options == options && snapshot.history.starts_with(&last.prefix)
-    });
+    let previous =
+        last.filter(|last| last.options == options && snapshot.history.starts_with(&last.prefix));
     let suffix = previous.as_ref().map_or(&snapshot.history[..], |last| {
         &snapshot.history[last.prefix.len()..]
     });
@@ -419,15 +413,10 @@ fn frame(
     );
     let text = serde_json::to_string(&payload)
         .map_err(|error| Error::Invalid(format!("cannot encode the request: {error}")))?;
-    let images = snapshot
-        .history
-        .iter()
-        .any(|message| matches!(message, Item::Image(_)));
     Ok(Prepared {
         text,
         options,
         history: snapshot.history,
-        images,
     })
 }
 

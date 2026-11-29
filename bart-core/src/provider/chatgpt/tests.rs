@@ -314,14 +314,17 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let looked = stream(&rewritten, Some("high")).await;
     assert_eq!(frame(7)["previous_response_id"], "resp6");
     assert_eq!(frame(7)["input"], full(&rewritten[2..], Some("high")));
-    std::fs::write(&path, b"changed image bytes").unwrap();
     rewritten.extend([Message::Assistant(looked), user("again")]);
     let again = stream(&rewritten, Some("high")).await;
+    assert_eq!(frame(8)["previous_response_id"], "resp7");
+    assert_eq!(
+        frame(8)["input"],
+        full(&rewritten[rewritten.len() - 1..], Some("high"))
+    );
     let restarts = [
         (4, &history[..history.len() - 2], None),
         (5, &history[..], Some("high")),
         (6, &rewritten[..1], Some("high")),
-        (8, &rewritten[..], Some("high")),
     ];
     for (index, history, effort) in restarts {
         assert!(
@@ -330,11 +333,6 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
         );
         assert_eq!(frame(index)["input"], full(history, effort), "{index}");
     }
-    assert!(
-        frame(8)
-            .to_string()
-            .contains(&base64::engine::general_purpose::STANDARD.encode(b"changed image bytes"))
-    );
 
     rewritten.extend([Message::Assistant(again), user("switched")]);
     save_account(&store, "account-B").await;
