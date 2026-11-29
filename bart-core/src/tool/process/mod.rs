@@ -37,6 +37,7 @@ pub(super) struct Process {
     live: std::sync::Arc<super::Live>,
     stream: Option<super::live::Stream>,
     exited: Option<ExitStatus>,
+    ended: [bool; 2],
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -130,7 +131,12 @@ impl Process {
             live: std::sync::Arc::clone(&context.live),
             stream: None,
             exited: None,
+            ended: [false; 2],
         })
+    }
+
+    pub(super) fn saved_streams(&self, collector: &Collector) -> [SavedStream; 3] {
+        collector.saved_streams(self.ended)
     }
 
     pub(super) fn cancellation(&self) -> super::jobs::CommandCancellation {
@@ -236,7 +242,7 @@ impl Process {
                     if !collector.persist_until(time::Instant::now() + DRAIN).await {
                         collector.capture_failed(CaptureFailure::DrainDeadline);
                     }
-                    let streams = collector.saved_streams([false; 2]);
+                    let streams = process.saved_streams(&collector);
                     let saved = collector.saved();
                     match jobs.adopt(reservation, process, collector, &job_live, deadline) {
                         Ok(id) => {
@@ -288,8 +294,7 @@ impl Process {
         let mut buffer = vec![0; 64 * 1024];
         let mut err_buffer = vec![0; 64 * 1024];
         let mut status: Option<io::Result<ExitStatus>> = self.exited.map(Ok);
-        let mut end_stdout = false;
-        let mut end_stderr = false;
+        let [mut end_stdout, mut end_stderr] = self.ended;
         let mut scope: Option<Result<crate::child::Empty, String>> = None;
         let mut adopt = false;
         let drain = time::sleep(Duration::MAX);
@@ -426,15 +431,22 @@ impl Process {
             let _ = reply.send(super::jobs::HandoffResult::Finished);
         }
         if adopt {
-            for source in 0..2 {
+            for (source, (ended, pipe)) in [
+                (&mut end_stdout, &self.pipe),
+                (&mut end_stderr, &self.stderr),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if *ended {
+                    continue;
+                }
                 for _ in 0..4 {
-                    let pipe = if source == 0 {
-                        &self.pipe
-                    } else {
-                        &self.stderr
-                    };
                     match rustix::io::read(pipe, &mut buffer).map_err(io::Error::from) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            *ended = true;
+                            break;
+                        }
                         Ok(n) => {
                             collector.stream_bytes(source, &buffer[..n]);
                             stream.render(&buffer[..n], |line| {
@@ -463,6 +475,7 @@ impl Process {
         if adopt {
             let outcome = exit_outcome(self.exited.as_ref().expect("adopted command exited"));
             self.stream = Some(stream);
+            self.ended = [end_stdout, end_stderr];
             return Collected::Adopt(Box::new((self, collector, outcome)));
         }
         if scope.is_none() {

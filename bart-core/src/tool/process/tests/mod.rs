@@ -383,6 +383,75 @@ async fn pending_exit_never_adopts_after_deadline_or_cancellation() {
 }
 
 #[tokio::test]
+async fn adopted_output_reports_eof_per_stream() {
+    let dir = TempDir::new("adoption-eof");
+    let context = context(dir.path(), Confinement::Unrestricted, 10000);
+    for (redirect, expected) in [
+        ("exec >/dev/null 2>&1; ", [true, true, true]),
+        ("exec >/dev/null; ", [true, false, false]),
+        ("exec 2>/dev/null; ", [false, true, false]),
+        ("", [false, false, false]),
+    ] {
+        let command = format!(
+            "printf 'client stdout\\n'; printf 'client stderr\\n' >&2; {redirect}sleep 30 & exit 0"
+        );
+        let collector = Collector::new(
+            10000,
+            &context.artifacts,
+            crate::tool::output::Name::Process {
+                cell: context.artifacts.next_cell().unwrap(),
+                call: 1,
+            },
+        )
+        .unwrap();
+        let live = context.live.start("test", &command, None);
+        let result = Process::spawn(
+            &crate::tool::execution::Argv::parse(vec!["sh".into(), "-c".into(), command]).unwrap(),
+            &context,
+            super::Launch::Session,
+        )
+        .await
+        .unwrap()
+        .finish_result(collector, live.progress(), Duration::from_secs(5))
+        .await;
+        let id = result.adopted.expect("surviving process retained");
+        let snapshot = context.jobs.snapshot(id, &context).await;
+        context.jobs.kill(id).await.unwrap();
+        let snapshot = snapshot.unwrap();
+
+        assert_eq!(result.code, 0);
+        assert_eq!(
+            fs::read(&result.stdout_file.path).unwrap(),
+            b"client stdout\n"
+        );
+        assert_eq!(
+            fs::read(&result.stderr_file.path).unwrap(),
+            b"client stderr\n"
+        );
+        assert_eq!(
+            [
+                &result.stdout_file,
+                &result.stderr_file,
+                &result.combined_file
+            ]
+            .map(|stream| stream.incomplete.is_none()),
+            expected,
+            "{redirect:?} foreground result"
+        );
+        assert_eq!(
+            ["stdout_file", "stderr_file", "combined_file"].map(|field| {
+                serde_json::from_value::<SavedStream>(snapshot[field].clone())
+                    .unwrap()
+                    .incomplete
+                    .is_none()
+            }),
+            expected,
+            "{redirect:?} running job snapshot"
+        );
+    }
+}
+
+#[tokio::test]
 async fn adopted_partial_output_continues_once_in_the_same_file_and_job_output() {
     let dir = TempDir::new("adoption-output");
     let context = context(dir.path(), Confinement::Unrestricted, 10000);

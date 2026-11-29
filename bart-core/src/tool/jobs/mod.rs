@@ -256,7 +256,7 @@ impl Jobs {
         let job = state.running.get_mut(&id).expect("reserved job slot");
         job.handoff = Some(send);
         job.background = true;
-        let [stdout_file, stderr_file, combined_file] = collector.saved_streams([false; 2]);
+        let [stdout_file, stderr_file, combined_file] = process.saved_streams(&collector);
         job.capture = Some(serde_json::json!({
             "return_code": null, "outcome": null, "timed_out": false, "state": super::process::RUNNING,
             "reference": super::output::Name::Job(id).reference(),
