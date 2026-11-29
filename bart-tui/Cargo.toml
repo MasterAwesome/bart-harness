@@ -24,7 +24,7 @@ workspace = true
 [dependencies]
 bart-core = { path = "../bart-core" }
 base64 = "0.23.1"
-clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 crossterm = { version = "0.29", features = ["use-dev-tty"] }
 filedescriptor = "0.8.3"
 fuzzy-matcher = "0.3.7"
@@ -36,7 +36,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "net", "stdio"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
-sha2 = { version = "0.11.1", default-features = false }
+sha2 = { version = "0.11.2", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
