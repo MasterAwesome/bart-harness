@@ -225,7 +225,7 @@ def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
     build or print(build) shows [Bart job: job[ID] running] (or exit E), then its output so far.
     Completion shows [Bart job: job[ID] exit 0 after 0.3s; make test].
     Use it, not subprocess or run(timeout=...), for servers, watchers, delegated processes, and
-    builds or tests over ~60s. Do not redirect bg_run output to files; use read(job[ID], offset=-40).
+    builds or tests over ~60s. Do not redirect bg_run output to files.
 
         build = bg_run(["cargo", "test", "--locked"])
         server = bg_run(["npm", "run", "dev"], notify=r"listening on")
@@ -233,7 +233,7 @@ def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
     A message arrives when the job ends, and once when a line of its output first matches
     notify (a Rust regex: no look-around or backreferences). Meanwhile do independent work.
     {ending}
-    Do not poll with sleep or wait scripts.
+    Do not poll with sleep, wait scripts, or repeated read() / status checks.
     build.output/stdout/stderr raise until it ends.
     build.kill() stops it. job[ID] is the same Job, also after an interpreter restart.
     No shell and no time limit; cwd and env as in run.{bg_doc}"""
