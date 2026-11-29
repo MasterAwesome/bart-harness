@@ -118,17 +118,13 @@ impl Sessions {
         let path = self.dir.join(&id).join(RECORD);
         let mut recorder = Writer::create(&path, meta, project)?;
         recorder.closed_nonempty = Some((path, self.closed_nonempty.clone()));
-        Ok((
-            id,
-            Recorder::from_writer(recorder, project.to_owned(), meta.cwd.clone()),
-        ))
+        Ok((id, Recorder::from_writer(recorder, project.to_owned())))
     }
 
     pub fn resume(&self, id: &str) -> io::Result<Resumed> {
         let path = self.record(id)?;
         let mut record = Writer::lock(crate::persist::open_append(&path)?)?;
         let Parsed {
-            initial_cwd,
             meta,
             project,
             conversation,
@@ -140,14 +136,12 @@ impl Sessions {
         let (previous, project) = meta
             .zip(project)
             .ok_or_else(|| io::Error::other("the record does not describe its session"))?;
-        let initial_cwd =
-            initial_cwd.ok_or_else(|| io::Error::other("the record has no initial directory"))?;
         record.file.set_len(complete)?;
         record.retained = retained;
         record.closed_nonempty = Some((path, self.closed_nonempty.clone()));
         Ok(Resumed {
             id: id.to_owned(),
-            record: Recorder::from_writer(record, project, initial_cwd),
+            record: Recorder::from_writer(record, project),
             previous,
             name,
             prompt,
@@ -481,7 +475,6 @@ impl Retained {
 }
 
 struct Parsed {
-    initial_cwd: Option<PathBuf>,
     retained: Retained,
     complete: u64,
     name: Option<String>,
@@ -496,7 +489,6 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
     let mut prompt = None;
     let mut meta = None;
     let mut project = None;
-    let mut initial_cwd = None;
     let mut conversation = Conversation::default();
     let mut retained = Retained::default();
     for entry in entries.by_ref() {
@@ -506,7 +498,6 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
             Entry::Name(latest) => name = Some(latest),
             Entry::Prompt(latest) => prompt = Some(latest),
             Entry::Session(header) => {
-                initial_cwd = Some(header.meta.cwd.clone());
                 meta = Some(header.meta);
                 project = Some(header.project);
             }
@@ -522,7 +513,6 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
     }
     conversation.share_payloads();
     Ok(Parsed {
-        initial_cwd,
         retained,
         name,
         prompt,
@@ -638,7 +628,6 @@ pub(crate) struct Recorder {
     identity: Option<(u64, u64)>,
     released: Release,
     project: String,
-    initial_cwd: PathBuf,
 }
 
 impl Drop for Recorder {
@@ -652,18 +641,13 @@ impl Recorder {
         WeakWriterHandle(Arc::downgrade(&self.writer))
     }
 
-    fn from_writer(writer: Writer, project: String, initial_cwd: PathBuf) -> Self {
+    fn from_writer(writer: Writer, project: String) -> Self {
         Self {
             identity: writer.file.metadata().ok().map(|m| (m.dev(), m.ino())),
             released: writer.released.clone(),
             writer: Arc::new(tokio::sync::Mutex::new(writer)),
             project,
-            initial_cwd,
         }
-    }
-
-    pub(crate) fn initial_cwd(&self) -> &Path {
-        &self.initial_cwd
     }
 
     pub(crate) fn project(&self) -> &str {

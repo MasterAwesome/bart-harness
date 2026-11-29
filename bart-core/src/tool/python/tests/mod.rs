@@ -1356,7 +1356,6 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                     let one_turn = escape != web_search;
                     let text = super::definition(&super::Surface {
                         display,
-                        python: "Python 3.12.3 (/usr/bin/python3)",
                         escape,
                         web_search,
                         mode: if one_turn {
@@ -1845,7 +1844,6 @@ async fn every_name_the_stub_defines_exists_in_cells_with_its_parameters() {
     let context = session(dir.path(), Confinement::Unrestricted, 1_000_000);
     let description = super::definition(&super::Surface {
         display: true,
-        python: "Python 3",
         escape: false,
         web_search: false,
         mode: crate::tool::TurnMode::Session,
@@ -3053,7 +3051,6 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
     for jobs in [BackgroundJobs::Stop, BackgroundJobs::Keep] {
         let text = super::definition(&super::Surface {
             display: true,
-            python: "Python 3",
             escape: false,
             web_search: false,
             mode: TurnMode::Prompt(jobs),

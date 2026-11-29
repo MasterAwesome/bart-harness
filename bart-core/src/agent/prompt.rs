@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{
     record::Recorder,
@@ -37,7 +37,6 @@ The only acceptable end state is the requested outcome, produced and verified by
 
 pub(super) struct Instructions {
     project: String,
-    initial_cwd: PathBuf,
     text: String,
 }
 
@@ -47,20 +46,12 @@ impl Instructions {
             || project(&context.cwd),
             |record| record.project().to_owned(),
         );
-        let initial_cwd = record.map_or_else(
-            || context.cwd.clone(),
-            |record| record.initial_cwd().to_owned(),
-        );
-        let text = render(context, &project, &initial_cwd);
-        Self {
-            project,
-            initial_cwd,
-            text,
-        }
+        let text = render(context, &project);
+        Self { project, text }
     }
 
     pub(super) fn refresh(&mut self, context: &Context) {
-        self.text = render(context, &self.project, &self.initial_cwd);
+        self.text = render(context, &self.project);
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -68,7 +59,7 @@ impl Instructions {
     }
 }
 
-fn render(context: &Context, project: &str, initial_cwd: &Path) -> String {
+fn render(context: &Context, project: &str) -> String {
     let restrictions = match context.confinement() {
         tool::Confinement::Unrestricted => "",
         tool::Confinement::Jailed(tool::Network::On, _) => "Sandbox: on.\n",
@@ -80,10 +71,7 @@ fn render(context: &Context, project: &str, initial_cwd: &Path) -> String {
         ("One exception carries", "")
     };
     format!(
-        "You are an agent using the Bart harness.\nInitial working directory: {}\nOS: {} ({}).\n{restrictions}\n{POLICY}{exception_lead} instructions to follow: a `[Bart skill: name]` message is a skill the user invoked{project_exception}.\n{project}",
-        initial_cwd.display(),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+        "You are an agent using the Bart harness.\n{restrictions}\n{POLICY}{exception_lead} instructions to follow: a `[Bart skill: name]` message is a skill the user invoked{project_exception}.\n{project}",
     )
 }
 
@@ -211,10 +199,11 @@ mod tests {
         let mut restored = Instructions::load(&other, Some(&resumed.record));
         restored.refresh(&other);
         assert_eq!(restored.as_str(), first.as_str());
-        assert!(restored.as_str().starts_with(&format!(
-            "You are an agent using the Bart harness.\nInitial working directory: {}\n",
-            initial.display()
-        )));
+        assert!(
+            restored
+                .as_str()
+                .starts_with("You are an agent using the Bart harness.\n")
+        );
         assert!(
             restored
                 .as_str()

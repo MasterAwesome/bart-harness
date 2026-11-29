@@ -11,7 +11,7 @@ use super::{
 };
 use capture::{Capture, Earlier, EarlierNotes, Effects, Participation, denied_prior};
 use host::{End, Lease, Slot, start_cell};
-pub(in crate::tool) use host::{Interpreter, identity};
+pub(in crate::tool) use host::Interpreter;
 
 mod capture;
 mod escape;
@@ -63,7 +63,6 @@ impl Arguments {
 }
 
 pub(super) struct Surface<'a> {
-    pub(super) python: &'a str,
     pub(super) escape: bool,
     pub(super) web_search: bool,
     pub(super) display: bool,
@@ -98,7 +97,7 @@ fn header(surface: &Surface<'_>) -> String {
         ""
     };
     format!(
-        "{python}. Cells run in one persistent interpreter that starts in the working directory; \
+        "Cells run in one persistent interpreter that starts in the working directory; \
          variables and imports last until it restarts. The standard library and user-installed \
          packages are importable. Already imported: collections, json, os, pathlib, re, sys, time.\n\n\
          The stub below documents the built-in helpers. Call them; do not redeclare them.\n\n\
@@ -121,7 +120,6 @@ fn header(surface: &Surface<'_>) -> String {
          cell[N].output and cell[N].run[M] are the saved files, usable without printing: \
          for line in open(cell[N].output) reads large JSONL; read(path, offset, limit) shows a slice.\n\n\
          ```python\n# builtins.pyi: Bart additions. @auto_display marks helpers that print a view when called bare.\n",
-        python = surface.python,
         output_kib = super::OUTPUT_BUDGET_BYTES / 1024,
         cell_secs = CELL_TIMEOUT.as_secs(),
     )

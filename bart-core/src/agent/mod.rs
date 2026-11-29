@@ -726,7 +726,7 @@ impl Session {
         ));
         let archive = self.archive_context(&evidence).await?;
         let instructions = self.instructions.as_str().to_owned();
-        let definitions = tool::definitions(&self.context).await;
+        let definitions = tool::definitions(&self.context);
         let summary_definitions = definitions.clone();
         let plan = tokio::task::spawn_blocking(move || {
             handoff::Plan::new(
@@ -852,7 +852,7 @@ impl Session {
         self.refresh_instructions();
         on_event.event(Event::Accounting(self.accounting()));
         on_event.flush().await;
-        let definitions = tool::definitions(&self.context).await;
+        let definitions = tool::definitions(&self.context);
         let request = self.routing.request(
             self.journal.model_context().messages(),
             &definitions,
@@ -904,7 +904,7 @@ impl Session {
             if accounting.context_tokens >= budget.compaction_threshold() && !continuing {
                 self.compact_with(on_event, 0).await?;
             }
-            let definitions = tool::definitions(&self.context).await;
+            let definitions = tool::definitions(&self.context);
             self.journal
                 .record_prompt(self.instructions.as_str(), &definitions)
                 .await;

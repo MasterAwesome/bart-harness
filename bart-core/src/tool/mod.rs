@@ -29,7 +29,7 @@ pub(crate) use web::Route as WebRoute;
 
 pub(crate) const EMPTY_CELL_REFUSAL: &str = "No code was sent; nothing ran.";
 
-pub(crate) const OUTPUT_BUDGET_BYTES: usize = 32 * 1024;
+pub(crate) const OUTPUT_BUDGET_BYTES: usize = 24 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundJobs {
@@ -65,7 +65,6 @@ pub struct Context {
     pub live: Arc<Live>,
     pub(crate) diagnostics: Option<Arc<crate::diagnostics::Log>>,
     interpreter: python::Interpreter,
-    python: tokio::sync::Mutex<Option<(Confinement, Arc<str>)>>,
     web: std::sync::Mutex<Option<WebRoute>>,
     identity: std::sync::Mutex<Option<Identity>>,
 }
@@ -161,7 +160,6 @@ impl Context {
             live: Arc::default(),
             diagnostics: None,
             interpreter: python::Interpreter::default(),
-            python: tokio::sync::Mutex::default(),
             web: std::sync::Mutex::default(),
             identity: std::sync::Mutex::default(),
         })
@@ -287,23 +285,6 @@ impl Context {
         (cleanup, closed.and(restart))
     }
 
-    // Cache the Python version, even if detection fails, so the tool description stays stable.
-    // Check again when sandbox settings change: the sandbox may use a different Python.
-    async fn python(&self) -> Arc<str> {
-        let confinement = self.confinement();
-        let mut known = self.python.lock().await;
-        if let Some((asked, name)) = &*known
-            && *asked == confinement
-        {
-            return Arc::clone(name);
-        }
-        let name: Arc<str> = python::identity(self)
-            .await
-            .map_or_else(|| "python3".into(), Into::into);
-        *known = Some((confinement, Arc::clone(&name)));
-        name
-    }
-
     pub fn python_inventory(&self) -> String {
         self.interpreter.inventory()
     }
@@ -341,11 +322,9 @@ impl Context {
 }
 
 #[must_use]
-pub(crate) async fn definitions(context: &Context) -> Vec<Definition> {
-    let python = context.python().await;
+pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
     let mcp_servers = context.mcp().names();
     vec![python::definition(&python::Surface {
-        python: &python,
         escape: context.confinement().escape() == Escape::Offered,
         web_search: context.searches(),
         display: context.sees_images(),

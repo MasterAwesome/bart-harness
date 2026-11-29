@@ -13,7 +13,6 @@ impl Recorder {
         Self::from_writer(
             Writer::lock(File::open(path).unwrap()).unwrap(),
             String::new(),
-            PathBuf::new(),
         )
     }
 }
