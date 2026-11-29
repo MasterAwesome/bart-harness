@@ -314,7 +314,7 @@ class Result:
             yield result._heading()
             if head is not None or tail is not None:
                 text = self._slice_view(file, result, head, tail)
-                if text:
+                if text is not None:
                     yield "\n" + text
                 return
             remaining = os.fstat(file.fileno()).st_size
@@ -341,8 +341,16 @@ class Result:
             if tail_lines is not None:
                 tail_lines.append(raw)
         if not total:
-            return ""
-        decode = lambda rows: b"".join(rows).decode("utf-8", errors="backslashreplace").rstrip("\r\n")
+            return None
+
+        def decode(rows):
+            text = b"".join(rows).decode("utf-8", errors="backslashreplace")
+            if text.endswith("\r\n"):
+                return text[:-2]
+            if text.endswith("\n"):
+                return text[:-1]
+            return text
+
         if head is not None and tail is not None:
             if head + tail >= total:
                 extra = total - len(head_lines)
@@ -350,16 +358,21 @@ class Result:
                 return decode(head_lines + tail_part)
             omitted = total - head - tail
             marker = _bart(result._kind(), f"{result._reference} {omitted} lines omitted")
-            return "\n".join(p for p in (decode(head_lines), marker, decode(list(tail_lines))) if p)
+            parts = [
+                *([] if not head_lines else [decode(head_lines)]),
+                marker,
+                *([] if not tail_lines else [decode(list(tail_lines))]),
+            ]
+            return "\n".join(parts)
         if head is not None:
             if head >= total:
                 return decode(head_lines)
             marker = _bart(result._kind(), f"{result._reference} {total - head} lines omitted")
-            return "\n".join(p for p in (decode(head_lines), marker) if p)
+            return "\n".join([*([] if not head_lines else [decode(head_lines)]), marker])
         if tail >= total:
             return decode(list(tail_lines))
         marker = _bart(result._kind(), f"{result._reference} {total - tail} lines omitted")
-        return "\n".join(p for p in (marker, decode(list(tail_lines))) if p)
+        return "\n".join([marker, *([] if not tail_lines else [decode(list(tail_lines))])])
 
     def _display(self):
         for part in self._view_parts():
@@ -730,7 +743,10 @@ class _ReadText(Text):
             yield _bart("read", f"{name}: {status}")
             return
         count = self.count("\n") + (not self.endswith("\n"))
-        yield _bart("read", f"{name}:{first}-{first + count - 1}")
+        if first is None:
+            yield _bart("read", f"{name}:tail ({count} lines)")
+        else:
+            yield _bart("read", f"{name}:{first}-{first + count - 1}")
         start = 0
         index = first
         while start < len(self):
@@ -738,9 +754,12 @@ class _ReadText(Text):
             if end < 0:
                 end = len(self)
             row = self[start:end].removesuffix("\r")
-            yield f"\n{index:6d}\t{row}"
+            if index is None:
+                yield f"\n{row}"
+            else:
+                yield f"\n{index:6d}\t{row}"
+                index += 1
             start = end + 1
-            index += 1
 
     def __repr__(self):
         return "".join(self._view_parts())
@@ -768,33 +787,109 @@ def read(path, offset=1, limit=None):
         with file:
             if offset < 0:
                 first = 1
-                if limit != 0:
-                    ring = collections.deque(maxlen=-offset)
-                    while scanned < MAX_SCAN_BYTES:
-                        part = file.readline(min(_CHUNK, MAX_SCAN_BYTES - scanned))
-                        if not part:
-                            counted_all = True
-                            break
-                        scanned += len(part)
-                        if ring and not ring[-1].endswith(b"\n"):
-                            ring[-1] = ring[-1] + part
+                if info.st_size == 0 and not file.peek(1):
+                    counted_all = True
+                elif limit != 0:
+                    if info.st_size == 0:
+                        ring = collections.deque(maxlen=-offset)
+                        while scanned < MAX_SCAN_BYTES:
+                            part = file.readline(min(_CHUNK, MAX_SCAN_BYTES - scanned))
+                            if not part:
+                                counted_all = True
+                                break
+                            scanned += len(part)
+                            if ring and not ring[-1].endswith(b"\n"):
+                                ring[-1] = ring[-1] + part
+                            else:
+                                ring.append(part)
+                                total += 1
                         else:
-                            ring.append(part)
-                            total += 1
+                            counted_all = not file.peek(1)
+                        if not counted_all:
+                            raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
+                                            f"the requested range of {path} was complete")
+                        rows = list(ring)
+                        if limit is not None:
+                            rows = rows[:limit]
+                        first = max(1, total - len(ring) + 1)
+                        for row in rows:
+                            if len(data) + len(row) > MAX_FILE_BYTES:
+                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
+                                                "read a smaller range with offset and limit")
+                            data.extend(row)
                     else:
-                        counted_all = not file.peek(1)
-                    if not counted_all:
-                        raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
-                                        f"the end of {path} was reached")
-                    rows = list(ring)
-                    if limit is not None:
-                        rows = rows[:limit]
-                    first = max(1, total - len(ring) + 1)
-                    for row in rows:
-                        if len(data) + len(row) > MAX_FILE_BYTES:
-                            raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
-                                            "read a smaller range with offset and limit")
-                        data.extend(row)
+                        need = -offset
+                        pos = info.st_size
+                        newlines = 0
+                        target = None
+                        start_byte = 0
+                        found = False
+                        while pos > 0 and scanned < MAX_SCAN_BYTES:
+                            step = min(_CHUNK, pos, MAX_SCAN_BYTES - scanned)
+                            pos -= step
+                            file.seek(pos)
+                            part = file.read(step)
+                            scanned += len(part)
+                            if target is None:
+                                target = need + (1 if part.endswith(b"\n") else 0)
+                            count = part.count(b"\n")
+                            if newlines + count >= target:
+                                idx = len(part)
+                                for _ in range(target - newlines):
+                                    idx = part.rfind(b"\n", 0, idx)
+                                start_byte = pos + idx + 1
+                                found = True
+                                break
+                            newlines += count
+                        if not found:
+                            if pos != 0:
+                                raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
+                                                f"the requested range of {path} was complete")
+                            start_byte = 0
+                        file.seek(start_byte)
+                        remaining = info.st_size - start_byte
+                        if limit is None:
+                            if remaining > MAX_FILE_BYTES:
+                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
+                                                "read a smaller range with offset and limit")
+                            while remaining > 0:
+                                part = file.read(min(_CHUNK, remaining))
+                                if not part:
+                                    break
+                                remaining -= len(part)
+                                data.extend(part)
+                        else:
+                            taken = 0
+                            while taken < limit and remaining > 0:
+                                step = min(_CHUNK, remaining, MAX_FILE_BYTES - len(data) + 1)
+                                part = file.readline(step)
+                                if not part:
+                                    break
+                                remaining -= len(part)
+                                if len(data) + len(part) > MAX_FILE_BYTES:
+                                    raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
+                                                    "read a smaller range with offset and limit")
+                                data.extend(part)
+                                if part.endswith(b"\n"):
+                                    taken += 1
+                        if start_byte == 0:
+                            first = 1
+                            counted_all = True
+                        elif start_byte <= MAX_SCAN_BYTES - scanned:
+                            file.seek(0)
+                            prior = 0
+                            left = start_byte
+                            while left > 0:
+                                part = file.read(min(_CHUNK, left))
+                                if not part:
+                                    break
+                                left -= len(part)
+                                prior += part.count(b"\n")
+                            first = prior + 1
+                            counted_all = True
+                        else:
+                            first = None
+                            counted_all = False
             else:
                 first = max(1, offset)
                 last = None if limit is None else first + limit - 1

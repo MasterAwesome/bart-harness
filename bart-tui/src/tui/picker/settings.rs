@@ -224,7 +224,10 @@ impl SettingsPicker {
                 .enumerate()
                 .map(|(i, t)| {
                     (
-                        Clean::new(t.as_ref().map_or("default", |tier| tier.id.as_str())),
+                        Clean::new(
+                            t.as_ref()
+                                .map_or("Use provider setting", |tier| tier.id.as_str()),
+                        ),
                         i == index,
                     )
                 })
@@ -895,16 +898,14 @@ mod tests {
         ];
         picker.context_loaded(&responses, "m".into(), Some(model));
         picker.menu.select_key(TIER);
-        assert!(
-            picker
-                .sections()
-                .iter()
-                .flat_map(|s| &s.rows)
-                .find(|r| r.key == TIER)
-                .unwrap()
-                .detail
-                .is_empty()
-        );
+        let tier_row = picker
+            .sections()
+            .into_iter()
+            .flat_map(|s| s.rows)
+            .find(|r| r.key == TIER)
+            .unwrap();
+        assert!(tier_row.detail.is_empty());
+        assert_eq!(&*tier_row.options[0].0, "Use provider setting");
         assert_eq!(
             picker.key(key(KeyCode::Left), None),
             Choice::Prefer(Change::ServiceTier(Some("turbo".into())))

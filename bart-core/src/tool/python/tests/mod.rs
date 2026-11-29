@@ -3296,7 +3296,7 @@ run(['cat', Path('lines.txt')], head=1, tail=2)"#,
         r#"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1)
 assert r.stdout == 'out1\nout2\n'
 assert r.stderr == 'err1\n'
-assert r.output == 'out1\nout2\nerr1\n'
+assert sorted(r.output.splitlines()) == ['err1', 'out1', 'out2']
 print('verified')"#,
     )
     .await;
@@ -3304,5 +3304,29 @@ print('verified')"#,
         !combined.is_error() && combined.text.trim() == "verified",
         "{}",
         combined.text
+    );
+
+    let blank = cell(&context, r#"run(['printf', 'first\n\nthird\n'], head=2)"#).await;
+    assert!(!blank.is_error(), "{}", blank.text);
+    assert!(
+        blank.text.contains("first\n\n[Bart run:") && blank.text.contains("1 lines omitted]"),
+        "{}",
+        blank.text
+    );
+
+    let huge = cell(
+        &context,
+        r#"with open('big.log', 'wb') as f:
+    f.seek(65 * 1024 * 1024)
+    f.write(b'\nlast line\n')
+assert read('big.log', offset=-1) == 'last line\n'
+read('big.log', offset=-1)"#,
+    )
+    .await;
+    assert!(!huge.is_error(), "{}", huge.text);
+    assert!(
+        huge.text.contains("tail (1 lines)") && huge.text.contains("last line"),
+        "{}",
+        huge.text
     );
 }

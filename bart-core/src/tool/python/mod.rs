@@ -10,8 +10,8 @@ use super::{
     parse_arguments,
 };
 use capture::{Capture, Earlier, EarlierNotes, Effects, Participation, denied_prior};
-use host::{End, Lease, Slot, start_cell};
 pub(in crate::tool) use host::Interpreter;
+use host::{End, Lease, Slot, start_cell};
 
 mod capture;
 mod escape;

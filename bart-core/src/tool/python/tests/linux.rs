@@ -172,3 +172,19 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     );
     text(&context, "saved", "42").await;
 }
+
+#[tokio::test]
+async fn negative_read_offset_tails_zero_size_procfs_files() {
+    let dir = TempDir::new("python-proc-tail");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let output = cell(
+        &context,
+        "text = read('/proc/self/status', offset=-1)\nassert text and len(text.splitlines()) == 1\nprint('proc-ok')",
+    )
+    .await;
+    assert!(
+        !output.is_error() && output.text.trim() == "proc-ok",
+        "{}",
+        output.text
+    );
+}
