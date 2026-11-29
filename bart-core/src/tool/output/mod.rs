@@ -483,8 +483,10 @@ pub(in crate::tool) struct SavedStream {
     pub(in crate::tool) incomplete: Option<String>,
 }
 
+const RAW_STREAMS: [&str; 3] = ["stdout", "stderr", "combined"];
+
 pub(in crate::tool) struct Collector {
-    streams: Option<[io::Result<Artifact>; 2]>,
+    streams: Option<[io::Result<Artifact>; 3]>,
     capture_failure: Option<CaptureFailure>,
     budget: usize,
     head: String,
@@ -588,16 +590,20 @@ impl Collector {
     pub(super) async fn start_streams(&mut self) {
         let storage = Arc::clone(&self.output.storage);
         let path = self.output.path.clone();
-        let references = ["stdout", "stderr"].map(|stream| match self.name {
+        let references = RAW_STREAMS.map(|stream| match self.name {
             Name::Process { cell, call } => format!("cell[{cell}].{stream}[{call}]"),
+            Name::Job(id) if stream == "combined" => format!("job[{id}].output_file.path"),
             Name::Job(id) => format!("job[{id}].{stream}_file.path"),
             _ => unreachable!("only command collectors capture streams"),
         });
         self.streams = Some(
             tokio::task::spawn_blocking(move || {
-                [0, 1].map(|i| {
-                    let path = path.with_extension(["stdout", "stderr"][i]);
-                    Artifact::create(path, references[i].clone(), &storage)
+                std::array::from_fn(|i| {
+                    Artifact::create(
+                        path.with_extension(RAW_STREAMS[i]),
+                        references[i].clone(),
+                        &storage,
+                    )
                 })
             })
             .await
@@ -606,14 +612,17 @@ impl Collector {
     }
 
     pub(super) fn stream_bytes(&mut self, source: usize, bytes: &[u8]) {
-        if let Some(streams) = &mut self.streams
-            && let Ok(artifact) = &mut streams[source]
-        {
-            artifact.write(bytes, b"");
+        if let Some(streams) = &mut self.streams {
+            for index in [source, 2] {
+                if let Ok(artifact) = &mut streams[index] {
+                    artifact.write(bytes, b"");
+                }
+            }
         }
     }
 
-    pub(super) fn saved_streams(&self, ended: [bool; 2]) -> [SavedStream; 2] {
+    pub(super) fn saved_streams(&self, ended: [bool; 2]) -> [SavedStream; 3] {
+        let ended = [ended[0], ended[1], ended[0] && ended[1]];
         std::array::from_fn(|i| {
             let incomplete = match &self.streams.as_ref().expect("streams started")[i] {
                 Err(error) => Some(format!("cannot save stream: {error}")),
@@ -625,13 +634,13 @@ impl Collector {
                 Ok(_) => None,
             };
             SavedStream {
-                path: self.output.path.with_extension(["stdout", "stderr"][i]),
+                path: self.output.path.with_extension(RAW_STREAMS[i]),
                 incomplete,
             }
         })
     }
 
-    pub(super) fn finish_streams(&mut self, ended: [bool; 2]) -> Option<[SavedStream; 2]> {
+    pub(super) fn finish_streams(&mut self, ended: [bool; 2]) -> Option<[SavedStream; 3]> {
         self.streams.as_ref()?;
         for artifact in self.streams.iter_mut().flatten().flatten() {
             artifact.finalize();

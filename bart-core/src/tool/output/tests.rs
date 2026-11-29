@@ -228,8 +228,9 @@ async fn raw_stream_artifacts_obey_quotas_and_report_capture_and_save_failures()
             }
             _ => unreachable!(),
         }
-        let [stdout, _] = collector.finish_streams([true; 2]).unwrap();
+        let [stdout, _, combined] = collector.finish_streams([true; 2]).unwrap();
         assert!(stdout.incomplete.is_some(), "{failure}: {stdout:?}");
+        assert_eq!(combined.incomplete.is_none(), failure == "create");
         let saved = fs::read(stdout.path).unwrap();
         match failure {
             "file" => assert_eq!(saved.len(), MAX_FILE_BYTES),

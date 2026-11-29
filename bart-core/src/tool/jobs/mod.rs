@@ -256,12 +256,12 @@ impl Jobs {
         let job = state.running.get_mut(&id).expect("reserved job slot");
         job.handoff = Some(send);
         job.background = true;
-        let [stdout_file, stderr_file] = collector.saved_streams([false; 2]);
+        let [stdout_file, stderr_file, combined_file] = collector.saved_streams([false; 2]);
         job.capture = Some(serde_json::json!({
             "return_code": null, "outcome": null, "timed_out": false, "state": super::process::RUNNING,
             "reference": super::output::Name::Job(id).reference(),
             "cleanup_error": null, "retained_job": null,
-            "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file,
+            "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file, "combined_file": combined_file,
         }));
         let display = command.display();
         let mut run = live.start(&format!("job {id}: {display}"), &display, Some(id));

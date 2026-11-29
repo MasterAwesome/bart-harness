@@ -240,10 +240,16 @@ def _bart(kind, fields):
 class Result:
     """A command result with an attributed display and complete stream accessors."""
 
-    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, state):
+    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, state, combined_file):
         self.return_code = return_code
-        self.stdout_file = SavedStream(**stdout_file, reference=reference.replace(".run[", ".stdout[") if reference.startswith("cell[") else f"{reference}.stdout_file.path")
-        self.stderr_file = SavedStream(**stderr_file, reference=reference.replace(".run[", ".stderr[") if reference.startswith("cell[") else f"{reference}.stderr_file.path")
+        def saved(data, stream, field):
+            ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("cell[")
+                   else f"{reference}.{field}_file.path")
+            return SavedStream(**data, reference=ref)
+
+        self.stdout_file = saved(stdout_file, "stdout", "stdout")
+        self.stderr_file = saved(stderr_file, "stderr", "stderr")
+        self.output_file = saved(combined_file, "combined", "output")
         self.outcome = outcome
         self.timed_out = timed_out
         self.cleanup_error = cleanup_error
@@ -282,13 +288,7 @@ class Result:
 
     @property
     def output(self):
-        result = self._snapshot()
-        incomplete = (
-            result._output["completeness"]
-            if result._output["completeness"] != "complete"
-            else (result.stdout_file.incomplete or result.stderr_file.incomplete)
-        )
-        return self._complete_text(SavedStream(result._output["path"], incomplete, result._reference), "output")
+        return self._complete_text(self._snapshot().output_file, "output")
 
     def __repr__(self):
         return "".join(self._view_parts())
@@ -492,7 +492,7 @@ class Job(Result):
         return Result(**_call("job", id=self.id))
 
     def __getattr__(self, name):
-        if name in ("return_code", "outcome", "stdout_file", "stderr_file", "timed_out", "cleanup_error", "retained_job"):
+        if name in ("return_code", "outcome", "stdout_file", "stderr_file", "output_file", "timed_out", "cleanup_error", "retained_job"):
             return getattr(self._snapshot(), name)
         raise AttributeError(name)
 
@@ -607,6 +607,12 @@ class Cell:
         number = self._number
         return _Numbered(f"cell[{number}].stderr", f"run-{number}-",
                          lambda call: _saved(f"run-{number}-{call}.stderr", f"cell[{number}].stderr[{call}]"))
+
+    @property
+    def combined(self):
+        number = self._number
+        return _Numbered(f"cell[{number}].combined", f"run-{number}-",
+                         lambda call: _saved(f"run-{number}-{call}.combined", f"cell[{number}].combined[{call}]"))
 
     @property
     def run(self):

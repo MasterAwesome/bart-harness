@@ -2961,7 +2961,7 @@ j = bg_run(['bash', '-c', 'echo first; echo warning >&2; echo READY; while [ ! -
         &context,
         r#"
 assert j.outcome is None and j.return_code is None
-for access in [lambda: j.stdout, lambda: j.stderr, lambda: bool(j)]:
+for access in [lambda: j.output, lambda: j.stdout, lambda: j.stderr, lambda: bool(j)]:
     try:
         access()
     except BartError:
@@ -2984,6 +2984,7 @@ print(j)
 assert j.stdout == 'first\nREADY\nfinal\n' and j.stderr == 'warning\n'
 assert j.outcome == {'exit': 7} and j.return_code == 7 and not j
 assert j.stdout_file.incomplete is None and j.stderr_file.incomplete is None
+assert sorted(j.output.splitlines()) == ['READY', 'final', 'first', 'warning']
 assert not j.timed_out and j.cleanup_error is None
 print(j)
 "#,
@@ -3297,6 +3298,16 @@ run(['cat', Path('lines.txt')], head=1, tail=2)"#,
 assert r.stdout == 'out1\nout2\n'
 assert r.stderr == 'err1\n'
 assert sorted(r.output.splitlines()) == ['err1', 'out1', 'out2']
+raw = run(['printf', r'\033[31mok\r\000'])
+assert raw.output == '\x1b[31mok\r\0' and raw.output_file.path.read_bytes() == raw.output.encode()
+assert run(['printf', 'ok']).output == 'ok'
+binary = run(['printf', r'\377'])
+try:
+    binary.output
+except BartError as error:
+    assert 'not UTF-8' in str(error) and binary.output_file.path.read_bytes() == b'\xff'
+else:
+    raise AssertionError('invalid combined UTF-8 was accepted')
 print('verified')"#,
     )
     .await;

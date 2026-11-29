@@ -274,6 +274,7 @@ fn types(one_turn: bool, display: bool) -> String {
     stdout: str                  # complete text; raises BartError if capture is incomplete or not UTF-8
     stderr: str
     stdout_file: SavedStream     # exact bytes at .path; .incomplete is None or the reason
+    output_file: SavedStream     # raw bytes in capture order
     stderr_file: SavedStream
     outcome: dict | str | None   # {{"exit": n}}, {{"signal": n}}, "killed" or "unknown"; None while running
     timed_out: bool
@@ -304,7 +305,7 @@ class Edit(TypedDict, total=False):
 # Saved artifacts by the number shown for them; the paths work with read() and run().
 job: Mapping[int, Job]
 cell: Mapping[int, Cell]     # Path objects: .code, .output, .status (JSONL process outcomes) and, per run number M,
-                             # .run[M] (combined log), .stdout[M], .stderr[M] (raw bytes)
+                             # .run[M] (display log), .combined[M], .stdout[M], .stderr[M] (raw bytes)
 image: Mapping[int, Path]    # images by the N in "image[N]"
 paste: Mapping[int, Path]    # text the user attached, by the N in "paste[N]"
 history: Mapping[int, Path]  # earlier context saved as JSON messages: json.loads(read(history[N]))

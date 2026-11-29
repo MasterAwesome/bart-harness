@@ -46,6 +46,7 @@ pub(in crate::tool) struct ProgramResult {
     pub(in crate::tool) output_file: SavedArtifact,
     pub(in crate::tool) stdout_file: SavedStream,
     pub(in crate::tool) stderr_file: SavedStream,
+    combined_file: SavedStream,
     pub(in crate::tool) outcome: JobOutcome,
     pub(in crate::tool) timed_out: bool,
     pub(in crate::tool) cleanup_error: Option<String>,
@@ -207,7 +208,7 @@ impl Process {
             )
             .await;
         let mut adopted = None;
-        let (outcome, output_file, [stdout_file, stderr_file], observation) = loop {
+        let (outcome, output_file, streams, observation) = loop {
             match result {
                 Collected::Detached => unreachable!("foreground commands cannot detach"),
                 Collected::Done {
@@ -259,13 +260,7 @@ impl Process {
                 }
             }
         };
-        ProgramResult::new(
-            outcome,
-            output_file,
-            [stdout_file, stderr_file],
-            observation,
-            adopted,
-        )
+        ProgramResult::new(outcome, output_file, streams, observation, adopted)
     }
 
     async fn collect(
@@ -561,7 +556,7 @@ impl ProgramResult {
     fn new(
         outcome: JobOutcome,
         output_file: SavedArtifact,
-        [stdout_file, stderr_file]: [SavedStream; 2],
+        [stdout_file, stderr_file, combined_file]: [SavedStream; 3],
         observation: Observation,
         adopted: Option<u32>,
     ) -> Self {
@@ -575,6 +570,7 @@ impl ProgramResult {
             output_file,
             stdout_file,
             stderr_file,
+            combined_file,
             outcome,
             timed_out: observation.timed_out,
             cleanup_error: observation.cleanup_error,
@@ -599,7 +595,7 @@ enum Collected {
         outcome: JobOutcome,
         completion: Completion,
         observation: Observation,
-        streams: Option<Box<[SavedStream; 2]>>,
+        streams: Option<Box<[SavedStream; 3]>>,
     },
     Adopt(Box<(Process, Collector, JobOutcome)>),
 }
