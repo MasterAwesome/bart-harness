@@ -763,7 +763,7 @@ class _ReadText(Text):
             if index is None:
                 yield f"\n{row}"
             else:
-                yield f"\n{index:6d}\t{row}"
+                yield f"\n{index}|{row}"
                 index += 1
             start = end + 1
 

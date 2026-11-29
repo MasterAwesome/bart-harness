@@ -757,12 +757,8 @@ async fn read_returns_complete_raw_text_and_displays_bounded_views() {
             .text
             .lines()
             .filter_map(|row| {
-                let row = row.trim_start();
-                let split = row.find(char::is_whitespace)?;
-                Some((
-                    row[..split].parse::<usize>().ok()?,
-                    row[split..].trim_start(),
-                ))
+                let (number, text) = row.split_once('|')?;
+                Some((number.parse::<usize>().ok()?, text))
             })
             .collect();
         assert_eq!(rows, expected, "{code}");
@@ -801,7 +797,7 @@ print('stored silently')"#,
         let cut = cell(&context, code).await;
         assert!(!cut.is_error(), "{}", cut.text);
         assert!(
-            cut.text.contains("     1\t") && cut.text.ends_with("     2\tend"),
+            cut.text.contains("1|") && cut.text.ends_with("2|end"),
             "{}",
             cut.text
         );
@@ -814,7 +810,7 @@ print('stored silently')"#,
 assert len(data.splitlines()) == 3000
 assert data.endswith('αβγ' * 20 + '\n')
 view = repr(data)
-assert '  3000\t' in view
+assert '3000|' in view
 assert view.endswith('αβγ' * 20)
 print('complete data; complete numbered representation')"#,
     )
@@ -2650,7 +2646,7 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     assert!(
         output
             .text
-            .starts_with("[Bart read: many.txt:1-5001]\n     1\tαβγ"),
+            .starts_with("[Bart read: many.txt:1-5001]\n1|αβγ"),
         "{}",
         output.text
     );
@@ -2658,11 +2654,11 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     assert!(!output.notes.is_empty());
     let saved = output.saved.unwrap();
     let full = fs::read_to_string(saved.path).unwrap();
-    let end = full[..32768].rfind('\n').unwrap() + 1;
+    let end = full[..full.floor_char_boundary(32768)].rfind('\n').unwrap() + 1;
     assert_eq!(&full[..end], &output.text[..end]);
     assert!(output.text[end..].starts_with("[Bart output:"));
     assert!(output.notes.contains("rest: cell[1].remaining()"));
-    assert!(full.ends_with("  5001\tLAST_SENTINEL\n"));
+    assert!(full.ends_with("5001|LAST_SENTINEL\n"));
     text(&context, "data = read('many.txt')\nassert data.endswith('LAST_SENTINEL\\n')\nassert len(data.splitlines()) == 5001\nprint('raw intact')", "raw intact").await;
 }
 
@@ -3256,8 +3252,8 @@ async fn run_slicing_combined_output_negative_read_offset_and_path_argv() {
     assert!(!tail_read.is_error(), "{}", tail_read.text);
     assert!(
         tail_read.text.contains("[Bart read: lines.txt:4-5]")
-            && tail_read.text.contains("     4\tfour")
-            && tail_read.text.contains("     5\tfive")
+            && tail_read.text.contains("4|four")
+            && tail_read.text.contains("5|five")
             && !tail_read.text.contains("three"),
         "{}",
         tail_read.text
