@@ -12,7 +12,9 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{sync::Mutex, time};
-use tokio_tungstenite::tungstenite::{Error as WsError, Message, Utf8Bytes, error::ProtocolError};
+use tokio_tungstenite::tungstenite::{
+    Bytes, Error as WsError, Message, Utf8Bytes, error::ProtocolError,
+};
 
 use super::{
     Cache, Delta, Error, IDLE_TIMEOUT, Limits, Observer, RESPONSE_BYTES, Request, Resolved,
@@ -76,7 +78,7 @@ impl<'a> RequestKind<'a> {
 #[derive(Default)]
 struct State {
     owner: Option<String>,
-    connection: Option<Connection>,
+    connection: Option<ParkedConnection>,
     turn: Option<Turn>,
     turn_fresh: bool,
     prewarm: Option<Arc<OnceLock<String>>>,
@@ -153,6 +155,64 @@ struct Connection {
     stream: upgrade::Stream,
     cache: Option<(String, u64)>,
     last: Option<Last>,
+}
+
+const KEEPALIVE_INTERVAL: time::Duration = time::Duration::from_secs(25);
+
+struct ParkedConnection {
+    wake: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<Connection>>,
+}
+
+impl ParkedConnection {
+    fn park(mut connection: Connection) -> Self {
+        let (wake, mut stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut ping = time::interval_at(
+                time::Instant::now() + KEEPALIVE_INTERVAL,
+                KEEPALIVE_INTERVAL,
+            );
+            ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+            loop {
+                enum Action {
+                    Ping,
+                    FlushPong,
+                    FlushClose,
+                }
+                let action = tokio::select! {
+                    biased;
+                    _ = &mut stop => return Some(connection),
+                    _ = ping.tick() => Action::Ping,
+                    frame = connection.stream.next() => match frame?.ok()? {
+                        Message::Ping(_) => Action::FlushPong,
+                        Message::Close(_) => Action::FlushClose,
+                        Message::Pong(_) => continue,
+                        _ => return None,
+                    },
+                };
+                let write = async {
+                    match action {
+                        Action::Ping => connection.stream.send(Message::Ping(Bytes::new())).await,
+                        Action::FlushPong | Action::FlushClose => connection.stream.flush().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => return None,
+                    result = time::timeout(KEEPALIVE_INTERVAL, write) => result.ok()?.ok()?,
+                }
+                if matches!(action, Action::FlushClose) {
+                    return None;
+                }
+            }
+        });
+        Self { wake, task }
+    }
+
+    async fn take(self) -> Option<Connection> {
+        drop(self.wake);
+        self.task.await.ok().flatten()
+    }
 }
 
 // What the server stored for `response_id`: the history we sent, its output and the options used.
@@ -297,10 +357,16 @@ async fn receive(
     let slot = state.slot(generate);
     let kind = slot.kind();
     let turn_metadata = turn_metadata_json(request, tokens, kind);
-    let mut connection = state
-        .connection
-        .take()
-        .filter(|connection| connection.cache == owned(request.cache));
+    let mut connection = match state.connection.take() {
+        Some(parked) => parked.take().await.filter(|connection| {
+            connection
+                .cache
+                .as_ref()
+                .map(|(key, window)| (key.as_str(), *window))
+                == request.cache.map(|cache| (cache.key, cache.window))
+        }),
+        None => None,
+    };
     let mut retried = false;
     loop {
         let mut connection = if let Some(connection) = connection.take() {
@@ -372,7 +438,7 @@ async fn receive(
                     options: prepared.options,
                     prefix,
                 });
-                state.connection = Some(connection);
+                state.connection = Some(ParkedConnection::park(connection));
                 return Ok(Outcome::Done(assistant));
             }
             Read::Lost(_) if !retried => retried = true,

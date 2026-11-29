@@ -740,6 +740,65 @@ async fn websocket_upgrade_rejects_unoffered_extensions_and_duplicate_accept() {
     }
 }
 
+async fn parked_socket(capacity: usize) -> (super::ParkedConnection, tokio::io::DuplexStream) {
+    let (client, peer) = tokio::io::duplex(capacity);
+    let io: Box<dyn super::upgrade::Io> = Box::new(client);
+    let stream = Box::new(WebSocketStream::from_raw_socket(io, Role::Client, None).await);
+    (
+        super::ParkedConnection::park(super::Connection {
+            stream,
+            cache: None,
+            last: None,
+        }),
+        peer,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_heartbeats_preserve_the_socket_for_the_next_request() {
+    let (parked, peer) = parked_socket(1024).await;
+    let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+    assert!(matches!(
+        peer.next().await.unwrap().unwrap(),
+        WsMessage::Ping(_)
+    ));
+    let payload = vec![1, 2].into();
+    peer.send(WsMessage::Ping(payload)).await.unwrap();
+    assert_eq!(
+        peer.next().await.unwrap().unwrap(),
+        WsMessage::Pong(vec![1, 2].into())
+    );
+    let mut connection = parked.take().await.unwrap();
+    connection
+        .stream
+        .send(WsMessage::text("next"))
+        .await
+        .unwrap();
+    assert_eq!(peer.next().await.unwrap().unwrap(), WsMessage::text("next"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_close_is_acknowledged_before_discarding_socket() {
+    let (parked, peer) = parked_socket(1024).await;
+    let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+    peer.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(peer.next().await.unwrap().unwrap(), WsMessage::Close(None));
+    assert!(parked.take().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_does_not_wait_for_a_blocked_heartbeat() {
+    let (parked, mut peer) = parked_socket(1).await;
+    // One byte of capacity cannot hold a complete client Ping.
+    assert_eq!(peer.read_u8().await.unwrap(), 0x89);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), parked.take())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn ping_only_websocket_still_hits_idle_timeout() {
     let (client_io, server_io) = tokio::io::duplex(4096);
