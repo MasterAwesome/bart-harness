@@ -39,9 +39,44 @@ chmod 755 "$asset"
 mv -f "$asset" "$dir/bart"
 echo "Installed Bart to $dir/bart"
 case ":$PATH:" in
-*":$dir:"*) echo 'Run bart to get started.' ;;
+*":$dir:"*) exit 0 ;;
+esac
+
+path_ready=true
+add_path() {
+	if grep -Fqx "$line" "$1" 2>/dev/null; then return; fi
+	if printf '\n%s\n' "$line" >> "$1"; then
+		echo "Updated $1"
+	else
+		path_ready=false
+		echo "Could not update $1. To enable the bart command permanently, add this line to your shell startup file:"
+		echo '  export PATH="$HOME/.local/bin:$PATH"'
+	fi
+}
+
+line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac'
+shell=${SHELL:-}
+case "${shell##*/}" in
+bash)
+	profile=$HOME/.profile
+	for file in .bash_profile .bash_login; do
+		if [ -f "$HOME/$file" ]; then profile=$HOME/$file; break; fi
+	done
+	add_path "$profile"
+	add_path "$HOME/.bashrc"
+	;;
+zsh)
+	rcdir=${ZDOTDIR:-$HOME}
+	mkdir -p "$rcdir" || :
+	add_path "$rcdir/.zshrc"
+	;;
 *)
-	echo 'Add this to your shell configuration, then open a new terminal and run bart:'
-	echo "export PATH=\"\$HOME/.local/bin:\$PATH\""
+	echo "Add $dir to PATH in your shell settings, or run $dir/bart directly."
+	exit 0
 	;;
 esac
+if [ "$path_ready" = true ]; then
+	echo 'Open a new terminal to use bart, or run ~/.local/bin/bart now.'
+else
+	echo 'Bart is installed. Run ~/.local/bin/bart to start now.'
+fi

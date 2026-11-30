@@ -13,11 +13,9 @@ A terminal coding harness built in Rust around a single persistent Python interp
 
 ```sh
 curl -fsSL https://github.com/MasterAwesome/bart-harness/releases/latest/download/install.sh | sh
-bart login chatgpt
-cd your-work-folder && bart
 ```
 
-Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Python 3.10+** and **Bash**. Installs to `~/.local/bin` ([inspect install.sh](.github/install.sh)); upgrade in place with `bart update`.
+Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Python 3.10+** and **Bash**. Installs to `~/.local/bin` ([inspect install.sh](.github/install.sh)); upgrade in place with `bart update`. If the install directory is missing from `PATH`, the installer adds it to your Bash or Zsh startup files. Open a new terminal to pick up the change, or use `~/.local/bin/bart` immediately. For other shells, add `~/.local/bin` to `PATH` in your shell settings.
 
 <details>
 <summary>Build from source and optional Linux dependencies</summary>
@@ -29,6 +27,10 @@ Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Python
 - **Containerless sandbox (`--jail` on Linux):** requires a systemd user session, `systemd-run` and `bubblewrap`
 
 </details>
+
+## First run
+
+[Connect a provider](#providers-and-auth), then open a terminal in the project you want to work on and run `bart`.
 
 ## Why Bart performs well
 
