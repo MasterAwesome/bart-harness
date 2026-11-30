@@ -70,12 +70,6 @@ pub struct Place {
     pub confinement: Confinement,
 }
 
-impl Place {
-    pub fn pycache_dir(&self) -> PathBuf {
-        self.spill_dir.with_file_name("pycache")
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Descendants {
     Retain,

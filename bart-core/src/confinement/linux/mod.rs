@@ -339,14 +339,10 @@ fn jail_arguments(place: &Place, tools: &Tools) -> Result<Vec<OsString>, String>
             }
         }
     }
-    let pycache = place.pycache_dir();
     push(&[
         "--ro-bind-try".as_ref(),
         place.spill_dir.as_os_str(),
         place.spill_dir.as_os_str(),
-        "--bind-try".as_ref(),
-        pycache.as_os_str(),
-        pycache.as_os_str(),
     ]);
     push(&[
         "--unshare-pid".as_ref(),

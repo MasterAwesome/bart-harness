@@ -165,10 +165,6 @@ impl Context {
         })
     }
 
-    pub fn pycache_dir(&self) -> PathBuf {
-        self.place().pycache_dir()
-    }
-
     pub fn place(&self) -> Place {
         Place {
             cwd: self.cwd.clone(),

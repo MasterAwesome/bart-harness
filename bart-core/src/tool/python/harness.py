@@ -39,7 +39,7 @@ def _import_paths(original, project, pythonpath, user_site):
     return list(dict.fromkeys([*original[:boundary], *extra, *original[boundary:]]))
 
 
-sys.pycache_prefix = sys.argv[2]
+sys.dont_write_bytecode = True
 _user_site = None
 if (sys.prefix == sys.base_prefix and not os.environ.get("PYTHONNOUSERSITE")
         and (not hasattr(os, "geteuid") or (os.geteuid() == os.getuid() and os.getegid() == os.getgid()))):
@@ -50,7 +50,7 @@ MARKER = sys.argv[1].encode()
 _remaining_barrier = 0
 
 requests = os.fdopen(os.dup(0), "rb")
-_CONFIG = json.loads(sys.argv[3])
+_CONFIG = json.loads(sys.argv[2])
 MAX_REQUEST_BYTES = _CONFIG["request_bytes"]
 _request_failed = False
 replies = os.fdopen(os.dup(1), "w", encoding="utf-8")

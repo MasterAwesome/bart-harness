@@ -226,15 +226,10 @@ impl Running {
         };
         let random = crate::random::bytes::<16>().map_err(failed)?;
         let marker = format!("bart-cell-end-{:032x}", u128::from_ne_bytes(random));
-        let pycache = context.pycache_dir();
-        match std::fs::create_dir(&pycache) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(failed(error)),
-        }
         let mut command = confined("python3", context)?;
         command
             .args([
+                "-B",
                 "-I",
                 "-u",
                 "-c",
@@ -242,7 +237,6 @@ impl Running {
                 HARNESS,
                 &marker,
             ])
-            .arg(&pycache)
             .arg(helper_configuration(context).to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
