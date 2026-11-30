@@ -1,3 +1,4 @@
+mod controls;
 use crate::tui::tasks::Ticket;
 use crate::tui::text::Clean;
 use crate::tui::widgets::confirm::FrameStamp;
@@ -6,6 +7,7 @@ use crate::tui::widgets::{
     field::{Field, Outcome as FieldOutcome},
     menu::{Hint, Menu, Row, Section, State as RowState, row},
 };
+use controls::Toggle;
 
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -36,26 +38,31 @@ enum Interaction {
     Routing(Route, Box<ModelPicker>),
 }
 
-enum Editor {
-    Draft(Field),
-    Saving { field: Field, ticket: Ticket },
-    Changed(Field),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowChoice {
+    Default,
+    Max(u64),
+    Configure,
 }
-impl Editor {
-    fn field(&self) -> &Field {
+
+#[derive(Default)]
+struct Editor {
+    field: Field,
+    pending: Option<Ticket>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Model(Route),
+    Window,
+}
+
+impl Setup {
+    fn row(self) -> &'static str {
         match self {
-            Self::Draft(field) | Self::Saving { field, .. } | Self::Changed(field) => field,
+            Self::Window => CONTEXT,
+            Self::Model(Route::Reviewer) => "Approval",
+            Self::Model(Route::Search) => SEARCH,
         }
-    }
-    fn digits(&self) -> &str {
-        &self.field().digits
-    }
-    fn change(&mut self, digits: String) {
-        let field = Field { digits };
-        *self = match self {
-            Self::Draft(_) => Self::Draft(field),
-            Self::Saving { .. } | Self::Changed(_) => Self::Changed(field),
-        };
     }
 }
 pub(in crate::tui) struct SettingsPicker {
@@ -64,6 +71,7 @@ pub(in crate::tui) struct SettingsPicker {
     mode: Interaction,
     menu: Menu,
     context: Option<Target>,
+    setup: Option<Setup>,
     prompting: bool,
     pub(super) first_run: bool,
 }
@@ -77,6 +85,7 @@ impl SettingsPicker {
             mode: Interaction::Browsing,
             menu: Menu::default(),
             context: None,
+            setup: None,
             prompting: false,
             first_run: false,
         };
@@ -97,8 +106,13 @@ impl SettingsPicker {
     }
 
     pub(super) fn route(&mut self, route: Route, entries: Vec<Entry>) {
-        self.mode =
-            Interaction::Routing(route, Box::new(ModelPicker::providers(entries, true, true)));
+        self.setup = None;
+        let mut picker = ModelPicker::providers(entries, true, true);
+        picker.set_context(match route {
+            Route::Reviewer => "Configure auto approval",
+            Route::Search => "Configure web search",
+        });
+        self.mode = Interaction::Routing(route, Box::new(picker));
     }
 
     pub(super) fn routing(&mut self) -> Option<&mut ModelPicker> {
@@ -132,32 +146,25 @@ impl SettingsPicker {
             model,
             catalog,
         });
-        self.refresh();
         if self.prompting
             && matches!(self.mode, Interaction::Browsing)
             && self.menu.selected_key() == Some(CONTEXT)
         {
-            self.mode = Interaction::Editing(Editor::Draft(Field::default()));
+            self.mode = Interaction::Editing(Editor::default());
         }
+        self.refresh();
     }
 
     pub(super) fn preference_accepted(&mut self, change: &Change, ticket: Ticket) {
         if matches!(change, Change::ContextWindow { .. })
             && let Interaction::Editing(editor) = &mut self.mode
         {
-            *editor = Editor::Saving {
-                field: Field {
-                    digits: editor.digits().into(),
-                },
-                ticket,
-            };
+            editor.pending = Some(ticket);
         }
     }
     pub(super) fn preference_failed(&mut self) {
         if let Interaction::Editing(editor) = &mut self.mode {
-            *editor = Editor::Draft(Field {
-                digits: editor.digits().into(),
-            });
+            editor.pending = None;
         }
     }
     pub(super) fn preferences_saved(
@@ -166,16 +173,20 @@ impl SettingsPicker {
         mcp_retry: Option<Change>,
         ticket: Ticket,
     ) -> (bool, bool) {
+        self.setup = self.setup.filter(|setup| match setup {
+            Setup::Window => true,
+            Setup::Model(Route::Reviewer) => {
+                self.preferences.permissions.approval == preferences.permissions.approval
+            }
+            Setup::Model(Route::Search) => self.preferences.search == preferences.search,
+        });
         self.preferences.clone_from(preferences);
         let retry_added = self.mcp_retry.is_none() && mcp_retry.is_some();
         self.mcp_retry = mcp_retry;
-        let owned = matches!(&self.mode, Interaction::Editing(Editor::Saving { ticket: pending, .. }) if *pending == ticket);
+        let owned =
+            matches!(&self.mode, Interaction::Editing(editor) if editor.pending == Some(ticket));
         if owned {
             self.mode = Interaction::Browsing;
-        } else if let Interaction::Editing(editor) = &mut self.mode {
-            *editor = Editor::Draft(Field {
-                digits: editor.digits().into(),
-            });
         }
         self.refresh();
         if retry_added && matches!(self.mode, Interaction::Browsing) {
@@ -215,7 +226,8 @@ impl SettingsPicker {
     }
 
     fn sections(&self) -> Vec<Section> {
-        let mut sections = settings_sections(&self.preferences, self.mcp_retry.as_ref());
+        let mut sections =
+            settings_sections(&self.preferences, self.mcp_retry.as_ref(), self.setup);
         let rows = &mut sections.last_mut().expect("settings section").rows;
         if let Some((tiers, index)) = self.tier_choices() {
             let mut tier = row(TIER, "", true);
@@ -255,38 +267,42 @@ impl SettingsPicker {
             return row(CONTEXT, "loading catalog…", false);
         };
         let preferences = &self.preferences;
-        if let Err(error) = preferences.window(provider, model, catalog.as_ref()) {
-            return row(CONTEXT, &error, true);
-        }
+        let error = preferences.window(provider, model, catalog.as_ref()).err();
         let current = preferences
             .context_override(provider, model)
             .map(ContextWindow::get);
         let default = catalog.as_ref().and_then(|m| m.context_window);
         let maximum = maximum(catalog.as_ref());
         let custom = current.filter(|&value| Some(value) != maximum);
-        let editing = matches!(self.mode, Interaction::Editing(_));
+        let configuring =
+            self.setup == Some(Setup::Window) || matches!(self.mode, Interaction::Editing(_));
         let mut row = row(CONTEXT, "", true);
+        if let Some(error) = error {
+            row.detail = Clean::new(&error);
+        }
         row.options.push((
             Clean::new(&default.map_or_else(
-                || "unknown".to_owned(),
+                || "default".to_owned(),
                 |n| format!("{} default", tokens(n)),
             )),
-            !editing && current.is_none(),
+            !configuring && current.is_none(),
         ));
         if let Some(max) = maximum {
             row.options.push((
                 Clean::new(&format!("{} max", tokens(max))),
-                !editing && current == Some(max),
+                !configuring && current == Some(max),
             ));
         }
         row.options.push(match &self.mode {
-            Interaction::Editing(editor) => (Clean::new(&format!("{}▏", editor.digits())), true),
+            Interaction::Editing(editor) => {
+                (Clean::new(&format!("{}▏", editor.field.digits)), true)
+            }
             _ => (
-                Clean::new(
-                    &custom
-                        .map_or_else(|| "custom".to_owned(), |n| format!("{} custom", tokens(n))),
-                ),
-                custom.is_some(),
+                Clean::new(&custom.map_or_else(
+                    || "configure…".to_owned(),
+                    |n| format!("{} custom", tokens(n)),
+                )),
+                self.setup == Some(Setup::Window) || custom.is_some(),
             ),
         });
         row
@@ -294,6 +310,9 @@ impl SettingsPicker {
 
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {
         if let Interaction::Routing(route, picker) = &mut self.mode {
+            if matches!(key.code, KeyCode::Right | KeyCode::Tab) {
+                return Choice::Stay;
+            }
             let route = *route;
             return match picker.key(key) {
                 Choice::Cancelled => {
@@ -328,108 +347,95 @@ impl SettingsPicker {
                 _ => Choice::Stay,
             };
         }
-        if self.menu.selected_key() == Some("Tool view") {
-            match key.code {
-                KeyCode::Left => return Choice::Prefer(Change::Ui(crate::preferences::Ui::Cells)),
-                KeyCode::Right => {
-                    return Choice::Prefer(Change::Ui(crate::preferences::Ui::ToolsOnly));
-                }
-                _ => {}
-            }
+        if key.code == KeyCode::Tab {
+            return Choice::Stay;
         }
-        if self.menu.selected_key() == Some("Approval")
-            && self.preferences.permissions.approval.mode() == Mode::Auto
-            && key.code == KeyCode::Enter
+        let setup = self.setup.take();
+        let selected = self.menu.selected_key();
+        if key.code == KeyCode::Enter
+            && let Some(toggle) = selected.and_then(|key| Toggle::find(&self.preferences, key))
         {
-            return Choice::Route(Route::Reviewer);
+            return self.propose(toggle.change);
         }
-        if self.menu.selected_key() == Some(SEARCH) {
-            match (key.code, self.preferences.search.is_some()) {
-                (KeyCode::Left, false) => return Choice::Stay,
-                (KeyCode::Left | KeyCode::Tab, true) => {
-                    return Choice::Prefer(Change::Search(None));
+        match key.code {
+            KeyCode::Enter => match selected {
+                Some("Approval")
+                    if setup == Some(Setup::Model(Route::Reviewer))
+                        || self.preferences.permissions.approval.mode() == Mode::Auto =>
+                {
+                    Choice::Route(Route::Reviewer)
                 }
-                (KeyCode::Right | KeyCode::Enter, _) | (KeyCode::Tab, false) => {
-                    return Choice::Route(Route::Search);
+                Some(SEARCH)
+                    if setup == Some(Setup::Model(Route::Search))
+                        || self.preferences.search.is_some() =>
+                {
+                    Choice::Route(Route::Search)
                 }
-                _ => {}
-            }
-        }
-        if self.menu.selected_key() == Some(CONTEXT) && self.context.is_some() {
-            if matches!(key.code, KeyCode::Tab | KeyCode::Right) {
-                return self.next_context_choice(false);
-            }
-            if key.code == KeyCode::Left {
-                return self.next_context_choice(true);
-            }
-            if let KeyCode::Char(c) = key.code
-                && c.is_ascii_digit()
-            {
-                self.mode = Interaction::Editing(Editor::Draft(Field {
-                    digits: c.to_string(),
-                }));
-                return Choice::Stay;
-            }
-        }
-        if key.code == KeyCode::Left {
-            if self.menu.selected_key() == Some(TIER) {
-                return self.cycle_tier(true);
-            }
-            if self.menu.selected_key() == Some("Approval") {
-                let approval = &self.preferences.permissions.approval;
-                return match approval.mode() {
-                    Mode::Auto => self.propose(Change::Approval(Mode::Manual)),
-                    Mode::Manual => self.propose(Change::Approval(Mode::None)),
-                    Mode::None => match approval.reviewer() {
-                        Some(reviewer) => self.propose(Change::Reviewer(reviewer.clone())),
-                        None => Choice::Route(Route::Reviewer),
-                    },
-                };
-            }
-            return self
-                .menu
-                .selected_key()
-                .map(str::to_owned)
-                .map_or(Choice::Stay, |value| {
-                    if value == CONTEXT || value == RETRY_MCP {
-                        Choice::Stay
-                    } else {
-                        self.choose(&value)
-                    }
-                });
-        }
-        match self.menu.key(key).into() {
-            Choice::Back => Choice::Cancelled,
-            Choice::Activate(value) => self.choose(&value),
-            other => other,
+                Some(RETRY_MCP) => self.mcp_retry.clone().map_or(Choice::Stay, Choice::Prefer),
+                Some(CONTEXT)
+                    if self.context.is_some()
+                        && (setup == Some(Setup::Window) || self.custom_window().is_some()) =>
+                {
+                    self.mode = Interaction::Editing(Editor {
+                        pending: None,
+                        field: Field {
+                            digits: self
+                                .custom_window()
+                                .map_or_else(String::new, |v| v.to_string()),
+                        },
+                    });
+                    Choice::Stay
+                }
+                _ => Choice::Stay,
+            },
+            KeyCode::Left | KeyCode::Right => self.cycle_setting(key.code == KeyCode::Left, setup),
+            _ => match self.menu.key(key).into() {
+                Choice::Back => Choice::Cancelled,
+                other => other,
+            },
         }
     }
 
-    fn choose(&mut self, value: &str) -> Choice {
-        if value == TIER {
-            return self.cycle_tier(false);
-        }
-        if value == RETRY_MCP {
-            return self.mcp_retry.clone().map_or(Choice::Stay, Choice::Prefer);
-        }
-        if value == CONTEXT {
-            if self.context.is_some() {
-                self.mode = Interaction::Editing(Editor::Draft(Field::default()));
-            }
+    fn cycle_setting(&mut self, backwards: bool, setup: Option<Setup>) -> Choice {
+        let Some(key) = self.menu.selected_key() else {
             return Choice::Stay;
-        }
-        let approval = &self.preferences.permissions.approval;
-        if value == "Approval"
-            && approval.mode().next() == Mode::Auto
-            && approval.reviewer().is_none()
-        {
-            return Choice::Route(Route::Reviewer);
-        }
-        let change = setting_change(&self.preferences, value);
-        match change {
-            Some(change) => self.propose(change),
-            None => Choice::Stay,
-        }
+        };
+        let change = match key {
+            TIER => return self.cycle_tier(backwards),
+            CONTEXT if self.context.is_some() => {
+                return self.next_context_choice(backwards, setup == Some(Setup::Window));
+            }
+            SEARCH if self.preferences.search.is_some() => Some(Change::Search(None)),
+            SEARCH => {
+                if setup.is_none() {
+                    self.setup = Some(Setup::Model(Route::Search));
+                }
+                return Choice::Stay;
+            }
+            "Approval" => {
+                let current = if setup == Some(Setup::Model(Route::Reviewer)) {
+                    Mode::Auto
+                } else {
+                    self.preferences.permissions.approval.mode()
+                };
+                let next = if backwards {
+                    current.next().next()
+                } else {
+                    current.next()
+                };
+                if next == Mode::Auto {
+                    self.setup = Some(Setup::Model(Route::Reviewer));
+                    return Choice::Stay;
+                }
+                Some(Change::Approval(next))
+            }
+            "Tool view" => Some(Change::Ui(match self.preferences.ui {
+                crate::preferences::Ui::Cells => crate::preferences::Ui::ToolsOnly,
+                crate::preferences::Ui::ToolsOnly => crate::preferences::Ui::Cells,
+            })),
+            _ => None,
+        };
+        change.map_or(Choice::Stay, |change| self.propose(change))
     }
 
     fn propose(&mut self, change: Change) -> Choice {
@@ -454,7 +460,8 @@ impl SettingsPicker {
         }
     }
 
-    fn next_context_choice(&mut self, backwards: bool) -> Choice {
+    fn next_context_choice(&mut self, backwards: bool, configuring: bool) -> Choice {
+        use WindowChoice::{Configure, Default, Max};
         let Target {
             provider,
             model,
@@ -466,30 +473,35 @@ impl SettingsPicker {
             .context_override(provider, model)
             .map(ContextWindow::get);
         let maximum = maximum(catalog.as_ref());
-        if backwards {
-            return match (current, maximum) {
-                (None, _) => {
-                    self.mode = Interaction::Editing(Editor::Draft(Field::default()));
-                    Choice::Stay
-                }
-                (Some(value), Some(max)) if value != max => match ContextWindow::try_from(max) {
-                    Ok(max) => self.context_change(Some(max)),
-                    Err(error) => Choice::Refused(error),
-                },
-                _ => self.context_change(None),
-            };
-        }
-        match (current, maximum) {
-            (None, Some(maximum)) => match ContextWindow::try_from(maximum) {
-                Ok(maximum) => self.context_change(Some(maximum)),
+        let current = match current {
+            _ if configuring => Configure,
+            None => Default,
+            Some(n) if Some(n) == maximum => Max(n),
+            Some(_) => Configure,
+        };
+        let next = match (current, backwards) {
+            (Default, false) => maximum.map_or(Configure, Max),
+            (Configure, true) => maximum.map_or(Default, Max),
+            (Max(_), false) | (Default, true) => Configure,
+            (Max(_), true) | (Configure, false) => Default,
+        };
+        self.setup = (next == Configure).then_some(Setup::Window);
+        match next {
+            Configure => Choice::Stay,
+            Default => self.context_change(None),
+            Max(value) => match ContextWindow::try_from(value) {
+                Ok(value) => self.context_change(Some(value)),
                 Err(error) => Choice::Refused(error),
             },
-            (Some(value), maximum) if Some(value) != maximum => self.context_change(None),
-            _ => {
-                self.mode = Interaction::Editing(Editor::Draft(Field::default()));
-                Choice::Stay
-            }
         }
+    }
+
+    fn custom_window(&self) -> Option<u64> {
+        let target = self.context.as_ref()?;
+        self.preferences
+            .context_override(&target.provider, &target.model)
+            .map(ContextWindow::get)
+            .filter(|v| Some(*v) != maximum(target.catalog.as_ref()))
     }
 
     fn context_change(&self, tokens: Option<ContextWindow>) -> Choice {
@@ -505,15 +517,15 @@ impl SettingsPicker {
 
     pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
         match &mut self.mode {
-            Interaction::Browsing => self.menu.paste(text),
+            Interaction::Browsing => {
+                self.setup = None;
+                self.menu.paste(text)
+            }
             Interaction::Routing(_, picker) => picker.paste(text),
             Interaction::Confirming(..) => Err("paste refused during confirmation"),
             Interaction::Editing(editor) => {
-                let mut field = Field {
-                    digits: editor.digits().into(),
-                };
-                field.paste(text)?;
-                editor.change(field.digits);
+                editor.field.paste(text)?;
+                editor.pending = None;
                 Ok(())
             }
         }
@@ -522,22 +534,16 @@ impl SettingsPicker {
         let Interaction::Editing(editor) = &mut self.mode else {
             return Choice::Stay;
         };
-        let mut field = Field {
-            digits: editor.digits().into(),
-        };
-        let outcome = field.key(key);
-        if field.digits != editor.digits() {
-            editor.change(field.digits);
-        }
-        match outcome {
+        match editor.field.key(key) {
+            FieldOutcome::Edited => {
+                editor.pending = None;
+                Choice::Stay
+            }
             FieldOutcome::Cancel => {
                 self.mode = Interaction::Browsing;
                 Choice::Stay
             }
-            FieldOutcome::Save(None) if self.prompting => {
-                Choice::Refused("enter the model's context window in tokens".into())
-            }
-            FieldOutcome::Save(tokens) => self.context_change(tokens),
+            FieldOutcome::Save(tokens) => self.context_change(Some(tokens)),
             FieldOutcome::Invalid(error) => Choice::Refused(error),
             FieldOutcome::Stay => Choice::Stay,
         }
@@ -561,14 +567,11 @@ impl SettingsPicker {
             _ => &self.menu,
         }
     }
-    pub(super) fn field(&self) -> Option<&Field> {
-        match &self.mode {
-            Interaction::Editing(editor) => Some(editor.field()),
-            _ => None,
-        }
-    }
     pub(super) fn refresh(&mut self) {
         let selected = self.menu.selected_key().map(str::to_owned);
+        self.setup = self
+            .setup
+            .filter(|setup| selected.as_deref() == Some(setup.row()));
         self.menu.title = if self.first_run {
             "first run: check these settings"
         } else {
@@ -597,28 +600,57 @@ impl SettingsPicker {
                 Hint::Back("Esc back"),
                 Hint::Rows("↑↓ move"),
             ],
+            Some(name) if Toggle::find(&self.preferences, name).is_some() => &[
+                Hint::Rows("Enter toggle"),
+                Hint::Always("Type filter"),
+                Hint::Back("Esc back"),
+            ],
+            Some(CONTEXT) if matches!(self.mode, Interaction::Editing(_)) => {
+                &[Hint::Rows("Enter save tokens"), Hint::Always("Esc cancel")]
+            }
+            Some(CONTEXT)
+                if self.setup == Some(Setup::Window) || self.custom_window().is_some() =>
+            {
+                &[
+                    Hint::Rows("Enter edit tokens"),
+                    Hint::Rows("←→ switch"),
+                    Hint::Back("Esc back"),
+                ]
+            }
             Some(CONTEXT) => &[
-                Hint::Rows("Enter edit"),
                 Hint::Back("Esc back"),
                 Hint::Rows("←→ switch"),
-                Hint::Rows("digits custom"),
                 Hint::Rows("↑↓ move"),
             ],
-            Some("Approval") if self.preferences.permissions.approval.mode() == Mode::Auto => &[
-                Hint::Rows("Enter configure"),
+            Some("Approval")
+                if self.setup == Some(Setup::Model(Route::Reviewer))
+                    || self.preferences.permissions.approval.mode() == Mode::Auto =>
+            {
+                &[
+                    Hint::Rows("Enter configure auto"),
+                    Hint::Rows("←→ mode"),
+                    Hint::Back("Esc back"),
+                    Hint::Rows("↑↓ move"),
+                ]
+            }
+            Some("Approval") => &[
                 Hint::Rows("←→ mode"),
                 Hint::Back("Esc back"),
                 Hint::Rows("↑↓ move"),
             ],
-            Some(SEARCH) => &[
-                Hint::Rows("Enter configure"),
-                Hint::Back("Esc back"),
-                Hint::Rows("← off"),
-                Hint::Rows("Tab toggle"),
-                Hint::Rows("↑↓ move"),
-            ],
+            Some(SEARCH)
+                if self.setup == Some(Setup::Model(Route::Search))
+                    || self.preferences.search.is_some() =>
+            {
+                &[
+                    Hint::Rows("Enter configure web search"),
+                    Hint::Back("Esc back"),
+                    Hint::Rows("←→ change"),
+                    Hint::Rows("↑↓ move"),
+                ]
+            }
             _ => &[
-                Hint::Rows("Enter/←→ change"),
+                Hint::Rows("←→ change"),
                 Hint::Back("Esc back"),
                 Hint::Rows("↑↓ move"),
                 Hint::Always("Type filter"),
@@ -646,51 +678,29 @@ fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.into()
 }
 
-fn setting_change(preferences: &Preferences, key: &str) -> Option<Change> {
+fn settings_sections(
+    preferences: &Preferences,
+    mcp_retry: Option<&Change>,
+    setup: Option<Setup>,
+) -> Vec<Section> {
     let permissions = &preferences.permissions;
-    match key {
-        "Approval" => match (
-            permissions.approval.mode().next(),
-            permissions.approval.reviewer(),
-        ) {
-            (Mode::Auto, Some(reviewer)) => Some(Change::Reviewer(reviewer.clone())),
-            (Mode::Auto, None) => None,
-            (mode, _) => Some(Change::Approval(mode)),
-        },
-        "Sandbox" if cfg!(target_os = "linux") => {
-            Some(Change::Sandbox(!permissions.sandbox.enabled))
-        }
-        "Network" if cfg!(target_os = "linux") && permissions.sandbox.enabled => {
-            Some(Change::Network(match permissions.sandbox.network {
-                Network::On => Network::Off,
-                Network::Off => Network::On,
-            }))
-        }
-        "Diffs" => Some(Change::Diffs(!preferences.diffs)),
-        "Wait for quota resets" => Some(Change::WaitForReset(!preferences.wait_for_reset)),
-        "Reasoning text" => Some(Change::ReasoningSummaries(!preferences.reasoning_summaries)),
-        "Tool view" => Some(Change::Ui(match preferences.ui {
-            crate::preferences::Ui::Cells => crate::preferences::Ui::ToolsOnly,
-            crate::preferences::Ui::ToolsOnly => crate::preferences::Ui::Cells,
-        })),
-        _ => None,
-    }
-}
-
-fn settings_sections(preferences: &Preferences, mcp_retry: Option<&Change>) -> Vec<Section> {
-    let permissions = &preferences.permissions;
-    let setting = |key, state: String| {
-        let mut row = row(key, "", setting_change(preferences, key).is_some());
-        row.options.push((Clean::new(&state), true));
-        row
-    };
     let mut approval = row("Approval", "", true);
     approval.options = [Mode::None, Mode::Manual, Mode::Auto]
         .into_iter()
         .map(|mode| {
             (
-                Clean::literal(mode.name()),
-                mode == permissions.approval.mode(),
+                Clean::literal(
+                    if mode == Mode::Auto && permissions.approval.reviewer().is_none() {
+                        "configure auto…"
+                    } else {
+                        mode.name()
+                    },
+                ),
+                if setup == Some(Setup::Model(Route::Reviewer)) {
+                    mode == Mode::Auto
+                } else {
+                    mode == permissions.approval.mode()
+                },
             )
         })
         .collect();
@@ -702,17 +712,7 @@ fn settings_sections(preferences: &Preferences, mcp_retry: Option<&Change>) -> V
         approval.detail = Clean::new(&model_label(reviewer));
     }
     let mut permissions_rows = vec![approval];
-    permissions_rows.extend([
-        setting("Sandbox", on_off(permissions.sandbox.enabled)),
-        setting(
-            "Network",
-            if permissions.sandbox.enabled {
-                on_off(permissions.sandbox.network == Network::On)
-            } else {
-                "on · sandbox off".into()
-            },
-        ),
-    ]);
+    permissions_rows.extend(Toggle::permissions(preferences).map(|t| t.row()));
     if let Some(change) = mcp_retry {
         let mut retry = row(RETRY_MCP, "", true);
         retry.options.push((Clean::literal("retry"), true));
@@ -722,11 +722,7 @@ fn settings_sections(preferences: &Preferences, mcp_retry: Option<&Change>) -> V
         });
         permissions_rows.push(retry);
     }
-    let mut other_rows = vec![
-        setting("Diffs", on_off(preferences.diffs)),
-        setting("Wait for quota resets", on_off(preferences.wait_for_reset)),
-        setting("Reasoning text", on_off(preferences.reasoning_summaries)),
-    ];
+    let mut other_rows: Vec<_> = Toggle::display(preferences).map(|t| t.row()).collect();
     let mut ui = row("Tool view", "", true);
     ui.options = vec![
         (
@@ -741,8 +737,18 @@ fn settings_sections(preferences: &Preferences, mcp_retry: Option<&Change>) -> V
     other_rows.push(ui);
     let mut search = row(SEARCH, "", true);
     search.options = vec![
-        (Clean::literal("off"), preferences.search.is_none()),
-        (Clean::literal("on"), preferences.search.is_some()),
+        (
+            Clean::literal("off"),
+            preferences.search.is_none() && setup != Some(Setup::Model(Route::Search)),
+        ),
+        (
+            Clean::literal(if preferences.search.is_some() {
+                "on"
+            } else {
+                "configure web search…"
+            }),
+            preferences.search.is_some() || setup == Some(Setup::Model(Route::Search)),
+        ),
     ];
     if let Some(route) = &preferences.search {
         search.detail = Clean::new(&model_label(route));
@@ -782,7 +788,7 @@ fn target_label(change: &Change) -> Option<String> {
 fn review_text(change: &Change) -> Option<Clean> {
     let target = target_label(change)?;
     Some(Clean::new(&format!(
-        "{target}\nPython state lost.\nBackground jobs stop."
+        "Apply {target}?\nThis change restarts the tool runtime. Python variables will be lost and running jobs will stop."
     )))
 }
 
@@ -818,13 +824,49 @@ mod tests {
                 let mut picker = SettingsPicker::new(preferences.clone(), None);
                 picker.menu.paste(name).unwrap();
                 picker.refresh();
+                if !configured {
+                    assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+                    assert_eq!(picker.key(key(KeyCode::Right), None), Choice::Stay);
+                    assert_eq!(picker.preferences, preferences);
+                }
                 assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Route(route));
                 assert_eq!(picker.preferences, preferences);
                 picker.route(route, Vec::new());
+                assert_eq!(
+                    picker.menu().title,
+                    match route {
+                        Route::Reviewer => "Configure auto approval › choose a provider",
+                        Route::Search => "Configure web search › choose a provider",
+                    }
+                );
                 assert_eq!(picker.key(key(KeyCode::Esc), None), Choice::Back);
                 assert_eq!(picker.preferences, preferences);
                 assert_eq!(picker.menu.selected_key(), Some(name));
             }
+        }
+    }
+
+    #[test]
+    fn disabling_auto_requires_setup_again_from_either_mode() {
+        for (mode, toward_auto) in [(Mode::None, KeyCode::Left), (Mode::Manual, KeyCode::Right)] {
+            let mut prefs = Preferences::default();
+            prefs.permissions.approval.auto(crate::choice::Choice {
+                provider: "provider".into(),
+                model: "model".into(),
+                effort: None,
+            });
+            Change::Approval(mode).apply(&mut prefs).unwrap();
+            assert!(prefs.permissions.approval.reviewer().is_none());
+            let mut picker = SettingsPicker::new(prefs.clone(), None);
+            picker.menu.select_key("Approval");
+            picker.refresh();
+            assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+            assert_eq!(picker.key(key(toward_auto), None), Choice::Stay);
+            assert_eq!(
+                picker.key(key(KeyCode::Enter), None),
+                Choice::Route(Route::Reviewer)
+            );
+            assert_eq!(picker.preferences, prefs);
         }
     }
 
@@ -906,6 +948,7 @@ mod tests {
             .unwrap();
         assert!(tier_row.detail.is_empty());
         assert_eq!(&*tier_row.options[0].0, "Use provider setting");
+        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
         assert_eq!(
             picker.key(key(KeyCode::Left), None),
             Choice::Prefer(Change::ServiceTier(Some("turbo".into())))
@@ -928,17 +971,111 @@ mod tests {
     }
 
     #[test]
+    fn diffs_checkbox_tracks_the_saved_value() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut picker = SettingsPicker::new(
+            Preferences {
+                diffs: false,
+                ..Preferences::default()
+            },
+            None,
+        );
+        picker.menu.select_key("Diffs");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for expected in ["[ ]", "[x]"] {
+            picker.refresh();
+            terminal
+                .draw(|frame| picker.menu().draw(frame, frame.area(), None))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert!(buffer.content.chunks(80).any(|cells| {
+                let line: String = cells.iter().map(|cell| cell.symbol()).collect();
+                line.split_once("Diffs")
+                    .is_some_and(|(_, value)| value.trim() == expected)
+            }));
+            let Choice::Prefer(change) = picker.key(key(KeyCode::Enter), None) else {
+                panic!("expected toggle");
+            };
+            change.apply(&mut picker.preferences).unwrap();
+        }
+        assert!(!picker.preferences.diffs);
+    }
+
+    #[test]
+    fn toggles_and_choices_have_distinct_activation() {
+        let mut picker = SettingsPicker::new(Preferences::default(), None);
+        picker.menu.select_key("Tool view");
+        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+        for setting in ["Reasoning text", "Wait for quota resets", "Diffs"] {
+            picker.menu.select_key(setting);
+            assert!(matches!(
+                picker.key(key(KeyCode::Enter), None),
+                Choice::Prefer(_)
+            ));
+        }
+        for ch in "Wait for quota".chars() {
+            assert_eq!(picker.key(key(KeyCode::Char(ch)), None), Choice::Stay);
+        }
+        assert_eq!(picker.menu.selected_key(), Some("Wait for quota resets"));
+        picker.menu.reset();
+        picker.menu.select_key(SEARCH);
+        assert_eq!(picker.key(key(KeyCode::Right), None), Choice::Stay);
+        assert_eq!(
+            picker.key(key(KeyCode::Enter), None),
+            Choice::Route(Route::Search)
+        );
+    }
+
+    #[test]
+    fn confinement_rows_only_offer_available_controls() {
+        for enabled in [false, true] {
+            let mut prefs = Preferences::default();
+            prefs.permissions.sandbox.enabled = enabled;
+            let sections = SettingsPicker::new(prefs, None).sections();
+            let visible = |name| sections.iter().flat_map(|s| &s.rows).any(|r| r.key == name);
+            assert_eq!(visible("Sandbox"), cfg!(target_os = "linux"));
+            assert_eq!(visible("Network"), cfg!(target_os = "linux") && enabled);
+        }
+    }
+
+    #[test]
+    fn configure_edits_and_cancels_in_the_context_row() {
+        let mut picker = SettingsPicker::new(Preferences::default(), None);
+        picker.context_loaded(
+            &fixture_provider(crate::provider::HttpProtocol::Chat),
+            "m".into(),
+            None,
+        );
+        picker.menu.select_key(CONTEXT);
+        picker.key(key(KeyCode::Right), None);
+        picker.key(key(KeyCode::Enter), None);
+        picker.paste("64000").unwrap();
+        let row = picker.context_row();
+        assert!(
+            row.options
+                .iter()
+                .any(|(v, active)| *active && &**v == "64000▏")
+        );
+        assert!(
+            matches!(picker.key(key(KeyCode::Enter), None), Choice::Prefer(Change::ContextWindow { tokens: Some(value), .. }) if value.get() == 64000)
+        );
+        picker.key(key(KeyCode::Esc), None);
+        assert!(picker.context_row().options[0].1);
+    }
+
+    #[test]
     fn unrestricted_manual_approval_needs_no_restart_confirmation() {
         let mut picker = SettingsPicker::new(Preferences::default(), None);
         picker.paste("Approval").unwrap();
         assert_eq!(
-            picker.key(key(KeyCode::Enter), None),
+            picker.key(key(KeyCode::Right), None),
             Choice::Prefer(Change::Approval(Mode::Manual))
         );
     }
 
     #[test]
-    fn window_prompt_rejects_empty_input_on_tab_as_well_as_enter() {
+    fn window_prompt_rejects_empty_input() {
         let mut picker = SettingsPicker::window(Preferences::default(), None);
         picker.context_loaded(
             &fixture_provider(crate::provider::HttpProtocol::Chat),
@@ -946,7 +1083,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            picker.key(key(KeyCode::Tab), None),
+            picker.key(key(KeyCode::Enter), None),
             Choice::Refused("enter the model's context window in tokens".into())
         );
     }
@@ -964,6 +1101,7 @@ mod tests {
 
         picker.preferences_saved(&preferences, Some(Change::Sandbox(false)), ticket);
         assert_eq!(picker.menu.selected_key(), Some(RETRY_MCP));
+        assert_eq!(picker.key(key(KeyCode::Right), None), Choice::Stay);
         assert_eq!(picker.key(key(KeyCode::Left), None), Choice::Stay);
         assert_eq!(
             picker.key(key(KeyCode::Enter), None),

@@ -89,6 +89,20 @@ impl App {
         if let Some(Surface::Picker(picker)) = &self.surface {
             let area = crate::tui::picker::content_area(frame.area());
             if let Some(confirm) = picker.confirm() {
+                let area = if matches!(picker, crate::tui::picker::Picker::Settings(_))
+                    && area.width >= 20
+                    && area.height >= 7
+                {
+                    picker.menu().draw(frame, area, None);
+                    let panel = area.centered(Constraint::Max(62), Constraint::Length(8));
+                    let block = ratatui::widgets::Block::bordered().title(" Restart required ");
+                    let inner = block.inner(panel);
+                    frame.render_widget(ratatui::widgets::Clear, panel);
+                    frame.render_widget(block, panel);
+                    inner
+                } else {
+                    area
+                };
                 return confirm.draw(
                     frame,
                     area,
@@ -96,11 +110,7 @@ impl App {
                     confirm.layout(area, feedback.is_some()),
                 );
             }
-            if let Some(field) = picker.field() {
-                field.draw(frame, area, feedback);
-            } else {
-                picker.menu().draw(frame, area, feedback);
-            }
+            picker.menu().draw(frame, area, feedback);
             return false;
         }
         if let Some(Surface::Approval(answer)) = &self.surface

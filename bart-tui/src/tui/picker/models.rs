@@ -22,6 +22,7 @@ pub(in crate::tui) struct ModelPicker {
     entries: Vec<Entry>,
     stage: Stage,
     menu: Menu,
+    context: Option<&'static str>,
     cancellable: bool,
     hidden_models: bool,
 }
@@ -37,6 +38,7 @@ impl ModelPicker {
             entries,
             stage: Stage::Providers,
             menu: Menu::default(),
+            context: None,
             cancellable,
             hidden_models,
         };
@@ -52,6 +54,7 @@ impl ModelPicker {
             entries: Vec::new(),
             stage: Stage::Efforts { provider, model },
             menu: Menu::default(),
+            context: None,
             cancellable: true,
             hidden_models: false,
         };
@@ -233,6 +236,11 @@ impl ModelPicker {
         }
     }
 
+    pub(super) fn set_context(&mut self, context: &'static str) {
+        self.context = Some(context);
+        self.refresh();
+    }
+
     fn title(&self) -> String {
         match &self.stage {
             Stage::Providers => "choose a provider".to_owned(),
@@ -249,7 +257,10 @@ impl ModelPicker {
         &self.menu
     }
     fn refresh(&mut self) {
-        self.menu.title = self.title();
+        self.menu.title = match self.context {
+            Some(context) => format!("{context} › {}", self.title()),
+            None => self.title(),
+        };
         self.menu.feedback = match &self.stage {
             Stage::Models {
                 models: Models::Loading,

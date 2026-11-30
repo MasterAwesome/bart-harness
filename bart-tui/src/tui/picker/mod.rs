@@ -202,7 +202,11 @@ impl Picker {
     pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
         match self {
             Self::Models(picker) => picker.paste(text),
-            Self::Settings(picker) => picker.paste(text),
+            Self::Settings(picker) => {
+                picker.paste(text)?;
+                picker.refresh();
+                Ok(())
+            }
             Self::Sessions(picker) => picker.paste(text),
             Self::Rewind(picker) => picker.paste(text),
             Self::Mcp(picker) => picker.paste(text),
@@ -255,13 +259,6 @@ impl Picker {
             Self::Sessions(p) => p.menu(),
             Self::Rewind(p) => p.menu(),
             Self::Mcp(p) => p.menu(),
-        }
-    }
-    pub(super) fn field(&self) -> Option<&crate::tui::widgets::field::Field> {
-        if let Self::Settings(p) = self {
-            p.field()
-        } else {
-            None
         }
     }
 }

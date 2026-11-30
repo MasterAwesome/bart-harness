@@ -62,6 +62,9 @@ impl Approval {
         if mode == Mode::Auto && self.reviewer.is_none() {
             return Err("auto approval needs a reviewer model: choose one in /settings");
         }
+        if mode != Mode::Auto {
+            self.reviewer = None;
+        }
         self.mode = mode;
         Ok(())
     }
