@@ -185,9 +185,11 @@ impl App {
                 }
                 self.quit_armed = Some(Instant::now());
                 self.cancel_task(Kind::Catalog);
-                if let Some(Surface::Picker(picker)) = &self.surface {
+                if let Some(Surface::Picker(picker)) = &mut self.surface {
                     if picker.cancellable() {
                         self.set_picker(None);
+                    } else if let Some(models) = picker.model_picker() {
+                        models.finish_sign_in(false);
                     }
                 } else if self.turn.is_some() {
                     self.interrupt(false);
@@ -267,6 +269,11 @@ impl App {
                 }
                 Choice::Cancelled => {
                     self.set_picker(None);
+                }
+                Choice::CopyLoginLink(link) => self.copy_text(link, "sign-in link".into()),
+                Choice::SignIn => {
+                    self.status.clear();
+                    self.start_task(Task::SignIn);
                 }
                 Choice::NeedsLogin(hint) => {
                     self.set_status(

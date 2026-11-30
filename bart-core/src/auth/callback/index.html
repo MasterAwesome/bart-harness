@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorization received · Bart</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:#fbf9f5;
+  --ink:#1c1917;
+  --muted:#57534e;
+  --eyebrow:#785686;
+  --mark:#b845cf;
+  --bubble-bg:#ffffff;
+  --bubble-stroke:#292524;
+  --bubble-shadow:#ece6dc;
+}
+@media(prefers-color-scheme:dark){
+  :root{
+    --bg:#141416;
+    --ink:#f5f3ef;
+    --muted:#a8a29e;
+    --eyebrow:#c29cd1;
+    --mark:#cc6be3;
+    --bubble-bg:#1d1d21;
+    --bubble-stroke:#e7e3dc;
+    --bubble-shadow:#2a2730;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+main{
+  min-height:100dvh;
+  display:grid;
+  place-items:center;
+  padding:clamp(1.5rem,6vw,3.5rem);
+}
+section{width:min(100%,35rem)}
+.mark{display:block;width:7.25rem;height:auto;margin-bottom:1.25rem;overflow:visible}
+.eyebrow{
+  margin:0;
+  color:var(--eyebrow);
+  font:600 .75rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  letter-spacing:.14em;
+  text-transform:uppercase;
+}
+h1{
+  margin:.5rem 0 .75rem;
+  font:700 clamp(1.75rem,4.5vw,2.5rem)/1.12 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  letter-spacing:-.03em;
+  text-wrap:balance;
+}
+p{
+  margin:0;
+  color:var(--muted);
+  font:1.05rem/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  text-wrap:pretty;
+}
+@media(max-height:420px){
+  .mark{width:5.5rem;margin-bottom:.75rem}
+  h1{margin:.35rem 0 .5rem;font-size:clamp(1.5rem,4vw,2rem)}
+}
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <svg class="mark" viewBox="0 0 118 66" role="img" aria-label="Bart says hi!">
+      <g fill="var(--mark)" shape-rendering="crispEdges">
+        <rect x="0" y="16" width="12" height="24"/>
+        <rect x="36" y="16" width="12" height="24"/>
+        <rect x="12" y="40" width="24" height="24"/>
+      </g>
+      <path d="M59 6h56v30H71l-11 9v-9h-1z" fill="var(--bubble-shadow)"/>
+      <path d="M56 3h56v30H68l-11 9v-9h-1z" fill="var(--bubble-bg)" stroke="var(--bubble-stroke)" stroke-width="2" stroke-linejoin="round"/>
+      <text x="84" y="23" text-anchor="middle" fill="var(--ink)" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="600">hi!</text>
+    </svg>
+    <p class="eyebrow">Bart / Sign-in</p>
+    <h1>Authorization received.</h1>
+    <p>Return to Bart to finish signing in. You can close this tab.</p>
+  </section>
+</main>
+</body>
+</html>

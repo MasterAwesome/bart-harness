@@ -240,6 +240,10 @@ impl Locked {
 
 pub fn open_browser(what: &str, url: &str) {
     crate::terminal_text::stderr_line(format_args!("Sign in to {what} in your browser:\n{url}\n"));
+    launch_browser(url);
+}
+
+pub fn launch_browser(url: &str) {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {

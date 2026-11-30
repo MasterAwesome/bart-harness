@@ -106,6 +106,8 @@ pub(super) struct Done {
     pub(super) result: TaskResult,
 }
 pub(super) enum TaskResult {
+    LoginStarted(crate::auth::chatgpt::BrowserLogin),
+    SignedIn(Result<(), String>),
     Remembered(Result<(), String>),
     Closed,
     Copied(String),
@@ -254,6 +256,8 @@ fn conversation_text(sources: &[super::transcript::CopySource]) -> String {
 }
 
 pub(super) enum Task {
+    SignIn,
+    FinishLogin(CatalogLoader, crate::auth::chatgpt::BrowserLogin),
     Copy(Copy),
     Remember(PathBuf, Settings),
     Close {
@@ -306,7 +310,7 @@ impl Task {
             Self::Copy(..) => Kind::Copy,
             Self::Remember(..) => Kind::Remember,
             Self::Close { ticket, .. } => ticket.kind,
-            Self::Catalog { .. } => Kind::Catalog,
+            Self::Catalog { .. } | Self::SignIn | Self::FinishLogin(..) => Kind::Catalog,
             Self::Providers(..) => Kind::Providers,
             Self::Sessions(..) | Self::Resume { .. } => Kind::Sessions,
             Self::Open(..) => Kind::Open,
@@ -319,6 +323,25 @@ impl Task {
     }
     async fn run(self) -> TaskResult {
         match self {
+            Self::SignIn => match crate::auth::chatgpt::BrowserLogin::start().await {
+                Ok(login) => TaskResult::LoginStarted(login),
+                Err(error) => TaskResult::SignedIn(Err(error.to_string())),
+            },
+            Self::FinishLogin(loader, login) => {
+                crate::auth::launch_browser(login.url().as_str());
+                let result = match login.finish(&loader.client).await {
+                    Ok(tokens) => provider::commit_identity(
+                        &loader.store,
+                        "chatgpt",
+                        Some(crate::auth::Credential::Chatgpt(tokens)),
+                        None,
+                    )
+                    .await
+                    .map(|_| ()),
+                    Err(error) => Err(error.to_string()),
+                };
+                TaskResult::SignedIn(result)
+            }
             Self::Copy(copy) => copy.run().await,
             Self::Remember(state, settings) => {
                 TaskResult::Remembered(super::remember(&state, &settings).await)

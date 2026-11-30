@@ -17,6 +17,25 @@ impl App {
                     self.set_status(StatusKind::Warning, warning);
                 }
             }
+            TaskResult::LoginStarted(login) => {
+                if let Some(Surface::Picker(picker)) = &mut self.surface
+                    && let Some(models) = picker.model_picker()
+                    && models.set_login_url(login.url())
+                {
+                    self.start_task(Task::FinishLogin(self.shared.loader.clone(), login));
+                }
+            }
+            TaskResult::SignedIn(result) => {
+                if let Some(Surface::Picker(picker)) = &mut self.surface
+                    && let Some(models) = picker.model_picker()
+                    && let Some(provider) = models.finish_sign_in(result.is_ok())
+                {
+                    self.load_models(provider, CatalogUse::Picker);
+                }
+                if let Err(error) = result {
+                    self.set_status(StatusKind::Error, format!("Sign-in failed. {error}"));
+                }
+            }
             TaskResult::Closed => {}
             TaskResult::Copied(what) => self.set_status(StatusKind::Info, format!("copied {what}")),
             TaskResult::CopyToTerminal { text, what } => {

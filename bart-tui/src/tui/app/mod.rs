@@ -712,6 +712,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_run_can_retry_sign_in_after_ctrl_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Provider::named("chatgpt", dir.path()).unwrap();
+        let (mut app, mut runtime) = attached_fixture(dir.path(), provider.clone()).await;
+        app.set_picker(Some(Picker::providers(
+            vec![picker::Entry {
+                provider,
+                ready: false,
+            }],
+            false,
+        )));
+        let key = |app: &mut App, code, modifiers| {
+            app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
+                code, modifiers,
+            )))))
+        };
+        let enter = |app: &mut App| {
+            key(app, KeyCode::Enter, KeyModifiers::NONE)
+                .into_iter()
+                .any(|effect| matches!(effect, Effect::Spawn(_, Task::SignIn)))
+        };
+        assert!(enter(&mut app));
+        assert!(
+            key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL)
+                .into_iter()
+                .any(|effect| matches!(effect, Effect::Cancel(Kind::Catalog)))
+        );
+        assert!(enter(&mut app));
+        runtime.running.take().unwrap().driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn copy_command_uses_raw_answers_and_ignores_stale_clipboard_results() {
         let dir = tempfile::tempdir().unwrap();
         let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;

@@ -84,16 +84,47 @@ fn authorize_url(pkce: &Pkce, state: &str) -> Url {
 }
 
 pub async fn login(client: &Client, show_url: impl FnOnce(&str)) -> Result<Tokens, Error> {
-    let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
-        .await
-        .map_err(|error| Error::Login(format!("cannot listen on port {CALLBACK_PORT}: {error}")))?;
-    let pkce = Pkce::new()?;
-    let state = random_token::<32>()?;
-    show_url(authorize_url(&pkce, &state).as_str());
-    let code = callback::receive(&listener, "/auth/callback", &state)
-        .await?
-        .code;
-    exchange_code(client, &code, REDIRECT_URI, &pkce.verifier).await
+    let login = BrowserLogin::start().await?;
+    show_url(login.url.as_str());
+    login.finish(client).await
+}
+
+pub struct BrowserLogin {
+    listener: TcpListener,
+    pkce: Pkce,
+    state: String,
+    url: Url,
+}
+
+impl BrowserLogin {
+    pub async fn start() -> Result<Self, Error> {
+        let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
+            .await
+            .map_err(|error| {
+                Error::Login(format!("cannot listen on port {CALLBACK_PORT}: {error}"))
+            })?;
+        let pkce = Pkce::new()?;
+        let state = random_token::<32>()?;
+        let url = authorize_url(&pkce, &state);
+        Ok(Self {
+            listener,
+            pkce,
+            state,
+            url,
+        })
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    pub async fn finish(self, client: &Client) -> Result<Tokens, Error> {
+        let code = callback::receive(&self.listener, "/auth/callback", &self.state)
+            .await?
+            .code;
+        exchange_code(client, &code, REDIRECT_URI, &self.pkce.verifier).await
+    }
 }
 
 pub async fn login_device(client: &Client, show: impl FnOnce(&str, &str)) -> Result<Tokens, Error> {

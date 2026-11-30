@@ -52,6 +52,7 @@ pub(in crate::tui) struct Menu {
     pub(in crate::tui) sections: Vec<Section>,
     pub(in crate::tui) filter: String,
     pub(in crate::tui) feedback: String,
+    pub(in crate::tui) body: Option<String>,
     pub(in crate::tui) hints: &'static [Hint],
     pub(in crate::tui) selected: usize,
     pub(in crate::tui) clip_note_start: bool,
@@ -223,6 +224,18 @@ impl Menu {
         };
         for _ in 0..feedback_rows {
             lines.push(Line::default());
+        }
+        if let Some(body) = &self.body {
+            for line in body.lines() {
+                let remaining = height.saturating_sub(lines.len() + 1);
+                let (wrapped, _) = text::wrap(
+                    &[Span::raw(line.to_owned())],
+                    [width; 2],
+                    remaining,
+                    text::Wrap::Prose,
+                );
+                lines.extend(wrapped.into_iter().map(|row| row.line));
+            }
         }
         let room = height.saturating_sub(lines.len() + 1);
         let mut first = self.selected;

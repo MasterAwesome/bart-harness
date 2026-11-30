@@ -65,6 +65,8 @@ pub(super) enum Choice {
     Chosen(crate::agent::Settings),
     Cancelled,
     NeedsLogin(String),
+    SignIn,
+    CopyLoginLink(String),
     Resume(String, std::path::PathBuf),
     Delete(String),
     Toggle(String),
@@ -177,12 +179,16 @@ impl Picker {
     }
 
     pub(super) fn models_loaded(&mut self, name: &str, result: Result<Vec<Model>, String>) -> bool {
-        let models = match self {
+        self.model_picker()
+            .is_some_and(|models| models.models_loaded(name, result))
+    }
+
+    pub(super) fn model_picker(&mut self) -> Option<&mut ModelPicker> {
+        match self {
             Self::Models(models) => Some(&mut **models),
             Self::Settings(settings) => settings.routing(),
             _ => None,
-        };
-        models.is_some_and(|models| models.models_loaded(name, result))
+        }
     }
 
     pub(super) fn remove(&mut self, id: &str) -> bool {

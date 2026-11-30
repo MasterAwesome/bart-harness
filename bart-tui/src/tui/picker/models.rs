@@ -14,6 +14,7 @@ enum Models {
 
 enum Stage {
     Providers,
+    SigningIn(Provider, Option<reqwest::Url>),
     Models { provider: Provider, models: Models },
     Efforts { provider: Provider, model: Model },
 }
@@ -67,6 +68,38 @@ impl ModelPicker {
         self.cancellable
     }
 
+    pub(in crate::tui) fn set_login_url(&mut self, url: &reqwest::Url) -> bool {
+        let Stage::SigningIn(_, link) = &mut self.stage else {
+            return false;
+        };
+        *link = Some(url.clone());
+        self.refresh();
+        true
+    }
+
+    pub(in crate::tui) fn finish_sign_in(&mut self, success: bool) -> Option<Provider> {
+        let Stage::SigningIn(provider, _) = &self.stage else {
+            return None;
+        };
+        let provider = provider.clone();
+        self.stage = if success {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.provider == provider) {
+                entry.ready = true;
+            }
+            Stage::Models {
+                provider: provider.clone(),
+                models: Models::Loading,
+            }
+        } else {
+            Stage::Providers
+        };
+        self.refresh();
+        if !success {
+            self.menu.select_key(provider.name());
+        }
+        success.then_some(provider)
+    }
+
     pub(super) fn models_loaded(&mut self, name: &str, result: Result<Vec<Model>, String>) -> bool {
         if let Stage::Models { provider, models } = &mut self.stage
             && provider.name() == name
@@ -100,16 +133,28 @@ impl ModelPicker {
                             .provider
                             .endpoint()
                             .map_or_else(|| "claude -p provider".into(), ToString::to_string)
+                    } else if entry.provider.auth() == crate::provider::Auth::Chatgpt {
+                        "· Enter to sign in".into()
                     } else {
                         format!("not logged in · {}", entry.provider.login_hint())
                     };
                     Row {
-                        label: Clean::new(entry.provider.label()),
+                        label: Clean::new(
+                            if entry.provider.auth() == crate::provider::Auth::Chatgpt {
+                                "ChatGPT"
+                            } else {
+                                entry.provider.label()
+                            },
+                        ),
                         note_style: crate::tui::links::style(
                             Style::new(),
                             entry.provider.endpoint().filter(|_| entry.ready).cloned(),
                         ),
-                        ..row(entry.provider.name(), &note, entry.ready)
+                        ..row(
+                            entry.provider.name(),
+                            &note,
+                            entry.ready || entry.provider.auth() == crate::provider::Auth::Chatgpt,
+                        )
                     }
                 })
                 .collect(),
@@ -124,7 +169,7 @@ impl ModelPicker {
                 models: Models::Failed(_),
                 ..
             } => vec![row("Retry", "", true)],
-            Stage::Models { .. } => Vec::new(),
+            Stage::Models { .. } | Stage::SigningIn(..) => Vec::new(),
             Stage::Efforts { model, .. } => std::iter::once(DEFAULT_EFFORT)
                 .chain(model.efforts.iter().map(String::as_str))
                 .map(|effort| {
@@ -136,10 +181,23 @@ impl ModelPicker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
+        if matches!(self.stage, Stage::SigningIn(..)) {
+            return Err("Sign-in is already in progress");
+        }
         self.menu.paste(text)
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Choice {
+        if let Stage::SigningIn(_, Some(url)) = &self.stage
+            && key.code == crossterm::event::KeyCode::Char('c')
+            && key.modifiers.is_empty()
+        {
+            return Choice::CopyLoginLink(url.to_string());
+        }
+        if matches!(self.stage, Stage::SigningIn(..)) && key.code != crossterm::event::KeyCode::Esc
+        {
+            return Choice::Stay;
+        }
         let outcome = self.menu.key(key).into();
         match outcome {
             Choice::Back => {
@@ -159,6 +217,7 @@ impl ModelPicker {
     fn back(&mut self) -> Choice {
         self.menu.reset();
         match &self.stage {
+            Stage::SigningIn(..) => self.stage = Stage::Providers,
             Stage::Models { .. } if !self.entries.is_empty() => self.stage = Stage::Providers,
             Stage::Efforts { provider, .. } if !self.entries.is_empty() => {
                 let provider = provider.clone();
@@ -184,6 +243,11 @@ impl ModelPicker {
                 else {
                     return Choice::Stay;
                 };
+                if !entry.ready && entry.provider.auth() == crate::provider::Auth::Chatgpt {
+                    self.menu.reset();
+                    self.stage = Stage::SigningIn(entry.provider.clone(), None);
+                    return Choice::SignIn;
+                }
                 if !entry.ready {
                     return Choice::NeedsLogin(entry.provider.login_hint());
                 }
@@ -227,7 +291,7 @@ impl ModelPicker {
                 };
                 Choice::Load(provider)
             }
-            Stage::Models { .. } => Choice::Stay,
+            Stage::Models { .. } | Stage::SigningIn(..) => Choice::Stay,
             Stage::Efforts { provider, model } => Choice::Chosen(crate::agent::Settings {
                 provider: provider.clone(),
                 model: model.id.clone(),
@@ -243,6 +307,7 @@ impl ModelPicker {
 
     fn title(&self) -> String {
         match &self.stage {
+            Stage::SigningIn(..) => "ChatGPT › sign in".into(),
             Stage::Providers => "choose a provider".to_owned(),
             Stage::Models { provider, .. } => format!("{} › models", provider.label()),
             Stage::Efforts { provider, model } => format!(
@@ -261,7 +326,14 @@ impl ModelPicker {
             Some(context) => format!("{context} › {}", self.title()),
             None => self.title(),
         };
+        self.menu.body = match &self.stage {
+            Stage::SigningIn(_, Some(url)) => Some(format!(
+                "If your browser didn’t open, use this link:\n{url}"
+            )),
+            _ => None,
+        };
         self.menu.feedback = match &self.stage {
+            Stage::SigningIn(..) => "Waiting for sign-in in your browser…".into(),
             Stage::Models {
                 models: Models::Loading,
                 ..
@@ -273,6 +345,10 @@ impl ModelPicker {
             _ => String::new(),
         };
         self.menu.hints = match &self.stage {
+            Stage::SigningIn(_, Some(_)) => {
+                &[Hint::Always("c copy link"), Hint::Always("Esc cancel")]
+            }
+            Stage::SigningIn(_, None) => &[Hint::Always("Esc cancel")],
             Stage::Models {
                 models: Models::Failed(_),
                 ..

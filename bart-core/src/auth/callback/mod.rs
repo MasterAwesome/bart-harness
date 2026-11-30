@@ -46,20 +46,20 @@ async fn exchange(
     let target = time::timeout_at(deadline, request_target(socket))
         .await
         .ok()??;
-    let (status, message, result) = match callback(&target, path, state) {
-        Callback::Unrelated => ("404 Not Found", "Not found.", None),
-        Callback::Code(received) => (
-            "200 OK",
-            "Authorization received. Return to Bart to finish sign-in.",
-            Some(Ok(received)),
+    let (status, body, result) = match callback(&target, path, state) {
+        Callback::Unrelated => (
+            "404 Not Found",
+            "<!doctype html><meta charset=\"utf-8\"><title>Bart</title><p>Not found.</p>",
+            None,
         ),
+        Callback::Code(received) => ("200 OK", include_str!("index.html"), Some(Ok(received))),
         Callback::Failed(problem) => (
             "400 Bad Request",
-            "Sign-in failed; see the terminal.",
+            "<!doctype html><meta charset=\"utf-8\"><title>Bart</title><p>Sign-in failed; see the terminal.</p>",
             Some(Err(Error::Login(problem))),
         ),
     };
-    let _ = time::timeout_at(deadline, respond(socket, status, message)).await;
+    let _ = time::timeout_at(deadline, respond(socket, status, body)).await;
     result
 }
 
@@ -112,10 +112,9 @@ async fn request_target(socket: &mut TcpStream) -> Option<String> {
     }
 }
 
-async fn respond(socket: &mut TcpStream, status: &str, message: &str) {
-    let body = format!("<!doctype html><title>Bart</title><p>{message}</p>");
+async fn respond(socket: &mut TcpStream, status: &str, body: &str) {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = socket.write_all(response.as_bytes()).await;
