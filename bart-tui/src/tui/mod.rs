@@ -55,7 +55,7 @@ const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"
 
 const MAX_DRAFT_BYTES: usize = 1024 * 1024;
 
-type ScreenBackend = ratatui_crossterm::CrosstermBackend<Stdout>;
+type ScreenBackend = ratatui::backend::CrosstermBackend<Stdout>;
 type Screen = Terminal<ScreenBackend>;
 
 fn truecolor() -> bool {
