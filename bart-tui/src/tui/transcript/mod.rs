@@ -620,14 +620,8 @@ impl Transcript {
         let diffs: Vec<_> = diffs
             .into_iter()
             .map(|diff| DisplayDiff {
-                path: Clean::new(&crate::terminal_text::safe_text(
-                    &diff.path,
-                    crate::terminal_text::TextMode::Diff,
-                )),
-                hunks: Clean::new(&crate::terminal_text::safe_text(
-                    &diff.hunks,
-                    crate::terminal_text::TextMode::Diff,
-                )),
+                path: Clean::diff(&diff.path),
+                hunks: Clean::diff(&diff.hunks),
             })
             .collect();
         if let Some(call) = self.calls.iter_mut().find(|call| call.id == id) {

@@ -10,7 +10,8 @@ use ratatui::{
 };
 use std::{borrow::Cow, time::Duration};
 
-const MAX_DIFF_ROWS: usize = 40;
+const MAX_DIFF_ROWS: usize = 12;
+const MAX_DIFF_LINE_BYTES: usize = 384;
 use crate::tui::SPIN;
 
 pub(super) struct Subject {
@@ -376,39 +377,25 @@ pub(super) fn diff_rows(diffs: &[DisplayDiff], prefix: &str) -> Vec<Line<'static
             (style, line, bar)
         }))
     });
-    let total = diffs
-        .iter()
-        .map(|diff| 1 + diff.hunks.lines().count())
-        .sum::<usize>();
-    let mut lines: Vec<Line<'static>> = rows
-        .take(if total > MAX_DIFF_ROWS {
-            MAX_DIFF_ROWS - 1
-        } else {
-            total
-        })
-        .map(|(style, text, bar)| {
-            let background = if bar { style.bg } else { None };
+    let mut lines = Vec::new();
+    for (style, text, bar) in rows {
+        if lines.len() == MAX_DIFF_ROWS || text.len() > MAX_DIFF_LINE_BYTES {
+            lines.push(Line::from(vec![
+                Span::raw(prefix.to_owned()).dim(),
+                Span::styled("… Diff preview shortened · Ctrl+O for details", quiet),
+            ]));
+            break;
+        }
+        lines.push(
             Line::from(vec![
                 Span::styled(prefix.to_owned(), Style::new().dim().bg(Color::Reset)),
                 Span::styled(text.to_owned(), style),
             ])
             .style(Style {
-                bg: background,
+                bg: if bar { style.bg } else { None },
                 ..Style::new()
-            })
-        })
-        .collect();
-    if total > MAX_DIFF_ROWS {
-        lines.push(Line::from(vec![
-            Span::raw(prefix.to_owned()).dim(),
-            Span::styled(
-                format!(
-                    "… {} more diff lines; Ctrl+O shows them",
-                    total - MAX_DIFF_ROWS + 1
-                ),
-                quiet,
-            ),
-        ]));
+            }),
+        );
     }
     lines
 }

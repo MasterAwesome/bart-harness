@@ -14,6 +14,12 @@ impl Clean {
         text.append(input, &mut crate::terminal_text::Display::default());
         text
     }
+    pub(super) fn diff(text: &str) -> Self {
+        Self(crate::terminal_text::safe_text(
+            text,
+            crate::terminal_text::TextMode::Diff,
+        ))
+    }
     pub(super) fn literal(text: &'static str) -> Self {
         Self(text.to_owned())
     }
@@ -288,7 +294,7 @@ fn continuation_padding(spans: &[Span<'static>], mut left: usize) -> Vec<Span<'s
         if left == 0 {
             break;
         }
-        let cells = span_width(span).min(left);
+        let cells = bounded_width(&span.content, left).min(left);
         if cells > 0 {
             fill.push(Span::styled(
                 " ".repeat(cells),
