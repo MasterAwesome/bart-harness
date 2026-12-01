@@ -534,6 +534,26 @@ impl Process {
     }
 }
 
+pub(crate) fn copy_job_result(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    rebase: impl Fn(&mut std::path::PathBuf),
+) -> io::Result<()> {
+    let mut result: ProgramResult = serde_json::from_slice(&crate::persist::read_to(
+        &crate::persist::open(source)?,
+        64 * 1024,
+    )?)?;
+    for path in [
+        &mut result.output_file.path,
+        &mut result.stdout_file.path,
+        &mut result.stderr_file.path,
+        &mut result.combined_file.path,
+    ] {
+        rebase(path);
+    }
+    std::fs::write(target, serde_json::to_vec(&result)?)
+}
+
 impl ProgramResult {
     pub(super) fn state(&self) -> String {
         let mut state = self.outcome.label();

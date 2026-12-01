@@ -5,7 +5,7 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     future::Future,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{Arc, Condvar, LazyLock, Mutex},
@@ -123,7 +123,11 @@ impl Sessions {
 
     pub fn resume(&self, id: &str) -> io::Result<Resumed> {
         let path = self.record(id)?;
-        let mut record = Writer::lock(crate::persist::open_append(&path)?)?;
+        self.resume_file(id, path.clone(), crate::persist::open_append(&path)?)
+    }
+
+    fn resume_file(&self, id: &str, path: PathBuf, file: File) -> io::Result<Resumed> {
+        let mut record = Writer::lock(file)?;
         let Parsed {
             meta,
             project,
@@ -147,6 +151,68 @@ impl Sessions {
             prompt,
             conversation,
         })
+    }
+
+    pub fn fork(&self, id: &str) -> io::Result<Resumed> {
+        let source_path = self.record(id)?;
+        let source_file = crate::persist::open(&source_path)?;
+        let new_id = crate::random::uuid_v7()?;
+        let source = self.dir(id).join("output");
+        let destination = self.dir(&new_id);
+        let staging = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(self.dir(id))?;
+        let output = staging.path().join("output");
+        let paths = ForkPaths {
+            source: &source,
+            destination: &destination.join("output"),
+        };
+        if source.try_exists()? {
+            fs::create_dir(&output)?;
+            for entry in fs::read_dir(&source)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    paths.copy_artifact(&entry.path(), &output.join(entry.file_name()))?;
+                }
+            }
+        }
+        let writer = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(staging.path().join(RECORD))?;
+        let mut writer = io::BufWriter::new(writer);
+        let mut entries = Entries::new(&source_file);
+        while let Some(mut timed) = entries.read_timed()? {
+            match &mut timed.entry {
+                Entry::Name(name) if !name.ends_with(" (fork)") => name.push_str(" (fork)"),
+                Entry::Messages(messages)
+                | Entry::Compact {
+                    window: messages, ..
+                } => messages.iter_mut().for_each(|m| paths.message(m)),
+                Entry::Repair { history, window } => history
+                    .iter_mut()
+                    .chain(window)
+                    .for_each(|(_, m)| paths.message(m)),
+                _ => {}
+            }
+            serde_json::to_writer(&mut writer, &timed)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        let resumed = self.resume_file(
+            &new_id,
+            destination.join(RECORD),
+            crate::persist::open_append(&staging.path().join(RECORD))?,
+        )?;
+        if resumed.conversation.history().is_empty() {
+            return Err(io::Error::other("nothing to fork yet"));
+        }
+        fs::rename(staging.path(), destination)?;
+        let _ = staging.keep();
+        File::open(&self.dir)?.sync_all()?;
+        Ok(resumed)
     }
 
     fn list_directories(
@@ -951,6 +1017,60 @@ impl Writer {
             let _ = self.file.set_len(complete);
         }
         written
+    }
+}
+
+struct ForkPaths<'a> {
+    source: &'a Path,
+    destination: &'a Path,
+}
+
+impl ForkPaths<'_> {
+    fn rebase(&self, path: &mut PathBuf) {
+        if path.parent() == Some(self.source)
+            && let Some(name) = path.file_name()
+        {
+            *path = self.destination.join(name);
+        }
+    }
+
+    fn message(&self, message: &mut Message) {
+        match message {
+            Message::Image(image) => self.rebase(&mut image.path),
+            Message::ToolResult(result) => {
+                if let Some(saved) = &mut result.saved {
+                    self.rebase(&mut saved.path);
+                }
+            }
+            Message::Notification(crate::history::Notification {
+                kind: crate::history::NotificationKind::JobFinished { capture, .. },
+                ..
+            }) => self.rebase(&mut capture.path),
+            _ => {}
+        }
+    }
+
+    fn copy_artifact(&self, source: &Path, target: &Path) -> io::Result<()> {
+        let name = source
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let numbered = |prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|id| id.parse::<u64>().is_ok())
+        };
+        if source.extension().is_some_and(|ext| ext == "json") && numbered("history-") {
+            let mut messages: Vec<Message> =
+                serde_json::from_reader(io::BufReader::new(crate::persist::open(source)?))?;
+            for message in &mut messages {
+                self.message(message);
+            }
+            fs::write(target, serde_json::to_vec(&messages)?)
+        } else if source.extension().is_some_and(|ext| ext == "json") && numbered("job-") {
+            crate::tool::copy_job_result(source, target, |path| self.rebase(path))
+        } else {
+            fs::copy(source, target).map(|_| ())
+        }
     }
 }
 

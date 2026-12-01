@@ -727,3 +727,98 @@ async fn locate_missing_root_and_automatic_name_with_corrupt_sibling() {
     let named = recorder.automatic_name("fix-bug").await.unwrap();
     assert_eq!(named, "fix-bug-2");
 }
+
+#[tokio::test]
+async fn fork_clones_history_and_artifacts_independently() {
+    let dir = TempDir::new("record-\"fork");
+    let sessions = Sessions::new(&dir.path().join("sessions"), dir.path());
+    let meta = Meta {
+        cwd: dir.path().into(),
+        provider: "p".into(),
+        model: "m".into(),
+        effort: Some("low".into()),
+    };
+    let (source_id, recorder) = sessions.create(&meta, "project rules").unwrap();
+    assert!(
+        sessions.fork(&source_id).is_err(),
+        "empty session refuses fork"
+    );
+
+    let source_output = sessions.dir(&source_id).join("output");
+    fs::create_dir_all(&source_output).unwrap();
+    let artifact = source_output.join("output-1.log");
+    fs::write(&artifact, b"captured cell output").unwrap();
+
+    let literal = source_output.to_string_lossy().into_owned();
+    recorder
+        .append(&Message::User(literal.clone().into()))
+        .await
+        .unwrap();
+    recorder
+        .append(&Message::ToolResult(crate::history::ToolResult {
+            activities: crate::history::Activities::default(),
+            diffs: Vec::new(),
+            notes: String::new(),
+            call_id: "c1".into(),
+            output: "captured".into(),
+            is_error: false,
+            jobs: Vec::new(),
+            waited_jobs: Vec::new(),
+            saved: Some(crate::history::SavedArtifact {
+                path: artifact.clone(),
+                completeness: crate::history::Completeness::Complete,
+                chars: 20,
+                bytes: 20,
+            }),
+            cell: Some(1),
+        }))
+        .await
+        .unwrap();
+
+    let history = parse(Entries::new(
+        &crate::persist::open(&sessions.record(&source_id).unwrap()).unwrap(),
+    ))
+    .unwrap()
+    .conversation;
+    fs::write(
+        source_output.join("history-1.json"),
+        serde_json::to_vec(history.history()).unwrap(),
+    )
+    .unwrap();
+    let forked = sessions.fork(&source_id).unwrap();
+    assert_eq!(
+        forked.conversation.history()[0],
+        Message::User(literal.into())
+    );
+    assert_ne!(forked.id, source_id);
+    assert_eq!(forked.conversation.history().len(), 2);
+    let Message::ToolResult(result) = &forked.conversation.history()[1] else {
+        panic!("expected tool result in forked conversation");
+    };
+    let forked_artifact = result.saved.as_ref().unwrap().path.clone();
+    assert_eq!(
+        forked_artifact,
+        sessions.dir(&forked.id).join("output/output-1.log")
+    );
+    assert_eq!(fs::read(&forked_artifact).unwrap(), b"captured cell output");
+
+    let output = sessions.dir(&forked.id).join("output");
+    let archived: Vec<Message> =
+        serde_json::from_slice(&fs::read(output.join("history-1.json")).unwrap()).unwrap();
+    assert_eq!(archived.as_slice(), forked.conversation.history());
+    fs::write(&artifact, "updated original").unwrap();
+    forked
+        .record
+        .append(&Message::User("branch only".into()))
+        .await
+        .unwrap();
+    drop(forked);
+    drop(recorder);
+
+    let orig = sessions.resume(&source_id).unwrap();
+    assert_eq!(orig.conversation.history().len(), 2);
+    drop(orig);
+
+    sessions.delete(&source_id).unwrap();
+    assert_eq!(fs::read(&forked_artifact).unwrap(), b"captured cell output");
+}

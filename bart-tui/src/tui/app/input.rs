@@ -2,6 +2,10 @@ use super::*;
 
 impl App {
     pub(super) fn prepare_or_commit(&mut self, delivery: Delivery) {
+        if self.active_task(Kind::Open) {
+            self.set_status(StatusKind::Info, "session opening is still running");
+            return;
+        }
         if !self.drafts.composer.has_meaningful_input() {
             return;
         }

@@ -79,7 +79,7 @@ impl<'a> Entries<'a> {
         }
     }
 
-    fn read_entry(&mut self) -> io::Result<Option<Entry>> {
+    pub(super) fn read_timed(&mut self) -> io::Result<Option<Timed<Entry>>> {
         self.line.clear();
         let length = (&mut self.reader)
             .take(MAX_LINE_BYTES + 1)
@@ -107,7 +107,7 @@ impl<'a> Entries<'a> {
         }
         self.complete = self.consumed;
         self.index += 1;
-        Ok(Some(entry.entry))
+        Ok(Some(entry))
     }
 }
 
@@ -135,7 +135,10 @@ impl Iterator for Entries<'_> {
         if self.ended {
             return None;
         }
-        let entry = self.read_entry().transpose();
+        let entry = self
+            .read_timed()
+            .transpose()
+            .map(|entry| entry.map(|timed| timed.entry));
         self.ended = !matches!(entry, Some(Ok(_)));
         entry
     }

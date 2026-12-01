@@ -4,6 +4,7 @@ use crate::tui::{transcript::AnswerLookupError, viewer::Action as ViewerAction};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slash {
     New,
+    Fork,
     Rename,
     Resume,
     Delete,
@@ -16,8 +17,9 @@ pub(super) enum Slash {
     Rewind,
     Quit,
 }
-pub(super) const COMMANDS: [(Slash, &str, &str); 12] = [
+pub(super) const COMMANDS: [(Slash, &str, &str); 13] = [
     (Slash::New, "new", "start a new session"),
+    (Slash::Fork, "fork", "branch this session into a new one"),
     (Slash::Rename, "rename", "name this session"),
     (Slash::Resume, "resume", "continue an earlier session"),
     (Slash::Delete, "delete", "delete a session"),
@@ -62,6 +64,18 @@ pub(super) fn parse_slash(text: &str) -> Option<(Slash, Option<String>)> {
 
 impl App {
     pub(super) fn input(&mut self, event: Event) {
+        if self.active_task(Kind::Open) && matches!(event, Event::Key(_) | Event::Paste(_)) {
+            if let Event::Key(key) = event
+                && (key.kind != KeyEventKind::Press || self.global_key(key))
+            {
+                return;
+            }
+            self.set_status(
+                StatusKind::Info,
+                "wait for the session to open before typing",
+            );
+            return;
+        }
         match event {
             Event::Key(mut key) if key.kind == KeyEventKind::Press => {
                 if key.code == KeyCode::Char('[') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -535,6 +549,10 @@ impl App {
     }
 
     fn command(&mut self, command: Slash, argument: Option<String>) {
+        if self.active_task(Kind::Open) && command != Slash::Quit {
+            self.set_status(StatusKind::Info, "session opening is still running");
+            return;
+        }
         if self.work.preferences.is_some() && command != Slash::Quit {
             self.set_status(StatusKind::Info, "wait for settings to finish saving");
             return;
@@ -578,6 +596,30 @@ impl App {
                 self.send_command(Command::Messages);
             }
             Slash::New => self.open(self.info.settings.clone(), OpenFrom::New),
+            Slash::Fork => {
+                if self.info.recording_stopped {
+                    self.set_status(
+                        StatusKind::Error,
+                        "cannot fork: recording stopped; the saved history is incomplete",
+                    );
+                    return;
+                }
+                let Some(session) = &self.session else {
+                    self.set_status(StatusKind::Info, "nothing to fork yet");
+                    return;
+                };
+                if session.context.jobs.any() {
+                    self.set_status(
+                        StatusKind::Info,
+                        "wait for background jobs to finish before forking",
+                    );
+                    return;
+                }
+                self.open(
+                    self.info.settings.clone(),
+                    OpenFrom::Fork(session.id.clone()),
+                );
+            }
             Slash::Resume | Slash::Delete => {
                 self.start_task(Task::Sessions(
                     self.shared.sessions.clone(),

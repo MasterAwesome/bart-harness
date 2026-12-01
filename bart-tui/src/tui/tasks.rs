@@ -204,6 +204,7 @@ pub(super) async fn opened((session, id): (Session, String)) -> Box<Opened> {
 }
 pub(super) enum OpenFrom {
     New,
+    Fork(String),
     Resume(Box<crate::record::Resumed>),
     DeleteCurrent(String),
 }
@@ -279,6 +280,7 @@ pub(super) enum Task {
         id: String,
         config: PathBuf,
     },
+
     Open(Box<Opening>),
     Image,
     Files(PathBuf),
@@ -302,6 +304,19 @@ pub(super) async fn delete_if_empty(sessions: Sessions, id: &str) -> Result<bool
         .map_err(std::io::Error::other)
         .and_then(|result| result)
         .map_err(|error| format!("cannot clean up session {id}: {error}"))
+}
+
+fn resumed_session(
+    record: crate::record::Resumed,
+    config: &std::path::Path,
+) -> Result<Box<Resumed>, String> {
+    let meta = &record.previous;
+    let settings = Settings {
+        provider: Provider::named(&meta.provider, config)?,
+        model: meta.model.clone(),
+        reasoning_effort: meta.effort.clone(),
+    };
+    Ok(Box::new(Resumed { settings, record }))
 }
 
 impl Task {
@@ -400,15 +415,7 @@ impl Task {
                         .locate(&id)
                         .and_then(|located| located.resume(&id))
                         .map_err(|e| format!("cannot resume: {e}"))
-                        .and_then(|record| {
-                            let meta = &record.previous;
-                            let settings = Settings {
-                                provider: Provider::named(&meta.provider, &config)?,
-                                model: meta.model.clone(),
-                                reasoning_effort: meta.effort.clone(),
-                            };
-                            Ok(Box::new(Resumed { settings, record }))
-                        })
+                        .and_then(|record| resumed_session(record, &config))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string())),
@@ -420,7 +427,21 @@ impl Task {
                     preferences,
                     from,
                 } = *opening;
+                let mut fork_id = None;
                 let (resumed, delete_previous) = match from {
+                    OpenFrom::Fork(source) => {
+                        let sessions = opener.sessions.clone();
+                        match tokio::task::spawn_blocking(move || sessions.fork(&source)).await {
+                            Ok(Ok(record)) => {
+                                fork_id = Some(record.id.clone());
+                                (Some(record), None)
+                            }
+                            Ok(Err(error)) => {
+                                return TaskResult::Opened(Err(format!("cannot fork: {error}")));
+                            }
+                            Err(error) => return TaskResult::Opened(Err(error.to_string())),
+                        }
+                    }
                     OpenFrom::New => (None, None),
                     OpenFrom::Resume(record) => (Some(*record), None),
                     OpenFrom::DeleteCurrent(id) => (None, Some(id)),
@@ -431,7 +452,20 @@ impl Task {
                         next.delete_previous = delete_previous;
                         Ok(next)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        if let Some(id) = fork_id
+                            && let Err(cleanup) =
+                                tokio::task::spawn_blocking(move || opener.sessions.delete(&id))
+                                    .await
+                                    .map_err(std::io::Error::other)
+                                    .and_then(|result| result)
+                        {
+                            return TaskResult::Opened(Err(format!(
+                                "{error}; cannot clean up fork: {cleanup}"
+                            )));
+                        }
+                        Err(error)
+                    }
                 })
             }
             Self::Image => TaskResult::ImageRead(clipboard::image().await),

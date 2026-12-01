@@ -1600,6 +1600,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_enters_a_separate_session_with_the_same_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, _) = crate::provider::mock::serve(
+            dir.path(),
+            vec![
+                Reply::text("original answer"),
+                Reply::text(r#"{"name":"source"}"#),
+            ],
+        )
+        .await;
+        let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+        let (mut source, id) = app
+            .shared
+            .opener
+            .open(
+                app.info.settings.clone(),
+                app.info.preferences.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        source
+            .turn(
+                "original question".to_owned().into(),
+                |_: crate::agent::Event<'_>| {},
+            )
+            .await
+            .unwrap();
+        let attached = app.update(Msg::Attached(tasks::opened((source, id.clone())).await));
+        run_runtime_effects(&mut app, &mut runtime, attached);
+        app.insert("/fork");
+        let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )))));
+        run_runtime_effects(&mut app, &mut runtime, effects);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.session.as_ref().unwrap().id == id {
+                let done = runtime.tasks.next().await.unwrap();
+                let effects = app.update(Msg::Done(done));
+                run_runtime_effects(&mut app, &mut runtime, effects);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.transcript.answer(0), Ok("original answer"));
+        runtime.running.take().unwrap().driver.stop().await.unwrap();
+        assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
+        assert!(app.sessions().resume(&id).is_ok());
+    }
+
+    #[tokio::test]
     async fn provider_switch_before_submit_routes_prompt_to_new_provider() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let dir = crate::tool::test_support::TempDir::new("tui-switch-order");
