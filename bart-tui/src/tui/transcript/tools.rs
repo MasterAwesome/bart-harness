@@ -102,42 +102,13 @@ fn closing(code: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn summary(output: &str, status: Status, jobs: &[u32]) -> (String, Vec<String>) {
-    let lines: Vec<&str> = output
-        .lines()
-        .filter(|line| {
-            !line.trim().is_empty()
-                && !line.starts_with(crate::marker::PREFIX)
-                && !line.starts_with("{\"process")
-        })
-        .collect();
-    let mut summary = match status {
-        Status::Failed => lines
-            .last()
-            .copied()
-            .or_else(|| {
-                let line = output
-                    .lines()
-                    .rfind(|line| line.starts_with(crate::marker::PREFIX))?;
-                line.strip_prefix(crate::marker::PREFIX)?.strip_suffix(']')
-            })
-            .unwrap_or("failed")
-            .to_owned(),
-        Status::Succeeded => count(output.lines().count()),
-    };
-    if !jobs.is_empty() {
-        let ids: Vec<String> = jobs.iter().map(u32::to_string).collect();
-        summary = format!("{summary} · started job {}", ids.join(", "));
+fn summary(output: &str, jobs: &[u32]) -> String {
+    let summary = count(output.lines().count());
+    if jobs.is_empty() {
+        return summary;
     }
-    let expand = if status == Status::Failed {
-        lines[lines.len().saturating_sub(3)..lines.len().saturating_sub(1)]
-            .iter()
-            .map(|line| (*line).to_owned())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (summary, expand)
+    let ids: Vec<String> = jobs.iter().map(u32::to_string).collect();
+    format!("{summary} · started job {}", ids.join(", "))
 }
 
 fn count(lines: usize) -> String {
@@ -169,12 +140,11 @@ pub(super) fn tools(
     for call in calls {
         let row = |line| RenderRow::detail(line, call.detail);
         let theme = theme();
-        let (glyph, color, summary, expand, elapsed) = match &call.result {
+        let (glyph, color, summary, elapsed) = match &call.result {
             None => (
                 SPIN[tick % SPIN.len()],
                 theme.brand,
                 "running…".to_owned(),
-                Vec::new(),
                 Some(Duration::from_secs(call.started.elapsed().as_secs())),
             ),
             Some(Finished {
@@ -186,17 +156,9 @@ pub(super) fn tools(
                     Status::Succeeded => ("✓", theme.success),
                     Status::Failed => ("✗", theme.error),
                 };
-                let (summary, expand) = summary(output, *status, &call.jobs);
-                (glyph, color, summary, expand, *elapsed)
+                (glyph, color, summary(output, &call.jobs), *elapsed)
             }
         };
-        let failed = matches!(
-            call.result,
-            Some(Finished {
-                status: Status::Failed,
-                ..
-            })
-        );
         let duration = elapsed.map_or_else(String::new, |elapsed| {
             format!("  {:.1}s", elapsed.as_secs_f64())
         });
@@ -211,11 +173,6 @@ pub(super) fn tools(
             .saturating_sub(text::width(&left) + text::width(&right) + 1)
             .max(2);
         let quiet = muted(Style::new().italic());
-        let summary_style = if failed {
-            Style::new().fg(theme.error)
-        } else {
-            quiet
-        };
         let mut spans = vec![
             Span::styled(glyph, Style::new().fg(color)),
             Span::raw(" "),
@@ -224,16 +181,10 @@ pub(super) fn tools(
         spans.extend(crate::tui::links::clipped(rest, clipped, quiet));
         spans.extend([
             Span::raw(" ".repeat(gap)),
-            Span::styled(summary, summary_style),
+            Span::styled(summary, quiet),
             Span::styled(duration, quiet),
         ]);
         lines.push(row(Line::from(spans)));
-        for line in expand {
-            lines.push(row(Line::from(vec![
-                Span::raw("    ").dim(),
-                Span::styled(line, Style::new().fg(theme.error)),
-            ])));
-        }
         if call.result.is_none()
             && let Some(activities) = live_activities(call, live)
         {

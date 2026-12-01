@@ -6,8 +6,8 @@ mod update;
 
 use bart_core::{
     NOT_POISONED, agent, approval, auth, choice, confinement, detail_excerpt, history, http_client,
-    marker, mcp, persist, preferences, provider, record, shell_quote, signals, supervise,
-    terminal_text, tool,
+    mcp, persist, preferences, provider, record, shell_quote, signals, supervise, terminal_text,
+    tool,
 };
 
 #[cfg(test)]
