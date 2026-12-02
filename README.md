@@ -113,6 +113,8 @@ bart --approval manual --jail --no-network
 | `/compact` | Compact context and continue |
 | `/settings` | Configure approval mode, sandbox and preferences |
 
+For a Responses API provider, `/settings` → **Tool input** defaults to **Freeform** for tools that support it (currently Python). Choose **Function calls** if the endpoint or model rejects custom tools. The choice is saved per provider.
+
 ### MCP tools, `AGENTS.md` and skills
 
 ```sh

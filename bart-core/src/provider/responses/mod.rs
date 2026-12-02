@@ -7,6 +7,7 @@ use super::{Delta, Error, Request};
 use crate::history::{
     Assistant, Content, Message, Part, ToolCall, ToolDefinition as Definition, Usage,
 };
+use crate::preferences::InputMode;
 
 const MAX_OUTPUT_ITEMS: usize = 4096;
 
@@ -146,6 +147,7 @@ struct StableOptions {
 pub(super) struct Options {
     routing: Routing,
     rest: StableOptions,
+    tool_input: InputMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -197,9 +199,80 @@ impl Options {
             client_metadata,
         }
     }
+
+    pub(super) fn input(&self, request: &Request, start: usize) -> std::io::Result<Vec<Value>> {
+        let mut items = Vec::new();
+        for (index, message) in request.history.iter().enumerate().skip(start) {
+            match message {
+                Message::User(_)
+                | Message::UserSource(_)
+                | Message::Instruction(_)
+                | Message::Skill(_)
+                | Message::Notification(_) => {
+                    let text = message.model_text();
+                    items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": text }],
+                    }));
+                }
+                Message::Image(image) => {
+                    let mut content = Vec::new();
+                    if !image.label.is_empty() {
+                        content.push(json!({ "type": "input_text", "text": image.label }));
+                    }
+                    content.push(json!({ "type": "input_image", "image_url": image.url()? }));
+                    items.push(json!({ "type": "message", "role": "user", "content": content }));
+                }
+                Message::Assistant(assistant) => {
+                    let same_model = request.same_model(assistant);
+                    for part in &assistant.parts {
+                        match &part.replay {
+                            Some(item)
+                                if same_model
+                                    && (self.tool_input == InputMode::Custom
+                                        || item["type"] != "custom_tool_call") =>
+                            {
+                                items.push((**item).clone());
+                            }
+                            _ => items.extend(rebuild(&part.content)),
+                        }
+                    }
+                }
+                Message::ToolResult(result) => {
+                    let custom = self.tool_input == InputMode::Custom
+                        && custom_output(request, index, &result.call_id);
+                    items.push(json!({
+                        "type": if custom { "custom_tool_call_output" } else { "function_call_output" },
+                        "call_id": result.call_id,
+                        "output": result.output,
+                    }));
+                }
+            }
+        }
+        Ok(items)
+    }
+}
+
+fn custom_output(request: &Request, before: usize, id: &str) -> bool {
+    for message in request.history[..before].iter().rev() {
+        if let Message::Assistant(assistant) = message {
+            for part in &assistant.parts {
+                if matches!(&part.content, Content::ToolCall(call) if call.id == id) {
+                    return request.same_model(assistant)
+                        && part
+                            .replay
+                            .as_ref()
+                            .is_some_and(|item| item["type"] == "custom_tool_call");
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -> Options {
+    let tool_input = request.tool_input;
     let openai = codex || openai_api(endpoint);
     let service_tier = request.service_tier.map(str::to_owned);
     let mut include = Vec::new();
@@ -217,7 +290,12 @@ pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -
             )
         }
         super::Tools::Functions(tools) | super::Tools::Disabled(tools) if !tools.is_empty() => (
-            Some(tools.iter().map(tool).collect()),
+            Some(
+                tools
+                    .iter()
+                    .map(|definition| tool(definition, tool_input))
+                    .collect(),
+            ),
             Some(if matches!(request.tools, super::Tools::Disabled(_)) {
                 "none"
             } else {
@@ -255,10 +333,18 @@ pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -
                 verbosity: verbosity.to_owned(),
             }),
         },
+        tool_input,
     }
 }
 
-fn tool(definition: &Definition) -> Value {
+fn tool(definition: &Definition, input: InputMode) -> Value {
+    if let Some(format) = input.freeform(&definition.name) {
+        return json!({
+            "type": "custom",
+            "name": definition.name,
+            "description": format!("{}\n{}", definition.description, format.instructions),
+        });
+    }
     json!({
         "type": "function",
         "name": definition.name,
@@ -266,49 +352,6 @@ fn tool(definition: &Definition) -> Value {
         "parameters": definition.parameters,
         "strict": false,
     })
-}
-
-pub(super) fn input(request: &Request) -> std::io::Result<Vec<Value>> {
-    let mut items = Vec::new();
-    for message in request.history {
-        match message {
-            Message::User(_)
-            | Message::UserSource(_)
-            | Message::Instruction(_)
-            | Message::Skill(_)
-            | Message::Notification(_) => {
-                let text = message.model_text();
-                items.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{ "type": "input_text", "text": text }],
-                }));
-            }
-            Message::Image(image) => {
-                let mut content = Vec::new();
-                if !image.label.is_empty() {
-                    content.push(json!({ "type": "input_text", "text": image.label }));
-                }
-                content.push(json!({ "type": "input_image", "image_url": image.url()? }));
-                items.push(json!({ "type": "message", "role": "user", "content": content }));
-            }
-            Message::Assistant(assistant) => {
-                let same_model = request.same_model(assistant);
-                for part in &assistant.parts {
-                    match &part.replay {
-                        Some(item) if same_model => items.push((**item).clone()),
-                        _ => items.extend(rebuild(&part.content)),
-                    }
-                }
-            }
-            Message::ToolResult(result) => items.push(json!({
-                "type": "function_call_output",
-                "call_id": result.call_id,
-                "output": result.output,
-            })),
-        }
-    }
-    Ok(items)
 }
 
 fn rebuild(content: &Content) -> Option<Value> {
@@ -351,6 +394,8 @@ enum Event {
     ReasoningDelta { delta: String },
     #[serde(rename = "response.function_call_arguments.delta")]
     ArgumentsDelta { delta: String },
+    #[serde(rename = "response.custom_tool_call_input.delta")]
+    CustomInputDelta { delta: String },
     #[serde(rename = "response.output_item.done")]
     Done {
         #[serde(rename = "sequence_number")]
@@ -475,6 +520,11 @@ enum Item {
         name: String,
         arguments: String,
     },
+    CustomToolCall {
+        call_id: String,
+        name: String,
+        input: String,
+    },
     WebSearchCall {},
 }
 
@@ -537,15 +587,17 @@ pub(super) struct Stream {
     provider: String,
     model: String,
     codex: bool,
+    tool_input: InputMode,
     items: Vec<(u64, Value)>,
     open: Vec<(u64, String)>,
 }
 
 impl Stream {
-    pub(super) fn new(provider: &str, model: &str, codex: bool) -> Self {
+    pub(super) fn new(request: &Request, codex: bool) -> Self {
         Self {
-            provider: provider.into(),
-            model: model.into(),
+            provider: request.provider.name().into(),
+            model: request.model.into(),
+            tool_input: request.tool_input,
             codex,
             items: Vec::new(),
             open: Vec::new(),
@@ -574,6 +626,11 @@ impl Stream {
                 on_delta(Delta::Reasoning("\n\n"));
             }
             Event::ReasoningDelta { delta } => on_delta(Delta::Reasoning(&delta)),
+            Event::CustomInputDelta { delta } => {
+                if self.tool_input == InputMode::Custom {
+                    on_delta(Delta::ToolBytes(delta.len()));
+                }
+            }
             Event::ArgumentsDelta { delta } => on_delta(Delta::ToolBytes(delta.len())),
             Event::Done {
                 output_index, item, ..
@@ -686,7 +743,7 @@ impl Stream {
         }
         let parts: Vec<Part> = std::mem::take(&mut self.items)
             .into_iter()
-            .map(|(_, item)| part(item))
+            .map(|(_, item)| part(item, self.tool_input))
             .collect::<Result<_, _>>()?;
         let mut item_ids = std::collections::HashSet::new();
         if !parts
@@ -742,7 +799,7 @@ impl Terminal {
     }
 }
 
-fn part(item: Value) -> Result<Part, Error> {
+fn part(item: Value, mode: InputMode) -> Result<Part, Error> {
     if item["id"].as_str().is_none_or(str::is_empty) {
         return Err(Error::Invalid("output item without id".into()));
     }
@@ -805,6 +862,20 @@ fn part(item: Value) -> Result<Part, Error> {
             name,
             arguments: crate::history::Arguments::from_wire(&arguments),
         }),
+        Item::CustomToolCall {
+            call_id,
+            name,
+            input,
+        } => {
+            let format = mode
+                .freeform(&name)
+                .ok_or_else(|| Error::Invalid(format!("unexpected custom tool call: {name}")))?;
+            Content::ToolCall(ToolCall {
+                id: call_id,
+                name,
+                arguments: (format.arguments)(&input).into(),
+            })
+        }
         Item::WebSearchCall {} => Content::Other,
     };
     Ok(Part {

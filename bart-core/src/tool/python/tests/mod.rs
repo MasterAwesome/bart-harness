@@ -9,6 +9,29 @@ use crate::tool::{
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[test]
+fn freeform_restarts_only_on_a_first_line_directive() {
+    for input in ["%restart", "%restart\n", "%restart\r\n"] {
+        assert_eq!(
+            (FREEFORM.arguments)(input),
+            json!({"code": "", "restart": true})
+        );
+    }
+    assert_eq!(
+        (FREEFORM.arguments)("%restart\r\nx = 1\r\n"),
+        json!({"code": "x = 1\r\n", "restart": true})
+    );
+    for input in [
+        "print(1)\n",
+        "%foo",
+        "%restart now",
+        " %restart",
+        "\n%restart",
+    ] {
+        assert_eq!((FREEFORM.arguments)(input), json!({"code": input}));
+    }
+}
+
 fn session(dir: &Path, confinement: Confinement, budget: usize) -> Arc<Context> {
     Arc::new(context(dir, confinement, budget))
 }

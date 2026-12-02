@@ -17,6 +17,7 @@ use super::super::{Cache, Kind, Provider, Request, Tools, Transport, mock::compl
 use crate::{
     auth::{Credential, Store},
     history::{Assistant, Image, Message, ToolResult},
+    preferences::InputMode,
 };
 
 type Frames = Arc<Mutex<Vec<(usize, Value)>>>;
@@ -44,6 +45,7 @@ async fn save_account(store: &Store, account: &str) {
 
 fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
     Request {
+        tool_input: crate::preferences::InputMode::default(),
         service_tier: Default::default(),
         provider,
         model: "m",
@@ -269,7 +271,8 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let full = |history: &[Message], effort| {
         let mut request = request(&provider, history);
         request.reasoning_effort = effort;
-        Value::Array(responses::input(&request).unwrap())
+        let options = responses::options(&request, provider.endpoint().unwrap(), true);
+        Value::Array(options.input(&request, 0).unwrap())
     };
 
     transport.begin_turn().await.unwrap();
@@ -1017,7 +1020,8 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
 
 #[test]
 fn responses_stream_handles_excluded_delta_sequence_numbers_and_added_reasoning() {
-    let mut stream = responses::Stream::new("chatgpt", "m", true);
+    let mut stream =
+        responses::Stream::new(&request(&provider("https://fixture.invalid"), &[]), true);
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut collect = |delta: super::Delta<'_>| match delta {
@@ -1045,4 +1049,108 @@ fn responses_stream_handles_excluded_delta_sequence_numbers_and_added_reasoning(
         assistant.parts[0].replay.as_deref().unwrap()["encrypted_content"],
         "enc"
     );
+}
+
+#[test]
+fn responses_custom_python_gating_stream_and_replay() {
+    let python = crate::history::ToolDefinition {
+        name: "python".into(),
+        description: "Run Python".into(),
+        parameters: json!({"type": "object", "properties": {"code": {"type": "string"}}}),
+    };
+    let tools = [
+        crate::history::ToolDefinition {
+            name: "other".into(),
+            ..python.clone()
+        },
+        python,
+    ];
+    let chatgpt = provider("https://fixture.invalid/v1");
+    let other = Provider {
+        kind: Kind::Custom {
+            name: "fixture".into(),
+            protocol: super::super::HttpProtocol::Responses,
+            endpoint: Box::new(chatgpt.endpoint().unwrap().clone()),
+            key: false,
+        },
+    };
+    for provider in [&chatgpt, &other] {
+        for (mode, expected) in [
+            (InputMode::default(), "custom"),
+            (InputMode::Function, "function"),
+        ] {
+            let mut req = request(provider, &[]);
+            req.tools = Tools::Functions(&tools);
+            req.tool_input = mode;
+            let endpoint = provider.http().unwrap();
+            let options = responses::options(&req, endpoint.base_url(), endpoint.codex());
+            let body =
+                serde_json::to_value(options.payload(None, None, vec![], None, None)).unwrap();
+            assert_eq!(body["tools"][0]["type"], "function");
+            assert_eq!(body["tools"][1]["type"], expected);
+        }
+    }
+    let mut stream = responses::Stream::new(&request(&other, &[]), false);
+    let mut tool_bytes = 0usize;
+    let mut collect = |delta: super::Delta<'_>| {
+        if let super::Delta::ToolBytes(n) = delta {
+            tool_bytes += n;
+        }
+    };
+    let events = [
+        json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call"}}),
+        json!({"type":"response.custom_tool_call_input.delta","delta":"%restart\nprint(1)"}),
+        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call","call_id":"call_1","name":"python","input":"%restart\nprint(1)","status":"completed"}}),
+        completed("m", &[]),
+    ];
+    let mut functions = request(&other, &[]);
+    functions.tool_input = InputMode::Function;
+    let mut other_stream = responses::Stream::new(&functions, false);
+    for event in &events[..3] {
+        other_stream
+            .event(&event.to_string(), &mut |_| panic!("unexpected delta"))
+            .unwrap();
+    }
+    assert!(
+        other_stream
+            .event(&events[3].to_string(), &mut |_| {})
+            .is_err()
+    );
+    let mut finished = None;
+    for event in events {
+        finished = stream.event(&event.to_string(), &mut collect).unwrap();
+    }
+    let assistant = finished.unwrap();
+    assert_eq!(tool_bytes, "%restart\nprint(1)".len());
+    let history = vec![
+        Message::Assistant(assistant),
+        Message::ToolResult(ToolResult {
+            activities: crate::tool::Activities::default(),
+            diffs: Vec::new(),
+            notes: String::new(),
+            call_id: "call_1".into(),
+            output: "1\n".into(),
+            is_error: false,
+            jobs: Vec::new(),
+            waited_jobs: Vec::new(),
+            saved: None,
+            cell: None,
+        }),
+    ];
+
+    let suffix_req = request(&other, &history);
+    let options = responses::options(&suffix_req, other.endpoint().unwrap(), false);
+    let suffix_items = options.input(&suffix_req, 1).unwrap();
+    assert_eq!(suffix_items[0]["type"], "custom_tool_call_output");
+
+    let mut req = request(&other, &history);
+    req.tool_input = InputMode::Function;
+    let options = responses::options(&req, other.endpoint().unwrap(), false);
+    let items = options.input(&req, 0).unwrap();
+    assert_eq!(items[0]["type"], "function_call");
+    assert_eq!(
+        serde_json::from_str::<Value>(items[0]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"code":"print(1)", "restart":true})
+    );
+    assert_eq!(items[1]["type"], "function_call_output");
 }

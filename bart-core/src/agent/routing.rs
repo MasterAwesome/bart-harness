@@ -149,6 +149,10 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
+            tool_input: self
+                .preferences
+                .effective
+                .tool_input(self.settings.provider.name()),
             service_tier: self
                 .settings
                 .provider

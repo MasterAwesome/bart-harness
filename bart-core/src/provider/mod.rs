@@ -351,6 +351,7 @@ pub(crate) struct Request<'a> {
     pub(crate) instructions: &'a str,
     pub(crate) history: &'a [Message],
     pub(crate) tools: Tools<'a>,
+    pub(crate) tool_input: crate::preferences::InputMode,
     pub(crate) service_tier: Option<&'a str>,
     pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) summaries: bool,

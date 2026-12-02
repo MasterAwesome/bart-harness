@@ -6,6 +6,8 @@ use std::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::preferences::InputMode;
+
 pub(crate) use crate::confinement::Place;
 pub use crate::confinement::{Confinement, Escape, Network, check as check_confinement};
 pub(crate) use crate::history::ToolDefinition as Definition;
@@ -27,6 +29,20 @@ pub(crate) use jobs::Cleanup;
 pub use jobs::Jobs;
 pub use output::thousands;
 pub(crate) use web::Route as WebRoute;
+
+pub(crate) struct Freeform {
+    pub(crate) instructions: &'static str,
+    pub(crate) arguments: fn(&str) -> Value,
+}
+
+impl InputMode {
+    pub(crate) fn freeform(self, name: &str) -> Option<Freeform> {
+        match (self, name) {
+            (Self::Custom, python::NAME) => Some(python::FREEFORM),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) const EMPTY_CELL_REFUSAL: &str = "No code was sent; nothing ran.";
 
@@ -337,7 +353,7 @@ pub(crate) async fn run(
     gate: Option<&mut crate::approval::Gate<'_>>,
 ) -> Output {
     match call.name.as_str() {
-        "python" => match call.arguments.json() {
+        python::NAME => match call.arguments.json() {
             Some(arguments) => python::call(arguments, &call.id, context, live, gate).await,
             None => Output::error("invalid arguments: not valid JSON".into()),
         },

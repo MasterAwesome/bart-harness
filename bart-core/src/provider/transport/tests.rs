@@ -104,6 +104,7 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
         verbosity: None,
         max_output_tokens: None,
         cache: None,
+        tool_input: crate::preferences::InputMode::default(),
         service_tier: Default::default(),
     }
 }

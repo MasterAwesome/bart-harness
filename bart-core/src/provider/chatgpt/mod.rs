@@ -466,10 +466,10 @@ fn frame(
     let options = responses::options(&snapshot.request(&[]), endpoint, codex);
     let previous =
         last.filter(|last| last.options == options && snapshot.history.starts_with(&last.prefix));
-    let suffix = previous.as_ref().map_or(&snapshot.history[..], |last| {
-        &snapshot.history[last.prefix.len()..]
-    });
-    let input = responses::input(&snapshot.request(suffix)).map_err(image)?;
+    let start = previous.as_ref().map_or(0, |last| last.prefix.len());
+    let input = options
+        .input(&snapshot.request(&snapshot.history), start)
+        .map_err(image)?;
     let payload = options.payload(
         Some("response.create"),
         previous.as_ref().map(|last| last.response_id.as_str()),
@@ -705,7 +705,7 @@ async fn read(
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<Read, Error> {
-    let mut stream = responses::Stream::new(request.provider.name(), request.model, true);
+    let mut stream = responses::Stream::new(request, true);
     let mut bytes = 0usize;
     let mut response_id = String::new();
     let mut first = true;

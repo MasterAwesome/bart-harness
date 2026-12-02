@@ -76,7 +76,7 @@ fn serialize_body(
     match protocol {
         HttpProtocol::Responses => {
             let options = responses::options(request, endpoint, codex);
-            let input = responses::input(request).map_err(image)?;
+            let input = options.input(request, 0).map_err(image)?;
             let payload = options.payload(None, None, input, None, client_metadata);
             serde_json::to_vec(&payload).map_err(encode)
         }
@@ -182,11 +182,7 @@ pub(super) async fn send(
         let _ = turn.state.set(value.to_owned());
     }
     let events = match protocol {
-        HttpProtocol::Responses => Events::Responses(responses::Stream::new(
-            endpoint.name(),
-            request.model,
-            codex,
-        )),
+        HttpProtocol::Responses => Events::Responses(responses::Stream::new(request, codex)),
         HttpProtocol::Chat => Events::Chat(chat::Stream::new(endpoint.name(), request.model)),
         HttpProtocol::Messages => {
             Events::Messages(messages::Stream::new(endpoint.name(), request.model))

@@ -21,6 +21,19 @@ mod jsonl;
 mod protocol;
 mod transport;
 
+pub(super) const NAME: &str = "python";
+pub(super) const FREEFORM: super::Freeform = super::Freeform {
+    instructions: "Send Python source directly. To restart the interpreter, put %restart alone on the first line.",
+    arguments: |input| {
+        let (first, rest) = input.split_once('\n').unwrap_or((input, ""));
+        if first.strip_suffix('\r').unwrap_or(first) == "%restart" {
+            json!({ "code": rest, "restart": true })
+        } else {
+            json!({ "code": input })
+        }
+    },
+};
+
 struct CellReview<'a, 'b> {
     id: &'a str,
     context: &'a Arc<Context>,
@@ -358,7 +371,7 @@ class _Mcp:
 #[must_use]
 pub(super) fn definition(surface: &Surface<'_>) -> Definition {
     Definition {
-        name: "python".into(),
+        name: NAME.into(),
         description: description(surface),
         parameters: json!({
             "type": "object",

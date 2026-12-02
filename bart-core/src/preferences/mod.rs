@@ -12,11 +12,21 @@ pub enum Ui {
     ToolsOnly,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputMode {
+    Function,
+    #[default]
+    Custom,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, BTreeMap<String, ModelPreferences>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_input: BTreeMap<String, InputMode>,
     pub permissions: Permissions,
     #[serde(skip)]
     pub service_tier: Option<String>,
@@ -76,6 +86,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             models: BTreeMap::new(),
+            tool_input: BTreeMap::new(),
             permissions: Permissions::default(),
             service_tier: None,
             wait_for_reset: true,
@@ -118,6 +129,11 @@ pub struct ModelPreferences {
 }
 
 impl Preferences {
+    #[must_use]
+    pub fn tool_input(&self, provider: &str) -> InputMode {
+        self.tool_input.get(provider).copied().unwrap_or_default()
+    }
+
     pub fn context_override(&self, provider: &str, model: &str) -> Option<ContextWindow> {
         Some(self.models.get(provider)?.get(model)?.context_window)
     }
@@ -207,6 +223,10 @@ pub enum Change {
     Sandbox(bool),
     Network(crate::confinement::Network),
     ServiceTier(Option<String>),
+    ToolInput {
+        provider: String,
+        mode: InputMode,
+    },
     WaitForReset(bool),
     ReasoningSummaries(bool),
     Diffs(bool),
@@ -244,6 +264,14 @@ impl Change {
             Self::Reviewer(reviewer) => preferences.permissions.approval.auto(reviewer.clone()),
             Self::Sandbox(enabled) => preferences.permissions.sandbox.enabled = *enabled,
             Self::Network(network) => preferences.permissions.sandbox.network = *network,
+            Self::ToolInput { provider, mode } => match mode {
+                InputMode::Function => {
+                    preferences.tool_input.insert(provider.clone(), *mode);
+                }
+                InputMode::Custom => {
+                    preferences.tool_input.remove(provider);
+                }
+            },
             Self::ServiceTier(tier) => preferences.service_tier.clone_from(tier),
             Self::WaitForReset(enabled) => preferences.wait_for_reset = *enabled,
             Self::ReasoningSummaries(enabled) => preferences.reasoning_summaries = *enabled,

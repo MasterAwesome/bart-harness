@@ -14,17 +14,19 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
     approval::Mode,
-    preferences::{Change, ContextWindow, Preferences},
+    preferences::{Change, ContextWindow, InputMode, Preferences},
     provider::{Model, Provider, ServiceTier},
     tool::Network,
 };
 
 const CONTEXT: &str = "Context window";
+const TOOL_INPUT: &str = "Tool input";
 const TIER: &str = "Service tier";
 const SEARCH: &str = "Web search";
 const RETRY_MCP: &str = "MCP restart";
 
 struct Target {
+    responses: bool,
     tiers: Vec<Option<ServiceTier>>,
     provider: String,
     model: String,
@@ -141,6 +143,7 @@ impl SettingsPicker {
                 .collect()
         };
         self.context = Some(Target {
+            responses: provider.protocol() == crate::provider::Protocol::Responses,
             tiers,
             provider: provider.name().into(),
             model,
@@ -251,6 +254,15 @@ impl SettingsPicker {
                 tier.detail = Clean::new(description);
             }
             rows.push(tier);
+        }
+        if let Some(target) = self.context.as_ref().filter(|t| t.responses) {
+            let mode = self.preferences.tool_input(&target.provider);
+            let mut input = row(TOOL_INPUT, "For this provider", true);
+            input.options = vec![
+                (Clean::new("Freeform"), mode == InputMode::Custom),
+                (Clean::new("Function calls"), mode == InputMode::Function),
+            ];
+            rows.push(input);
         }
         rows.push(self.context_row());
         sections
@@ -401,6 +413,13 @@ impl SettingsPicker {
             return Choice::Stay;
         };
         let change = match key {
+            TOOL_INPUT => self.context.as_ref().map(|target| Change::ToolInput {
+                provider: target.provider.clone(),
+                mode: match self.preferences.tool_input(&target.provider) {
+                    InputMode::Function => InputMode::Custom,
+                    InputMode::Custom => InputMode::Function,
+                },
+            }),
             TIER => return self.cycle_tier(backwards),
             CONTEXT if self.context.is_some() => {
                 return self.next_context_choice(backwards, setup == Some(Setup::Window));
@@ -880,6 +899,42 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tool_input_is_a_per_provider_responses_setting() {
+        let mut picker = SettingsPicker::new(Preferences::default(), None);
+        let responses = fixture_provider(crate::provider::HttpProtocol::Responses);
+        picker.context_loaded(&responses, "m".into(), None);
+        picker.menu.select_key(TOOL_INPUT);
+        let Choice::Prefer(change) = picker.key(key(KeyCode::Right), None) else {
+            panic!("expected tool input preference")
+        };
+        change.apply(&mut picker.preferences).unwrap();
+        let saved: Preferences =
+            serde_json::from_value(serde_json::to_value(&picker.preferences).unwrap()).unwrap();
+        assert_eq!(saved.tool_input(responses.name()), InputMode::Function);
+        assert_eq!(saved.tool_input("chatgpt"), InputMode::Custom);
+        let Choice::Prefer(change) = picker.key(key(KeyCode::Left), None) else {
+            panic!("expected tool input preference")
+        };
+        change.apply(&mut picker.preferences).unwrap();
+        assert_eq!(
+            picker.preferences.tool_input(responses.name()),
+            InputMode::Custom
+        );
+        picker.context_loaded(
+            &fixture_provider(crate::provider::HttpProtocol::Chat),
+            "m".into(),
+            None,
+        );
+        assert!(
+            !picker
+                .sections()
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|r| r.key == TOOL_INPUT)
+        );
     }
 
     #[test]

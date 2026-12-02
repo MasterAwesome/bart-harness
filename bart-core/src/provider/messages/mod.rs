@@ -812,6 +812,7 @@ mod tests {
             Message::User("hi".into()),
         ];
         let request = Request {
+            tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             provider: &provider,
             model: "claude-sonnet-4-6",

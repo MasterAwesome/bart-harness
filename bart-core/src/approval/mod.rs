@@ -536,6 +536,7 @@ impl Gate<'_> {
                 instructions: POLICY,
                 history: &history,
                 tools: provider::Tools::Disabled(&[]),
+                tool_input: crate::preferences::InputMode::default(),
                 service_tier: Default::default(),
                 reasoning_effort: reviewer.effort.as_deref(),
                 summaries: false,

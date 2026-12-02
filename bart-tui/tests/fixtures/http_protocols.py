@@ -16,7 +16,7 @@ def sse(events):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
 
 
-def responses(called, text):
+def responses(called, text, custom):
     response = {"id": "resp", "object": "response", "created_at": 1, "model": "fixture", "status": "in_progress",
                 "error": None, "incomplete_details": None, "output": []}
     if called:
@@ -31,6 +31,13 @@ def responses(called, text):
             {"type": "response.output_text.done", "output_index": 0, "item_id": "msg", "content_index": 0, "text": text},
             {"type": "response.content_part.done", "output_index": 0, "item_id": "msg", "content_index": 0,
              "part": item["content"][0]},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+        ]
+    elif custom:
+        item = {"id": "ct", "type": "custom_tool_call", "status": "completed", "call_id": "call", "name": "python", "input": CODE}
+        events = [
+            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "input": ""}},
+            {"type": "response.custom_tool_call_input.delta", "output_index": 0, "item_id": "ct", "delta": CODE},
             {"type": "response.output_item.done", "output_index": 0, "item": item},
         ]
     else:
@@ -106,7 +113,11 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        self.wfile.write(PROTOCOLS[protocol](called, f"{protocol}-done"))
+        if protocol == "responses":
+            tool = next(t for t in json.loads(body)["tools"] if t["name"] == "python")
+            self.wfile.write(responses(called, "responses-done", tool["type"] == "custom"))
+        else:
+            self.wfile.write(PROTOCOLS[protocol](called, f"{protocol}-done"))
 
 
 def check(binary):
@@ -124,13 +135,23 @@ def check(binary):
             {"models": {name: {"fixture": {"context_window": 100000}} for name in paths}}))
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"), XDG_STATE_HOME=str(root / "state"))
         try:
-            for protocol in PROTOCOLS:
+            for i, protocol in enumerate([*PROTOCOLS, "responses"]):
+                functions = i == len(PROTOCOLS)
+                if functions:
+                    path = config / "settings.json"
+                    settings = json.loads(path.read_text())
+                    settings["tool_input"] = {"responses": "function"}
+                    path.write_text(json.dumps(settings))
                 requests.clear()
                 run = subprocess.run([binary, "--temporary", "--approval", "none", "--provider", protocol,
                                       "--model", "fixture", "--prompt", "go"],
                                      cwd=root, env=env, capture_output=True, timeout=60)
                 assert run.returncode == 0 and run.stdout.split() == [f"{protocol}-done".encode()], (protocol, run)
                 assert [called for _, called, _ in requests] == [False, True], (protocol, requests)
+                if protocol == "responses":
+                    kind = "function_call" if functions else "custom_tool_call"
+                    types = [item["type"] for item in requests[-1][2]["input"]]
+                    assert kind in types and f"{kind}_output" in types, types
         finally:
             server.shutdown()
 
