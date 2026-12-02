@@ -21,12 +21,12 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
     cell(&context, "print('retained evidence')").await;
     let read = cell(
         &context,
-        "print(read(cell[1].output) == run([\"bash\", \"-c\", f'cat {cell[1].output}']).stdout)",
+        "print(read(cell[1].output) == run([\"bash\", \"-c\", f'cat {cell[1].output}'], check=True).stdout)",
     )
     .await;
     assert_eq!(read.text.lines().next(), Some("True"), "{}", read.text);
     assert!(!read.is_error(), "{}", read.text);
-    let shell = cell(&context, "r=run([\"bash\", \"-c\", 'X=kept; echo \"${X}\"']); assert r.stdout_file.incomplete is None; assert read(r.stdout_file.path) == 'kept\\n'; print(r)").await;
+    let shell = cell(&context, "r=run([\"bash\", \"-c\", 'X=kept; echo \"${X}\"'], check=True); assert r.stdout_file.incomplete is None; assert read(r.stdout_file.path) == 'kept\\n'; print(r)").await;
     assert!(
         !shell.is_error() && shell.text.contains("\nkept\n"),
         "{}",
@@ -113,7 +113,7 @@ async fn command_cwd_does_not_move_the_jail_write_boundary() {
     let output = cell(&context, r#"
 base = pathlib.Path.cwd()
 program = 'from pathlib import Path; import os; assert os.getcwd() == "/etc"; Path(' + repr(str(base/'allowed')) + ').write_text("ok")'
-run(['python3', '-c', program], cwd='/etc')
+run(['python3', '-c', program], cwd='/etc', check=True)
 j = bg_run(['python3', '-c', program], cwd='/etc')
 r = run(['python3', '-c', 'from pathlib import Path; Path("config").write_text("bad")'], cwd=base/'.git', check=False)
 assert r.return_code != 0

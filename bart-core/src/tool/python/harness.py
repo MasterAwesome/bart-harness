@@ -468,11 +468,11 @@ def _run(argv, timeout, check, head, tail, **options):
     return result
 
 
-def run(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None, head=None, tail=None):
+def run(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None):
     return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env))
 
 
-def run_escaping(argv, *, timeout=_CONFIG["process_default_seconds"], check=True, cwd=None, env=None, head=None, tail=None, sandbox=True, reason=None):
+def run_escaping(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None, sandbox=True, reason=None):
     return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env), sandbox=sandbox, reason=reason)
 
 

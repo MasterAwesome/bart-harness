@@ -118,7 +118,7 @@ fn header(surface: &Surface<'_>) -> String {
          view: the path with numbered lines, or the exit code with the output.\n\n\
          \x20   read(\"SPEC.md\")\n\
          \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
-         \x20   run([\"git\", \"status\", \"--short\"])\n\n\
+         \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\n\
          Bare calls print their view anywhere in a cell, including inside loops and functions. \
          Do not wrap them in print(): print(read(p)) loses the path and line numbers, and \
          print(r.stdout) loses the exit code. Assign the call (text = read(p)) only to process \
@@ -206,21 +206,22 @@ fn commands(escape: bool, mode: super::TurnMode) -> String {
     };
     format!(
         r#"@auto_display
-def run(argv: Sequence[str | PathLike[str]], *, timeout: float = {default}, check: bool = True,
+def run(argv: Sequence[str | PathLike[str]], *, check: bool, timeout: float = {default},
         head: int | None = None, tail: int | None = None,
         cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{run_escape}) -> Result:
     """Run one program and wait for it. argv is passed literally: no shell, no globbing.
 
         run(["rg", "-n", r"TODO|FIXME", "src"], check=False)     # raw strings; check=False for probes (rg, grep, diff)
-        run(["make"], tail=20)                                   # labeled exit code + last 20 lines of combined output
-        data = json.loads(run(["cargo", "metadata", "--format-version=1"]).stdout)   # assigned: silent
+        run(["make"], check=True, tail=20)                       # labeled exit code + last 20 lines of combined output
+        data = json.loads(run(["cargo", "metadata", "--format-version=1"], check=True).stdout)   # assigned: silent
 
     The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr (sliced by
     head=/tail= when set; full output stays on .output/.stdout/.stderr and cell[N].run[M]).
-    A nonzero exit or signal raises RunError and stops the cell unless caught; its .result
-    holds the outcome and captured output; the error message is its view (long failures show
-    head + [Bart run: cell[N].run[M] N bytes omitted] + tail; read(cell[N].run[M]) inspects
-    the rest). Pass check=False to inspect an expected nonzero result. Like a shell, a
+    check is required on every call: pass check=True to raise RunError and stop the cell on a
+    nonzero exit or signal (its .result holds the outcome and captured output; the error message
+    is its view; long failures show head + [Bart run: cell[N].run[M] N bytes omitted] + tail;
+    read(cell[N].run[M]) inspects the rest), or check=False for probes to inspect an expected
+    nonzero result. Like a shell, a
     program that cannot start exits 127 (not found) or 126 (cannot execute). Timeouts and
     unknown outcomes always raise.
     bool(r) is true for exit 0.

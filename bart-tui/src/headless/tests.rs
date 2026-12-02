@@ -62,13 +62,13 @@ async fn check_prompt_lifetime(helper: Helper, jobs_policy: BackgroundJobs, repl
     let dir = TempDir::new("headless-retained");
     let keep = jobs_policy == BackgroundJobs::Keep;
     let fail = reply == FinalReply::Fails;
-    let function = match helper {
-        Helper::Run => "run",
-        Helper::Background => "bg_run",
+    let (function, extra) = match helper {
+        Helper::Run => ("run", ", check=True"),
+        Helper::Background => ("bg_run", ""),
     };
     let command = "(while [ ! -e release ]; do sleep .01; done; echo AFTER; echo AFTER-ERR >&2; echo done > finished) & echo $! > daemon; exit 0";
     let code = format!(
-        "{function}([\"bash\",\"-c\",{command:?}])\nimport os, time\nwhile not os.path.exists('daemon'): time.sleep(.01)"
+        "{function}([\"bash\",\"-c\",{command:?}]{extra})\nimport os, time\nwhile not os.path.exists('daemon'): time.sleep(.01)"
     );
     let code = format!(
         "{code}\nimport socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('client.sock')\ns.listen()\nb = bg_run(['bash', '-c', 'echo finite'])\nb.wait()\nassert b.return_code == 0"

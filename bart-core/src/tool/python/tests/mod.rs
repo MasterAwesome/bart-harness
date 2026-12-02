@@ -163,10 +163,13 @@ async fn cells_keep_state_and_show_output_values_and_failures() {
     );
     text(&context, "callable(read) and callable(edit)", "True").await;
     assert!(
-        cell(&context, "run([\"bash\", \"-c\", 'true'], sandbox=False)")
-            .await
-            .text
-            .ends_with("TypeError: run() got an unexpected keyword argument 'sandbox'"),
+        cell(
+            &context,
+            "run([\"bash\", \"-c\", 'true'], check=True, sandbox=False)"
+        )
+        .await
+        .text
+        .ends_with("TypeError: run() got an unexpected keyword argument 'sandbox'"),
         "without an offered escape, run has no sandbox parameter"
     );
     assert!(
@@ -209,7 +212,7 @@ async fn direct_arguments_and_abnormal_exits_preserve_prior_effects() {
         &context,
         r#"for argv in ('echo', [], [''], ['true', '\0']):
     try:
-        run(argv)
+        run(argv, check=True)
     except BartError:
         pass
     else:
@@ -219,14 +222,14 @@ async fn direct_arguments_and_abnormal_exits_preserve_prior_effects() {
     .await;
     assert!(!invalid.is_error(), "{}", invalid.text);
     let result = cell(&context, r#"import sys,json
-r=run([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a ; $(touch bad) *','space name'])
+r=run([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a ; $(touch bad) *','space name'], check=True)
 assert json.loads(r.stdout)==['a ; $(touch bad) *','space name']
 assert not pathlib.Path('bad').exists()
 for code in (0,2,17,255):
     r=run([sys.executable,'-c',f'raise SystemExit({code})'], check=False)
     assert r.return_code==code and bool(r)==(code==0)
 write('before','kept')
-run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'])
+run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 write('after','not authorized')
 "#).await;
     assert!(
@@ -238,7 +241,7 @@ write('after','not authorized')
     let recovered = cell(
         &context,
         r#"try:
-    run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'])
+    run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 except RunError as e:
     assert e.result.return_code==-15
     print('recovered')
@@ -250,13 +253,13 @@ assert not hasattr(__import__('builtins'),'sh')
     let abnormal = cell(
         &context,
         r#"try:
-    run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'])
+    run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 except RunError as e:
     assert e.result.outcome=={'signal':15} and e.result.return_code==-15
 else:
     raise AssertionError('signal was accepted as ordinary exit')
 try:
-    run(['no-such-bart-program'])
+    run(['no-such-bart-program'], check=True)
 except BartError:
     pass
 else:
@@ -268,28 +271,37 @@ else:
 }
 
 #[tokio::test]
-async fn run_checks_nonzero_exits_by_default_and_can_opt_out() {
+async fn run_requires_check_and_raises_on_nonzero_when_true() {
     let dir = TempDir::new("python-run-check");
     let context = files(dir.path());
-    for options in ["", ", check=True"] {
-        let output = cell(
-            &context,
-            &format!("run(['python3', '-c', 'print(123); raise SystemExit(7)']{options})\nwrite('after', 'must not run')"),
-        )
-        .await;
-        assert!(
-            output.is_error() && output.text.contains("RunError"),
-            "{}",
-            output.text
-        );
-        assert!(!dir.path().join("after").exists());
-    }
+    let missing_check = cell(
+        &context,
+        "run(['python3', '-c', 'print(123)'])\nwrite('after', 'must not run')",
+    )
+    .await;
+    assert!(
+        missing_check.is_error() && missing_check.text.contains("TypeError"),
+        "{}",
+        missing_check.text
+    );
+    assert!(!dir.path().join("after").exists());
+    let output = cell(
+        &context,
+        "run(['python3', '-c', 'print(123); raise SystemExit(7)'], check=True)\nwrite('after', 'must not run')",
+    )
+    .await;
+    assert!(
+        output.is_error() && output.text.contains("RunError"),
+        "{}",
+        output.text
+    );
+    assert!(!dir.path().join("after").exists());
     let output = cell(
         &context,
         r#"
 argv = ['python3', '-c', 'import sys; print("out"); print("err", file=sys.stderr); sys.exit(7)']
 try:
-    run(argv)
+    run(argv, check=True)
 except RunError as error:
     r = error.result
     assert r.return_code == 7 and r.outcome == {'exit': 7}
@@ -323,7 +335,7 @@ async fn exec_failures_report_posix_exit_codes_and_clean_cwd_errors() {
         &context,
         r"
 try:
-    run(['no-such-bart-program'])
+    run(['no-such-bart-program'], check=True)
 except RunError as error:
     assert error.result.return_code == 127
     assert error.result.outcome == {'exit': 127}
@@ -352,7 +364,7 @@ assert 'os error' not in oversize.stderr.lower()
 
 for unexec in ('./plain.txt', './subdir', './plain.txt/nested'):
     try:
-        run([unexec])
+        run([unexec], check=True)
     except RunError as error:
         assert error.result.return_code == 126, (unexec, error.result.return_code)
     else:
@@ -365,7 +377,7 @@ for unexec in ('./plain.txt', './subdir', './plain.txt/nested'):
 
 for bad_cwd in ('no-such-cwd', 'plain.txt'):
     try:
-        run(['true'], cwd=bad_cwd)
+        run(['true'], cwd=bad_cwd, check=True)
     except BartError as error:
         assert not isinstance(error, RunError)
         assert 'supervisor' not in str(error).lower()
@@ -414,7 +426,7 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
     let started = Instant::now();
     let left = cell(
         &context,
-        "r = run([\"bash\", \"-c\", 'sleep 30 & echo $! > pid']); print(r.return_code)",
+        "r = run([\"bash\", \"-c\", 'sleep 30 & echo $! > pid'], check=True); print(r.return_code)",
     )
     .await;
     assert!(
@@ -439,7 +451,7 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
         let output = cell(
             &context,
             &format!(
-                "try:\n    run([\"bash\", \"-c\", {command:?}],timeout=1)\nexcept RunError as e:\n    assert e.result.timed_out\nelse:\n    raise AssertionError('timeout returned')"
+                "try:\n    run([\"bash\", \"-c\", {command:?}], check=True, timeout=1)\nexcept RunError as e:\n    assert e.result.timed_out\nelse:\n    raise AssertionError('timeout returned')"
             ),
         )
         .await;
@@ -865,11 +877,12 @@ print('complete data; complete numbered representation')"#,
             .filter(|line| line.starts_with('['))
             .all(|line| line.len() <= 80)
     );
-    let missing = ok(
+    let missing = cell(
         &context,
         "got = read('missing'); print('after', got is None)",
     )
     .await;
+    assert!(!missing.is_error(), "{}", missing.text);
     assert!(
         missing.text.contains("[Bart read: missing not found"),
         "{}",
@@ -1517,14 +1530,14 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
     assert_eq!(accepted.text, "1");
 
     let output = call(&json!({
-        "code": "r1 = run(['bash', '-c', 'sleep 0.8; echo first'], timeout=5)\nr2 = run(['bash', '-c', 'sleep 0.8; echo second'], timeout=5)\nprint(r1.stdout.strip(), r2.stdout.strip())"
+        "code": "r1 = run(['bash', '-c', 'sleep 0.8; echo first'], timeout=5, check=True)\nr2 = run(['bash', '-c', 'sleep 0.8; echo second'], timeout=5, check=True)\nprint(r1.stdout.strip(), r2.stdout.strip())"
     }), &context)
     .await;
     assert_eq!(output.status, Status::Succeeded, "{}", output.text);
     assert!(output.text.ends_with("first second"), "{}", output.text);
 
     let timed_out_run = call(&json!({
-        "code": "try:\n    run(['bash', '-c', 'sleep 5'], timeout=1)\nexcept RunError as e:\n    print('caught', e.result.timed_out)"
+        "code": "try:\n    run(['bash', '-c', 'sleep 5'], timeout=1, check=True)\nexcept RunError as e:\n    print('caught', e.result.timed_out)"
     }), &context)
     .await;
     assert_eq!(
@@ -1549,7 +1562,7 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
 
     let exhausted = cell(
         &context,
-        "import time\ntime.sleep(0.6)\nr = run(['bash', '-c', 'sleep 1.2; echo waited'], timeout=5)\nprint(r.stdout.strip())\ntime.sleep(0.6)\nprint('unreachable')",
+        "import time\ntime.sleep(0.6)\nr = run(['bash', '-c', 'sleep 1.2; echo waited'], timeout=5, check=True)\nprint(r.stdout.strip())\ntime.sleep(0.6)\nprint('unreachable')",
     )
     .await;
     assert_eq!(exhausted.status, Status::Failed, "{}", exhausted.text);
@@ -1573,7 +1586,7 @@ async fn full_job_registry_refuses_foreground_before_spawning_and_recovers() {
     let context = session(dir.path(), Confinement::Unrestricted, 10000);
     let result = cell(
         &context,
-        "jobs = [bg_run([\"bash\", \"-c\", 'sleep 30']) for _ in range(16)]\nrun([\"bash\", \"-c\", 'touch must-not-exist'])",
+        "jobs = [bg_run([\"bash\", \"-c\", 'sleep 30']) for _ in range(16)]\nrun([\"bash\", \"-c\", 'touch must-not-exist'], check=True)",
     )
     .await;
     assert!(
@@ -1653,7 +1666,7 @@ async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() 
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
     let first = cell(
         &context,
-        "run([\"bash\", \"-c\", 'echo one']); print(run([\"bash\", \"-c\", 'echo two']).stdout, end='')",
+        "run([\"bash\", \"-c\", 'echo one'], check=True); print(run([\"bash\", \"-c\", 'echo two'], check=True).stdout, end='')",
     )
     .await;
     let number = first.cell.unwrap();
@@ -1727,7 +1740,7 @@ async fn an_adopted_foreground_job_is_reachable_and_numbered_as_a_job() {
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
     let adopted = cell(
         &context,
-        "r = run([\"bash\", \"-c\", 'echo before; (sleep 0.3; echo after) & exit 0']); print(r.stdout_file.path.read_text())",
+        "r = run([\"bash\", \"-c\", 'echo before; (sleep 0.3; echo after) & exit 0'], check=True); print(r.stdout_file.path.read_text())",
     )
     .await;
     let id = *adopted
@@ -1789,7 +1802,7 @@ async fn a_busy_cell_keeps_its_number_and_shell_order_while_the_next_call_waits(
     );
     let release = dir.path().join("release");
     let busy = call(
-        &json!({"code": "import pathlib, signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nrun([\"bash\", \"-c\", 'echo first'])\nwhile not pathlib.Path('release').exists():\n    time.sleep(0.05)\nprint(run([\"bash\", \"-c\", 'echo second']).stdout, end='')"}),
+        &json!({"code": "import pathlib, signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nrun([\"bash\", \"-c\", 'echo first'], check=True)\nwhile not pathlib.Path('release').exists():\n    time.sleep(0.05)\nprint(run([\"bash\", \"-c\", 'echo second'], check=True).stdout, end='')"}),
         &context,
     )
     .await;
@@ -1828,7 +1841,7 @@ async fn a_foreground_job_that_cannot_get_its_log_is_not_adopted() {
     assert!(context.artifacts.reserve(0, 16_384 - 3));
     let result = cell(
         &context,
-        r#"r=run(["bash", "-c", '(sleep 0.05; echo after; touch completed) & exit 0'])
+        r#"r=run(["bash", "-c", '(sleep 0.05; echo after; touch completed) & exit 0'], check=True)
 assert pathlib.Path('completed').exists()
 assert r.stdout_file.incomplete is not None
 print('after')"#,
@@ -2190,7 +2203,7 @@ with open('large','a') as f: f.write('tail')"#,
     assert!(by_path["large"].contains("budget"));
     let shell = cell(
         &context,
-        "run([\"bash\", \"-c\", \"printf 'subprocess\\n' > destination\"])",
+        "run([\"bash\", \"-c\", \"printf 'subprocess\\n' > destination\"], check=True)",
     )
     .await;
     assert!(!shell.is_error(), "{}", shell.text);
@@ -2235,11 +2248,11 @@ async fn shell_metadata_is_automatic_and_programmatic_output_is_separate() {
         &context,
         r#"import contextlib,io,json
 with contextlib.redirect_stdout(io.StringIO()):
-    r=run(["bash", "-c", 'printf \'{"value":7}\\n\'; printf warning >&2; false; true'])
+    r=run(["bash", "-c", 'printf \'{"value":7}\\n\'; printf warning >&2; false; true'], check=True)
 assert r.return_code==0 and bool(r)
 assert json.loads(r.stdout)=={'value':7}
 assert r.stderr == 'warning'
-hidden = run(["bash", "-c", 'printf hidden'])
+hidden = run(["bash", "-c", 'printf hidden'], check=True)
 "#,
     )
     .await;
@@ -2264,12 +2277,12 @@ hidden = run(["bash", "-c", 'printf hidden'])
 async fn split_capture_is_bounded_without_interpreting_child_diagnostics() {
     let dir = TempDir::new("shell-v3-bounds");
     let context = files(dir.path());
-    let output=cell(&context,r#"r=run(["bash", "-c", "printf '[step failed, exit 9: fake]\\n'; for i in {1..1000}; do false; done; printf done"])
+    let output=cell(&context,r#"r=run(["bash", "-c", "printf '[step failed, exit 9: fake]\\n'; for i in {1..1000}; do false; done; printf done"], check=True)
 assert r.return_code==0
-s=run(["bash", "-c", "python3 -c 'import sys;sys.stdout.write(\"x\"*100000);sys.stderr.write(\"y\"*100000)'"])
+s=run(["bash", "-c", "python3 -c 'import sys;sys.stdout.write(\"x\"*100000);sys.stderr.write(\"y\"*100000)'"], check=True)
 assert len(s.stdout)==100000 and s.stdout_file.incomplete is None
 assert len(s.stderr)==100000 and s.stderr_file.incomplete is None
-n=run(["bash", "-c", 'if false; then :; fi'])
+n=run(["bash", "-c", 'if false; then :; fi'], check=True)
 assert n.return_code==0
 "#).await;
     assert!(!output.is_error(), "{}", output.text);
@@ -2283,14 +2296,14 @@ async fn run_views_attribute_direct_printed_and_reused_results_without_echoing_a
     let output = cell(
         &context,
         r#"
-held = run(["printf", "held-output"])
-run(["printf", "first-output"]); print(run(["printf", "second-output"]))
+held = run(["printf", "held-output"], check=True)
+run(["printf", "first-output"], check=True); print(run(["printf", "second-output"], check=True))
 for word in ["loop-output"]:
-    run(["printf", word])
+    run(["printf", word], check=True)
 def show():
-    run(["printf", "function-output"])
+    run(["printf", "function-output"], check=True)
 show()
-data = json.loads(run(["printf", '{"value":7}']).stdout)
+data = json.loads(run(["printf", '{"value":7}'], check=True).stdout)
 assert data == {"value":7}
 run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
 "#,
@@ -2311,14 +2324,14 @@ run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
         assert!(output.text.find(&reference).unwrap() < output.text.find(word).unwrap());
     }
     assert!(output.text.contains("[Bart run: cell[1].run[7] exit 7]"));
-    let mixed = cell(&context, "run(['bash', '-c', 'echo out-success; echo err-success >&2'])\nrun(['bash', '-c', 'echo out-failure; echo err-failure >&2; exit 2'], check=False)").await;
+    let mixed = cell(&context, "run(['bash', '-c', 'echo out-success; echo err-success >&2'], check=True)\nrun(['bash', '-c', 'echo out-failure; echo err-failure >&2; exit 2'], check=False)").await;
     assert!(!mixed.is_error(), "{}", mixed.text);
     for marker in ["out-success", "err-success", "out-failure", "err-failure"] {
         assert_eq!(mixed.text.matches(marker).count(), 1, "{}", mixed.text);
     }
     let later = cell(&context, "held").await;
     assert!(later.text.contains("cell[1].run[1]") && later.text.contains("held-output"));
-    let empty = cell(&context, "run(['true'])").await;
+    let empty = cell(&context, "run(['true'], check=True)").await;
     assert!(empty.text.starts_with("[Bart run: cell[4].run[1] exit 0]"));
     assert!(!empty.text.contains("full") && !empty.text.contains("[no output]"));
 }
@@ -2328,7 +2341,7 @@ async fn run_views_use_the_cell_budget_and_distinguish_incomplete_capture_from_t
     let dir = TempDir::new("run-view-bounds");
     let context = session(dir.path(), Confinement::Unrestricted, 32 * 1024);
     let output = cell(&context, r#"
-r=run([sys.executable, '-c', "import sys;sys.stdout.write('x'*20000+'END');sys.stderr.buffer.write(bytes([255]))"])
+r=run([sys.executable, '-c', "import sys;sys.stdout.write('x'*20000+'END');sys.stderr.buffer.write(bytes([255]))"], check=True)
 r
 assert len(r.stdout) == 20003
 assert r.stderr_file.path.read_bytes() == bytes([255])
@@ -2348,7 +2361,7 @@ else:
     assert!(output.text.contains("END"));
     let binary = cell(
         &context,
-        "run([sys.executable, '-c', 'import sys;sys.stdout.buffer.write(bytes([255]))'])",
+        "run([sys.executable, '-c', 'import sys;sys.stdout.buffer.write(bytes([255]))'], check=True)",
     )
     .await;
     assert!(!binary.is_error() && binary.text.contains('�'));
@@ -2363,7 +2376,7 @@ else:
     let partial = cell(
         &context,
         r#"
-p=run(['bash', '-c', 'echo partial-output; sleep 30 & exit 0'])
+p=run(['bash', '-c', 'echo partial-output; sleep 30 & exit 0'], check=True)
 p
 job[p.retained_job].kill()
 "#,
@@ -2375,7 +2388,7 @@ job[p.retained_job].kill()
         &context,
         r#"
 try:
-    run(['bash', '-c', 'echo before-signal; kill -TERM $$'])
+    run(['bash', '-c', 'echo before-signal; kill -TERM $$'], check=True)
 except RunError as error:
     error.result
 "#,
@@ -2390,7 +2403,7 @@ async fn shell_raw_files_recover_exact_data_without_repeating_effects() {
     let dir = TempDir::new("shell-raw");
     let context = files(dir.path());
     let output = cell(&context, r#"
-r=run(["bash", "-c", "printf x >> effects; python3 -c 'import json,sys; print(json.dumps(list(range(20000)))); sys.stderr.buffer.write(bytes(range(256))*200)'"])
+r=run(["bash", "-c", "printf x >> effects; python3 -c 'import json,sys; print(json.dumps(list(range(20000)))); sys.stderr.buffer.write(bytes(range(256))*200)'"], check=True)
 assert json.loads(r.stdout) == list(range(20000))
 try:
     r.stderr
@@ -2402,7 +2415,7 @@ assert r.stdout_file.incomplete is None and r.stderr_file.incomplete is None
 assert json.loads(read(r.stdout_file.path)) == list(range(20000))
 assert r.stderr_file.path.read_bytes() == bytes(range(256))*200
 assert read('effects') == 'x'
-s=run(["bash", "-c", "printf '\\033[31mred\\033[0m\\rgreen\\n' >&2; printf '\\377\\000a'"])
+s=run(["bash", "-c", "printf '\\033[31mred\\033[0m\\rgreen\\n' >&2; printf '\\377\\000a'"], check=True)
 assert s.stdout_file.path.read_bytes() == b'\xff\x00a'
 assert s.stderr_file.path.read_bytes() == b'\x1b[31mred\x1b[0m\rgreen\n'
 assert '\x1b' in s.stderr
@@ -2433,7 +2446,11 @@ else:
 async fn missing_program_names_the_executable_and_does_not_claim_cleanup_failed() {
     let dir = TempDir::new("python-missing-program");
     let context = session(dir.path(), Confinement::Unrestricted, 2000);
-    let output = cell(&context, "run(['bart-test-nonexistent-executable-93c1'])").await;
+    let output = cell(
+        &context,
+        "run(['bart-test-nonexistent-executable-93c1'], check=True)",
+    )
+    .await;
     assert!(output.is_error());
     assert!(
         output
@@ -2456,13 +2473,13 @@ base = pathlib.Path.cwd()
 child = base / 'directory with spaces'
 child.mkdir()
 probe = ['python3', '-c', 'import os; print(os.getcwd())']
-assert pathlib.Path(run(probe, cwd=child).stdout.strip()) == child
+assert pathlib.Path(run(probe, cwd=child, check=True).stdout.strip()) == child
 os.chdir(child)
-assert pathlib.Path(run(probe).stdout.strip()) == base
-assert pathlib.Path(run(probe, cwd='directory with spaces').stdout.strip()) == child
+assert pathlib.Path(run(probe, check=True).stdout.strip()) == base
+assert pathlib.Path(run(probe, cwd='directory with spaces', check=True).stdout.strip()) == child
 j = bg_run(['python3', '-c', "from pathlib import Path; Path('result').write_text('done')"], cwd=child)
 for invalid in ('', '\0', b'.'):
-    for command in (run, bg_run):
+    for command in (lambda argv, **kw: run(argv, check=True, **kw), bg_run):
         try:
             command(['touch', 'must-not-run'], cwd=invalid)
         except BartError:
@@ -2471,7 +2488,7 @@ for invalid in ('', '\0', b'.'):
             raise AssertionError('invalid cwd accepted')
 for missing in ('missing-directory', child / 'result'):
     try:
-        run(['touch', 'must-not-run'], cwd=missing)
+        run(['touch', 'must-not-run'], cwd=missing, check=True)
     except BartError:
         pass
     else:
@@ -2497,10 +2514,10 @@ async fn command_environment_overrides_are_explicit_local_and_shared_by_backgrou
     let output = cell(&context, r#"
 os.environ['BART_TEST_EXPLICIT_ENV_93C1'] = 'python-only'
 probe = ['python3', '-c', "import os;print(os.environ.get('BART_TEST_EXPLICIT_ENV_93C1','absent'))"]
-assert run(probe).stdout.strip() == 'absent'
-assert run(probe, env={'BART_TEST_EXPLICIT_ENV_93C1': 'first'}).stdout.strip() == 'first'
-assert run(probe, env=os.environ).stdout.strip() == 'python-only'
-assert run(probe).stdout.strip() == 'absent'
+assert run(probe, check=True).stdout.strip() == 'absent'
+assert run(probe, env={'BART_TEST_EXPLICIT_ENV_93C1': 'first'}, check=True).stdout.strip() == 'first'
+assert run(probe, env=os.environ, check=True).stdout.strip() == 'python-only'
+assert run(probe, check=True).stdout.strip() == 'absent'
 j = bg_run(['python3', '-c', "import os;open('env-result','w').write(os.environ['BART_TEST_EXPLICIT_ENV_93C1'])"], env={'BART_TEST_EXPLICIT_ENV_93C1': 'background'})
 "#).await;
     assert!(!output.is_error(), "{}", output.text);
@@ -2513,7 +2530,7 @@ j = bg_run(['python3', '-c', "import os;open('env-result','w').write(os.environ[
     );
     let invalid = cell(
         &context,
-        "run(['touch','must-not-run'], env={'bad=name':'value'})",
+        "run(['touch','must-not-run'], env={'bad=name':'value'}, check=True)",
     )
     .await;
     assert!(invalid.is_error(), "{}", invalid.text);
@@ -2526,7 +2543,7 @@ async fn success_statuses_stay_out_of_the_result_without_hiding_failure_or_incom
     let context = session(dir.path(), Confinement::Unrestricted, 4000);
     let output = cell(
         &context,
-        "for _ in range(70): r=run(['true'])\nr=run(['bash','-c','exit 7'], check=False)\nr=run(['true'])",
+        "for _ in range(70): r=run(['true'], check=True)\nr=run(['bash','-c','exit 7'], check=False)\nr=run(['true'], check=True)",
     )
     .await;
     assert!(!output.is_error(), "{}", output.text);
@@ -2543,7 +2560,7 @@ async fn success_statuses_stay_out_of_the_result_without_hiding_failure_or_incom
     );
     let output = cell(
         &context,
-        "r=run(['true']); r=run(['bash','-c','echo prefix; sleep 30 &']); job[r.retained_job].kill(); r=run(['true'])",
+        "r=run(['true'], check=True); r=run(['bash','-c','echo prefix; sleep 30 &'], check=True); job[r.retained_job].kill(); r=run(['true'], check=True)",
     )
     .await;
     assert!(output.text.contains("stdout incomplete"), "{}", output.text);
@@ -2565,7 +2582,7 @@ except ModuleNotFoundError:
     pass
 else:
     raise AssertionError('fixture already exists')
-run([sys.executable, '-c', "import pathlib,sys;p=pathlib.Path(sys.argv[1]);p.mkdir();(p/'bart_new_user_module_93c1.py').write_text('VALUE = 42')", str(site_dir)])
+run([sys.executable, '-c', "import pathlib,sys;p=pathlib.Path(sys.argv[1]);p.mkdir();(p/'bart_new_user_module_93c1.py').write_text('VALUE = 42')", str(site_dir)], check=True)
 import bart_new_user_module_93c1
 assert bart_new_user_module_93c1.VALUE == 42
 (site_dir/'path.pth').write_text("import pathlib;pathlib.Path('pth-ran').touch()")
@@ -3106,7 +3123,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     let context = files(dir.path());
     let failed = cell(
         &context,
-        r#"run(['python3', '-c', 'import sys\nprint("HEAD_FAIL: line 1")\nfor i in range(400): print(f"noise {i:03} " + "x" * 40)\nprint("TAIL_SUMMARY: done")\nsys.exit(2)'])"#,
+        r#"run(['python3', '-c', 'import sys\nprint("HEAD_FAIL: line 1")\nfor i in range(400): print(f"noise {i:03} " + "x" * 40)\nprint("TAIL_SUMMARY: done")\nsys.exit(2)'], check=True)"#,
     )
     .await;
     assert!(failed.is_error());
@@ -3127,7 +3144,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
 
     let utf8_boundary = cell(
         &context,
-        r#"run(['python3', '-c', 'import sys; sys.stdout.buffer.write("€".encode() * 3000); sys.exit(1)'])"#,
+        r#"run(['python3', '-c', 'import sys; sys.stdout.buffer.write("€".encode() * 3000); sys.exit(1)'], check=True)"#,
     )
     .await;
     assert!(utf8_boundary.is_error());
@@ -3140,7 +3157,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
 
     let head_at_half = cell(
         &context,
-        r#"run(['python3', '-c', 'import sys; sys.stdout.write("a" * 1023 + chr(10) + chr(66) * 2500 + "Z" * 2500); sys.exit(1)'])"#,
+        r#"run(['python3', '-c', 'import sys; sys.stdout.write("a" * 1023 + chr(10) + chr(66) * 2500 + "Z" * 2500); sys.exit(1)'], check=True)"#,
     )
     .await;
     assert!(head_at_half.is_error());
@@ -3152,7 +3169,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
 
     let head_below_half = cell(
         &context,
-        r#"run(['python3', '-c', 'import sys; sys.stdout.write("a" * 1022 + chr(10) + chr(66) * 2500 + "Z" * 2500); sys.exit(1)'])"#,
+        r#"run(['python3', '-c', 'import sys; sys.stdout.write("a" * 1022 + chr(10) + chr(66) * 2500 + "Z" * 2500); sys.exit(1)'], check=True)"#,
     )
     .await;
     assert!(head_below_half.is_error());
@@ -3306,7 +3323,7 @@ async fn run_slicing_combined_output_negative_read_offset_and_path_argv() {
     let sliced = cell(
         &context,
         r#"from pathlib import Path
-run(['cat', Path('lines.txt')], head=1, tail=2)"#,
+run(['cat', Path('lines.txt')], head=1, tail=2, check=True)"#,
     )
     .await;
     assert!(!sliced.is_error(), "{}", sliced.text);
@@ -3323,14 +3340,14 @@ run(['cat', Path('lines.txt')], head=1, tail=2)"#,
 
     let combined = cell(
         &context,
-        r#"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1)
+        r#"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1, check=True)
 assert r.stdout == 'out1\nout2\n'
 assert r.stderr == 'err1\n'
 assert sorted(r.output.splitlines()) == ['err1', 'out1', 'out2']
-raw = run(['printf', r'\033[31mok\r\000'])
+raw = run(['printf', r'\033[31mok\r\000'], check=True)
 assert raw.output == '\x1b[31mok\r\0' and raw.output_file.path.read_bytes() == raw.output.encode()
-assert run(['printf', 'ok']).output == 'ok'
-binary = run(['printf', r'\377'])
+assert run(['printf', 'ok'], check=True).output == 'ok'
+binary = run(['printf', r'\377'], check=True)
 try:
     binary.output
 except BartError as error:
@@ -3346,7 +3363,11 @@ print('verified')"#,
         combined.text
     );
 
-    let blank = cell(&context, r#"run(['printf', 'first\n\nthird\n'], head=2)"#).await;
+    let blank = cell(
+        &context,
+        r#"run(['printf', 'first\n\nthird\n'], head=2, check=True)"#,
+    )
+    .await;
     assert!(!blank.is_error(), "{}", blank.text);
     assert!(
         blank.text.contains("first\n\n[Bart run:") && blank.text.contains("1 lines omitted]"),

@@ -534,7 +534,7 @@ with tempfile.TemporaryDirectory(prefix="bart-json-invalid-") as temp:
             messages = body["messages"]
             last_user = [m["content"] for m in messages if m["role"] == "user"][-1]
             if last_user == "hold" and not any(m.get("role") == "tool" for m in messages):
-                code = 'run(["bash", "-c", "while [ ! -e release ]; do sleep .01; done"])'
+                code = 'run(["bash", "-c", "while [ ! -e release ]; do sleep .01; done"], check=True)'
                 delta = {"tool_calls": [{"index": 0, "id": "wait", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": code})}}]}
                 reason = "tool_calls"
             else:
