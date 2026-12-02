@@ -121,7 +121,43 @@ pub(super) fn project(cwd: &Path) -> String {
             );
         }
     }
+    {
+        use std::fmt::Write as _;
+        let _ = write!(
+            text,
+            "\n\n[Bart environment]\nOS: {} {}\nWorking directory: {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cwd.display(),
+        );
+        if let Some(git) = is_git_repo(cwd) {
+            let _ = write!(text, "\nGit repository: {}", if git { "yes" } else { "no" });
+        }
+    }
     text
+}
+
+fn is_git_repo(cwd: &Path) -> Option<bool> {
+    is_git_repo_with_ceiling(cwd, None)
+}
+
+fn is_git_repo_with_ceiling(cwd: &Path, ceiling: Option<&Path>) -> Option<bool> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new("git");
+    command
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(ceiling) = ceiling {
+        command
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR");
+    }
+    command.status().ok().map(|status| status.success())
 }
 
 #[cfg(test)]
@@ -137,8 +173,38 @@ mod tests {
         let exact = "a".repeat(limit);
         std::fs::write(&path, &exact).unwrap();
         let loaded = project(dir.path());
-        assert!(loaded.ends_with(&exact));
+        assert!(loaded.contains(&exact));
         assert!(!loaded.contains("truncated; first"));
+        let isolated = dir.path().join("isolated");
+        std::fs::create_dir(&isolated).unwrap();
+        assert_eq!(
+            is_git_repo_with_ceiling(&isolated, Some(dir.path())),
+            Some(false)
+        );
+        std::fs::create_dir(isolated.join(".git")).unwrap();
+        assert_eq!(
+            is_git_repo_with_ceiling(&isolated, Some(dir.path())),
+            Some(false)
+        );
+        std::fs::remove_dir(isolated.join(".git")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&isolated)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let nested = isolated.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            is_git_repo_with_ceiling(&nested, Some(dir.path())),
+            Some(true)
+        );
+        assert!(project(&nested).contains("Git repository: yes"));
 
         let prefix = "a".repeat(limit - 1);
         std::fs::write(&path, format!("{prefix}é\nRemaining rule.")).unwrap();
