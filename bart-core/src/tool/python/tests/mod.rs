@@ -884,7 +884,9 @@ print('complete data; complete numbered representation')"#,
     .await;
     assert!(!missing.is_error(), "{}", missing.text);
     assert!(
-        missing.text.contains("[Bart read: missing not found"),
+        missing
+            .text
+            .contains("[Bart read: missing: file or symlink target not found"),
         "{}",
         missing.text
     );
@@ -3195,7 +3197,9 @@ async fn deleted_cwd_does_not_hang_nearby_helper() {
     .expect("read in deleted cwd should fail promptly rather than spinning");
     assert!(!result.is_error(), "{}", result.text);
     assert!(
-        result.text.contains("[Bart read: missing.txt not found"),
+        result
+            .text
+            .contains("[Bart read: missing.txt: file or symlink target not found"),
         "{}",
         result.text
     );

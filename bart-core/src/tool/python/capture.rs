@@ -155,7 +155,7 @@ pub(super) fn result_notes(
             "{}",
             bart!(
                 Cell,
-                "cell[{cell}] changes made before the failure: {}",
+                "cell[{cell}] changes made before the failure: {} (not rolled back)",
                 changed.join("; ")
             )
         );

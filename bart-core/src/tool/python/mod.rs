@@ -149,8 +149,8 @@ def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -
         read("server.log", offset=-40)             # last 40 lines (negative offset counts from end)
         config = json.loads(read("config.json"))   # silent, for processing
 
-    If the file does not exist, prints [Bart read: <path> not found] (with nearby entries)
-    and returns None without stopping the cell. Raises BartError for NUL bytes, invalid UTF-8,
+    If the file does not exist, prints [Bart read: <path>: file or symlink target not found]
+    (with nearby entries) and returns None without stopping the cell. Raises BartError for NUL bytes, invalid UTF-8,
     non-regular files, or more than {data_mib} MiB requested; it never returns partial text."""
 
 @overload

@@ -299,7 +299,7 @@ class Result:
     def _heading(self, flags=()):
         if (self._output["completeness"] != "complete"
                 or self.stdout_file.incomplete is not None or self.stderr_file.incomplete is not None):
-            flags = [*flags, "incomplete capture"]
+            flags = [*flags, "incomplete capture; partial output"]
         return _bart(self._kind(), "; ".join([f"{self._reference} {self._state}", *flags]))
 
     def _view_parts(self):
@@ -749,7 +749,7 @@ class _ReadText(Text):
     def _view_parts(self):
         name, first, total, counted_all = self._view
         if not self:
-            status = "empty file" if counted_all and total == 0 else "no lines"
+            status = "empty file (exists, 0 bytes)" if counted_all and total == 0 else "no lines in requested range"
             yield _bart("read", f"{name}: {status}")
             return
         count = self.count("\n") + (not self.endswith("\n"))
@@ -795,7 +795,7 @@ def read(path, offset=1, limit=None):
     try:
         file, info = _open_regular(path, missing_ok=True)
         if file is None:
-            sys.stdout.write(_bart("read", f"{name} not found{_nearby(path, info)}") + "\n")
+            sys.stdout.write(_bart("read", f"{name}: file or symlink target not found{_nearby(path, info)}") + "\n")
             return None
         with file:
             if offset < 0:
