@@ -141,7 +141,7 @@ fn header(surface: &Surface<'_>) -> String {
 fn files() -> String {
     format!(
         r#"@auto_display
-def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text:
+def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text | None:
     """View a UTF-8 text file as numbered lines; returns the text itself, without numbers.
 
         read("src/main.rs")                        # whole file
@@ -149,8 +149,9 @@ def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -
         read("server.log", offset=-40)             # last 40 lines (negative offset counts from end)
         config = json.loads(read("config.json"))   # silent, for processing
 
-    Raises BartError for a missing file, NUL bytes, invalid UTF-8 or more than {data_mib} MiB
-    requested; it never returns partial text."""
+    If the file does not exist, prints [Bart read: <path> not found] (with nearby entries)
+    and returns None without stopping the cell. Raises BartError for NUL bytes, invalid UTF-8,
+    non-regular files, or more than {data_mib} MiB requested; it never returns partial text."""
 
 @overload
 def edit(path: str | PathLike[str], old: str, new: str, replace_all: bool = False,

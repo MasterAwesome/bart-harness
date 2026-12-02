@@ -721,9 +721,13 @@ def _nearby(path, error):
     return f"; {parent} has: {shown}" if names else f"; {parent} is empty"
 
 
-def _open_regular(path):
+def _open_regular(path, *, missing_ok=False):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except FileNotFoundError as error:
+        if missing_ok:
+            return None, error
+        raise BartError(f"cannot access {path}: {_reason(error)}{_nearby(path, error)}") from None
     except OSError as error:
         raise BartError(f"cannot access {path}: {_reason(error)}{_nearby(path, error)}") from None
     info = os.fstat(fd)
@@ -789,7 +793,10 @@ def read(path, offset=1, limit=None):
     limit = None if limit is None else _count(limit, "limit")
     data, scanned, total, started, counted_all = bytearray(), 0, 0, False, False
     try:
-        file, info = _open_regular(path)
+        file, info = _open_regular(path, missing_ok=True)
+        if file is None:
+            sys.stdout.write(_bart("read", f"{name} not found{_nearby(path, info)}") + "\n")
+            return None
         with file:
             if offset < 0:
                 first = 1

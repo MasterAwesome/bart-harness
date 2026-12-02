@@ -865,8 +865,18 @@ print('complete data; complete numbered representation')"#,
             .filter(|line| line.starts_with('['))
             .all(|line| line.len() <= 80)
     );
+    let missing = ok(
+        &context,
+        "got = read('missing'); print('after', got is None)",
+    )
+    .await;
+    assert!(
+        missing.text.contains("[Bart read: missing not found"),
+        "{}",
+        missing.text
+    );
+    assert!(missing.text.contains("after True"), "{}", missing.text);
     for code in [
-        "read('missing')",
         "read('.')",
         "read('five.txt', limit=-1)",
         "read('five.txt', offset=True)",
@@ -3166,9 +3176,9 @@ async fn deleted_cwd_does_not_hang_nearby_helper() {
     )
     .await
     .expect("read in deleted cwd should fail promptly rather than spinning");
-    assert!(result.is_error(), "{}", result.text);
+    assert!(!result.is_error(), "{}", result.text);
     assert!(
-        result.text.contains("cannot access missing.txt"),
+        result.text.contains("[Bart read: missing.txt not found"),
         "{}",
         result.text
     );
