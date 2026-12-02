@@ -11,6 +11,7 @@ async fn cleanup_deadline_does_not_claim_reserved_scopes_stopped() {
     let cleanup = jobs.settled().await;
     assert_eq!(cleanup, Cleanup::Unconfirmed);
     assert!(cleanup.notice().contains("some may remain"));
+    assert!(jobs.keep_background().await.is_err());
     drop(reserved);
     assert_eq!(jobs.settled().await, Cleanup::Settled);
 }

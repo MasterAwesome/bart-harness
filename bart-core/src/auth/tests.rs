@@ -102,6 +102,8 @@ async fn independent_writers_preserve_keys_and_killed_owners_release_locks() {
             ])
             .env(CHILD, dir.path())
             .env("BART_TEST_AUTH_KEY", name)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .unwrap()

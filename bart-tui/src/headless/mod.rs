@@ -1,4 +1,4 @@
-use std::io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _};
+use std::io::{self, BufRead as _, IsTerminal as _, Read as _};
 
 use tokio::sync::{mpsc, watch};
 
@@ -21,17 +21,48 @@ pub(crate) enum Mode {
     },
 }
 
+pub(crate) struct Streams<'a, O, E> {
+    pub(crate) out: &'a mut O,
+    pub(crate) err: &'a mut E,
+    pub(crate) out_tty: bool,
+    pub(crate) err_tty: bool,
+}
+
 pub(crate) async fn run(
+    session: Session,
+    mode: Mode,
+    terminations: Terminations,
+) -> Result<(), String> {
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    let out_tty = out.is_terminal();
+    let err_tty = err.is_terminal();
+    run_with(
+        session,
+        mode,
+        terminations,
+        Streams {
+            out: &mut out,
+            err: &mut err,
+            out_tty,
+            err_tty,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_with<O: io::Write + Send, E: io::Write + Send>(
     mut session: Session,
     mode: Mode,
     mut terminations: Terminations,
+    streams: Streams<'_, O, E>,
 ) -> Result<(), String> {
     let registry = session.tool_context().mcp();
     let result = {
         let running = async {
             match mode {
                 Mode::Prompt { prompt, jobs } => {
-                    one_turn(&mut session, prompt, jobs, &mut terminations).await
+                    one_turn(&mut session, prompt, jobs, &mut terminations, streams).await
                 }
                 Mode::Stdin => match stdin_prompt(&mut terminations).await? {
                     Some(prompt) => {
@@ -40,6 +71,7 @@ pub(crate) async fn run(
                             prompt,
                             crate::tool::BackgroundJobs::Stop,
                             &mut terminations,
+                            streams,
                         )
                         .await
                     }
@@ -60,22 +92,26 @@ pub(crate) async fn run(
     }
 }
 
-async fn one_turn(
+async fn one_turn<O: io::Write + Send, E: io::Write + Send>(
     session: &mut Session,
     prompt: String,
     jobs: crate::tool::BackgroundJobs,
     terminations: &mut Terminations,
+    streams: Streams<'_, O, E>,
 ) -> Result<(), String> {
     session
         .tool_context()
         .set_turn_mode(crate::tool::TurnMode::Prompt(jobs));
     session.prewarm(|_: crate::agent::Event<'_>| {}).await;
     let output = Output::default();
-    let mut display = HeadlessDisplay::new(&output);
+    let mut display = HeadlessDisplay::new(streams, &output);
     let turn = session.turn(prompt.into(), |event: crate::agent::Event<'_>| {
         display.event(event);
     });
     let completed = cancellable(turn, terminations, &output).await?;
+    if !completed {
+        display.stderr_line(format_args!("[cancelled]"));
+    }
     if completed && jobs == crate::tool::BackgroundJobs::Keep {
         session.jobs().keep_background().await?;
     }
@@ -183,7 +219,6 @@ async fn cancellable(
     if let Some(result) = outcome {
         return result.map(|()| true).map_err(|error| error.to_string());
     }
-    crate::terminal_text::stderr_line(format_args!("[cancelled]"));
     Ok(false)
 }
 
@@ -192,14 +227,14 @@ struct Output(watch::Sender<Option<String>>);
 
 impl Output {
     fn write(&self, text: &str) {
+        self.write_to(&mut io::stdout().lock(), text);
+    }
+
+    fn write_to(&self, out: &mut impl io::Write, text: &str) {
         if self.failure().is_some() {
             return;
         }
-        let mut stdout = io::stdout().lock();
-        if let Err(error) = stdout
-            .write_all(text.as_bytes())
-            .and_then(|()| stdout.flush())
-        {
+        if let Err(error) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
             self.0
                 .send_replace(Some(format!("cannot write to stdout: {error}")));
         }
@@ -218,21 +253,37 @@ impl Output {
     }
 }
 
-struct HeadlessDisplay {
+struct HeadlessDisplay<'a, O, E> {
+    streams: Streams<'a, O, E>,
     text: terminal_text::Display,
     reasoning: terminal_text::Display,
     response: String,
     output: Output,
 }
 
-impl HeadlessDisplay {
-    fn new(output: &Output) -> Self {
+impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
+    fn new(streams: Streams<'a, O, E>, output: &Output) -> Self {
+        let text = terminal_text::Display::new(streams.out_tty);
+        let reasoning = terminal_text::Display::new(streams.err_tty);
         Self {
-            text: terminal_text::Display::new(io::stdout().is_terminal()),
-            reasoning: terminal_text::Display::new(io::stderr().is_terminal()),
+            streams,
+            text,
+            reasoning,
             response: String::new(),
             output: output.clone(),
         }
+    }
+
+    fn reset(&mut self) {
+        self.text = terminal_text::Display::new(self.streams.out_tty);
+        self.reasoning = terminal_text::Display::new(self.streams.err_tty);
+        self.response.clear();
+    }
+
+    fn stderr_line(&mut self, args: std::fmt::Arguments<'_>) {
+        terminal_text::Display::new(self.streams.err_tty).push(&format!("{args}\n"), |text| {
+            let _ = self.streams.err.write_all(text.as_bytes());
+        });
     }
 
     fn publish(&mut self) {
@@ -243,7 +294,7 @@ impl HeadlessDisplay {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        self.output.write(&text);
+        self.output.write_to(self.streams.out, &text);
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -254,17 +305,17 @@ impl HeadlessDisplay {
             event,
             Event::Responded(_) | Event::Retrying { .. } | Event::WaitingForReset { .. }
         ) {
-            *self = Self::new(&self.output);
+            self.reset();
         }
         match event {
             Event::Delta(Delta::Text(text)) => {
                 self.text.push(text, |text| self.response.push_str(text));
             }
             Event::Delta(Delta::Reasoning(text)) => self.reasoning.push(text, |text| {
-                let _ = io::stderr().write_all(text.as_bytes());
+                let _ = self.streams.err.write_all(text.as_bytes());
             }),
             Event::ToolStarted { call, .. } => {
-                crate::terminal_text::stderr_line(format_args!("\n→ {}", summary(call)));
+                self.stderr_line(format_args!("\n→ {}", summary(call)));
             }
             Event::ToolFinished {
                 call,
@@ -272,7 +323,7 @@ impl HeadlessDisplay {
                 elapsed,
             } => {
                 let lines = output.text.lines().count();
-                crate::terminal_text::stderr_line(format_args!(
+                self.stderr_line(format_args!(
                     "{} {} ({:.1}s, {lines} line{})",
                     if output.is_error() { "✗" } else { "✓" },
                     call.name,
@@ -281,31 +332,25 @@ impl HeadlessDisplay {
                 ));
             }
             Event::Review(review) => {
-                crate::terminal_text::stderr_line(format_args!(
-                    "  {}",
-                    crate::approval::review_line(review)
-                ));
+                self.stderr_line(format_args!("  {}", crate::approval::review_line(review)));
             }
             Event::Image(image) => {
-                crate::terminal_text::stderr_line(format_args!(
-                    "  image: {}",
-                    image.path.display()
-                ));
+                self.stderr_line(format_args!("  image: {}", image.path.display()));
             }
             Event::SkillAttached(skill) => {
-                crate::terminal_text::stderr_line(format_args!("  {}", skill.label()));
+                self.stderr_line(format_args!("  {}", skill.label()));
             }
             Event::Steered(input) => {
-                crate::terminal_text::stderr_line(format_args!("\n> {}", input.text));
+                self.stderr_line(format_args!("\n> {}", input.text));
             }
             Event::Notification(Notification { text, .. }) => {
-                crate::terminal_text::stderr_line(format_args!(
+                self.stderr_line(format_args!(
                     "\n{}",
                     text.lines().next().unwrap_or_default()
                 ));
             }
             Event::WaitingForReset { error, delay } => {
-                crate::terminal_text::stderr_line(format_args!(
+                self.stderr_line(format_args!(
                     "bart: {error}; waiting {:.0}s for reset, then continuing (Ctrl+C to cancel)",
                     delay.as_secs_f64()
                 ));
@@ -320,24 +365,22 @@ impl HeadlessDisplay {
                 } else {
                     ""
                 };
-                crate::terminal_text::stderr_line(format_args!(
+                self.stderr_line(format_args!(
                     "bart: {error}{partial}; retrying in {:.1}s",
                     delay.as_secs_f64()
                 ));
             }
             Event::RecordingStopped(reason) => {
-                crate::terminal_text::stderr_line(format_args!("bart: {reason}"));
+                self.stderr_line(format_args!("bart: {reason}"));
             }
             Event::Compacting => {
-                crate::terminal_text::stderr_line(format_args!("[compacting context]"));
+                self.stderr_line(format_args!("[compacting context]"));
             }
             Event::Compacted { report, .. } => {
-                crate::terminal_text::stderr_line(format_args!("[{report}]"));
+                self.stderr_line(format_args!("[{report}]"));
             }
             Event::CompactionNoop => {
-                crate::terminal_text::stderr_line(format_args!(
-                    "[Context already has sufficient headroom.]"
-                ));
+                self.stderr_line(format_args!("[Context already has sufficient headroom.]"));
             }
             Event::CompactionStage { .. }
             | Event::CompactionText(_)
@@ -354,7 +397,7 @@ impl HeadlessDisplay {
             | Event::Renamed(_) => {}
             Event::Responded(Some(usage)) => {
                 let unknown = || "?".to_owned();
-                crate::terminal_text::stderr_line(format_args!(
+                self.stderr_line(format_args!(
                     "[tokens: {} in ({} cached), {} out; cost: {}]",
                     usage.input_tokens,
                     usage

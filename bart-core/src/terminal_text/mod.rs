@@ -467,10 +467,20 @@ fn line(args: fmt::Arguments<'_>, stdout: bool) {
     if let Some(lines) = sink.as_mut() {
         lines.push_back(args.to_string());
         LINE_READY.notify_one();
-    } else if stdout {
-        self::stdout(format_args!("{args}\n"));
     } else {
-        stderr(format_args!("{args}\n"));
+        // Libtest captures the print macros, not writes to the process streams.
+        #[cfg(test)]
+        if stdout {
+            println!("{args}");
+        } else {
+            eprintln!("{args}");
+        }
+        #[cfg(not(test))]
+        if stdout {
+            self::stdout(format_args!("{args}\n"));
+        } else {
+            stderr(format_args!("{args}\n"));
+        }
     }
 }
 

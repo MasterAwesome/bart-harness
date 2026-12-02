@@ -100,15 +100,23 @@ async fn check_prompt_lifetime(helper: Helper, jobs_policy: BackgroundJobs, repl
         "fixture".into(),
     );
     let jobs = session.jobs();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        run(
+        run_with(
             session,
             Mode::Prompt {
                 prompt: "build".into(),
                 jobs: jobs_policy,
             },
             Terminations::listen(|| {}).unwrap(),
+            Streams {
+                out: &mut stdout,
+                err: &mut stderr,
+                out_tty: false,
+                err_tty: false,
+            },
         ),
     )
     .await;

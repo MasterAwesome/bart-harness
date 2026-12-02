@@ -592,8 +592,12 @@ impl Jobs {
         if let Some(error) = failure {
             return Err(error);
         }
-        self.settled().await;
-        Ok(())
+        match self.settled().await {
+            Cleanup::Settled => Ok(()),
+            Cleanup::Unconfirmed => {
+                Err("job cleanup deadline exceeded; descendants may remain".into())
+            }
+        }
     }
 
     pub fn stop_all(&self) {
@@ -611,9 +615,6 @@ impl Jobs {
         .await
         .is_err()
         {
-            crate::terminal_text::stderr_line(format_args!(
-                "bart: job cleanup deadline exceeded; descendants may remain"
-            ));
             Cleanup::Unconfirmed
         } else {
             Cleanup::Settled

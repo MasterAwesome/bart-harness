@@ -399,7 +399,9 @@ fn a_proxied_endpoint_never_dials_the_origin_directly() {
                 "provider::chatgpt::tests::proxy_child",
                 "--ignored",
             ])
-            .env("BART_TEST_ORIGIN", format!("http://{origin_address}"));
+            .env("BART_TEST_ORIGIN", format!("http://{origin_address}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         for name in ["ALL_PROXY", "all_proxy", "REQUEST_METHOD"] {
             child.env_remove(name);
         }
