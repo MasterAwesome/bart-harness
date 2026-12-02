@@ -73,7 +73,7 @@ try:
   seen.update(re.findall(r'COMMIT_\d{3}',text));key('PPage');time.sleep(.03)
  assert seen=={f'COMMIT_{i:03}'for i in range(50)},sorted({f'COMMIT_{i:03}'for i in range(50)}-seen)
  key('C-End');until(lambda s:'LIVE_DONE' in s)
- key('C-u');key('-l','/settings');key('Enter');until(lambda s:'Permissions' in s);capture('settings');safe_main('settings-main');key('Escape')
+ key('C-u');key('-l','/settings');key('Enter');until(lambda s:'Tool view' in s);capture('settings');safe_main('settings-main');key('Escape')
  until(lambda s:'ready' in s);key('C-c');key('C-c');final=until(lambda s:'EXIT_SENTINEL' in s)
  assert 'SHELL_OK' in final and 'DRAFT_SENTINEL' not in final and 'COMMIT_' not in final,final
  assert 'bart --resume' not in final and 'To resume' not in final,final

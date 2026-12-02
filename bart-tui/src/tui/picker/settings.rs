@@ -229,9 +229,34 @@ impl SettingsPicker {
     }
 
     fn sections(&self) -> Vec<Section> {
-        let mut sections =
-            settings_sections(&self.preferences, self.mcp_retry.as_ref(), self.setup);
-        let rows = &mut sections.last_mut().expect("settings section").rows;
+        let p = &self.preferences;
+        let section = |title, rows| Section {
+            title: Clean::literal(title),
+            rows,
+        };
+        vec![
+            section("UI", ui_rows(p)),
+            section("Tools", tools_rows(p, self.setup, self.mcp_retry.as_ref())),
+            section("Provider", self.provider_rows()),
+            section(
+                "Model",
+                vec![self.context_row(), Toggle::reasoning(p).row()],
+            ),
+            section("Permissions", permissions_rows(p, self.setup)),
+        ]
+    }
+
+    fn provider_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if let Some(target) = self.context.as_ref().filter(|t| t.responses) {
+            let mode = self.preferences.tool_input(&target.provider);
+            let mut input = row(TOOL_INPUT, "For this provider", true);
+            input.options = vec![
+                (Clean::new("Freeform"), mode == InputMode::Custom),
+                (Clean::new("Function calls"), mode == InputMode::Function),
+            ];
+            rows.push(input);
+        }
         if let Some((tiers, index)) = self.tier_choices() {
             let mut tier = row(TIER, "", true);
             tier.options = tiers
@@ -255,17 +280,8 @@ impl SettingsPicker {
             }
             rows.push(tier);
         }
-        if let Some(target) = self.context.as_ref().filter(|t| t.responses) {
-            let mode = self.preferences.tool_input(&target.provider);
-            let mut input = row(TOOL_INPUT, "For this provider", true);
-            input.options = vec![
-                (Clean::new("Freeform"), mode == InputMode::Custom),
-                (Clean::new("Function calls"), mode == InputMode::Function),
-            ];
-            rows.push(input);
-        }
-        rows.push(self.context_row());
-        sections
+        rows.push(Toggle::wait_for_reset(&self.preferences).row());
+        rows
     }
 
     fn context_row(&self) -> Row {
@@ -697,11 +713,7 @@ fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.into()
 }
 
-fn settings_sections(
-    preferences: &Preferences,
-    mcp_retry: Option<&Change>,
-    setup: Option<Setup>,
-) -> Vec<Section> {
+fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row> {
     let permissions = &preferences.permissions;
     let mut approval = row("Approval", "", true);
     approval.options = [Mode::None, Mode::Manual, Mode::Auto]
@@ -732,28 +744,14 @@ fn settings_sections(
     }
     let mut permissions_rows = vec![approval];
     permissions_rows.extend(Toggle::permissions(preferences).map(|t| t.row()));
-    if let Some(change) = mcp_retry {
-        let mut retry = row(RETRY_MCP, "", true);
-        retry.options.push((Clean::literal("retry"), true));
-        retry.detail = Clean::new(&match target_label(change) {
-            Some(target) => format!("shutdown unconfirmed · retry {target}"),
-            None => "shutdown unconfirmed · retry restart".into(),
-        });
-        permissions_rows.push(retry);
-    }
-    let mut other_rows: Vec<_> = Toggle::display(preferences).map(|t| t.row()).collect();
-    let mut ui = row("Tool view", "", true);
-    ui.options = vec![
-        (
-            Clean::literal("cells"),
-            preferences.ui == crate::preferences::Ui::Cells,
-        ),
-        (
-            Clean::literal("tools-only"),
-            preferences.ui == crate::preferences::Ui::ToolsOnly,
-        ),
-    ];
-    other_rows.push(ui);
+    permissions_rows
+}
+
+fn tools_rows(
+    preferences: &Preferences,
+    setup: Option<Setup>,
+    mcp_retry: Option<&Change>,
+) -> Vec<Row> {
     let mut search = row(SEARCH, "", true);
     search.options = vec![
         (
@@ -772,17 +770,32 @@ fn settings_sections(
     if let Some(route) = &preferences.search {
         search.detail = Clean::new(&model_label(route));
     }
-    other_rows.push(search);
-    vec![
-        Section {
-            title: Clean::literal("Permissions"),
-            rows: permissions_rows,
-        },
-        Section {
-            title: Clean::literal("Other settings"),
-            rows: other_rows,
-        },
-    ]
+    let mut rows = vec![search];
+    if let Some(change) = mcp_retry {
+        let mut retry = row(RETRY_MCP, "", true);
+        retry.options.push((Clean::literal("retry"), true));
+        retry.detail = Clean::new(&match target_label(change) {
+            Some(target) => format!("shutdown unconfirmed · retry {target}"),
+            None => "shutdown unconfirmed · retry restart".into(),
+        });
+        rows.push(retry);
+    }
+    rows
+}
+
+fn ui_rows(preferences: &Preferences) -> Vec<Row> {
+    let mut ui = row("Tool view", "", true);
+    ui.options = vec![
+        (
+            Clean::literal("cells"),
+            preferences.ui == crate::preferences::Ui::Cells,
+        ),
+        (
+            Clean::literal("tools-only"),
+            preferences.ui == crate::preferences::Ui::ToolsOnly,
+        ),
+    ];
+    vec![ui, Toggle::diffs(preferences).row()]
 }
 
 fn model_label(choice: &crate::choice::Choice) -> String {

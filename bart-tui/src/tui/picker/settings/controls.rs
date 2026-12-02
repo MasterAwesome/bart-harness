@@ -21,7 +21,7 @@ impl Toggle {
 
     pub(super) fn find(p: &Preferences, key: &str) -> Option<Self> {
         Self::permissions(p)
-            .chain(Self::display(p))
+            .chain([Self::diffs(p), Self::wait_for_reset(p), Self::reasoning(p)])
             .find(|t| t.name == key)
     }
 
@@ -51,20 +51,23 @@ impl Toggle {
         }
     }
 
-    pub(super) fn display(p: &Preferences) -> impl Iterator<Item = Self> {
-        [
-            Self::new("Diffs", p.diffs, Change::Diffs(!p.diffs)),
-            Self::new(
-                "Wait for quota resets",
-                p.wait_for_reset,
-                Change::WaitForReset(!p.wait_for_reset),
-            ),
-            Self::new(
-                "Reasoning text",
-                p.reasoning_summaries,
-                Change::ReasoningSummaries(!p.reasoning_summaries),
-            ),
-        ]
-        .into_iter()
+    pub(super) fn diffs(p: &Preferences) -> Self {
+        Self::new("Diffs", p.diffs, Change::Diffs(!p.diffs))
+    }
+
+    pub(super) fn wait_for_reset(p: &Preferences) -> Self {
+        Self::new(
+            "Wait for quota resets",
+            p.wait_for_reset,
+            Change::WaitForReset(!p.wait_for_reset),
+        )
+    }
+
+    pub(super) fn reasoning(p: &Preferences) -> Self {
+        Self::new(
+            "Reasoning text",
+            p.reasoning_summaries,
+            Change::ReasoningSummaries(!p.reasoning_summaries),
+        )
     }
 }
