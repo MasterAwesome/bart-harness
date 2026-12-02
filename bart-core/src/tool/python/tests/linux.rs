@@ -28,7 +28,7 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
     assert!(!read.is_error(), "{}", read.text);
     let shell = cell(&context, "r=run([\"bash\", \"-c\", 'X=kept; echo \"${X}\"'], check=True); assert r.stdout_file.incomplete is None; assert read(r.stdout_file.path) == 'kept\\n'; print(r)").await;
     assert!(
-        !shell.is_error() && shell.text.contains("\nkept\n"),
+        !shell.is_error() && shell.text.lines().any(|line| line == "kept"),
         "{}",
         shell.text
     );
@@ -36,10 +36,16 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
     fs::write(&outside, "must not read").unwrap();
     let hidden = cell(
         &context,
-        &format!("read({:?})", outside.display().to_string()),
+        &format!("assert read({:?}) is None", outside.display().to_string()),
     )
     .await;
-    assert!(hidden.is_error(), "{}", hidden.text);
+    assert!(
+        !hidden.is_error()
+            && !hidden.text.contains("must not read")
+            && hidden.text.contains("file or symlink target not found"),
+        "{}",
+        hidden.text
+    );
 }
 
 #[tokio::test]
@@ -146,7 +152,7 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     )
     .await;
     assert!(
-        !adopted.is_error() && adopted.text.contains("child processes still run"),
+        !adopted.is_error() && adopted.text.contains("left processes running as job["),
         "{}",
         adopted.text
     );
