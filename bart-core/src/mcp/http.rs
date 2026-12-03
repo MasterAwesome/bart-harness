@@ -60,7 +60,7 @@ async fn server(mode: &'static str) -> (Arc<str>, JoinHandle<()>) {
 #[tokio::test]
 async fn modern_and_legacy_servers_list_and_call_tools() {
     let dir = TempDir::new("mcp-http");
-    for mode in ["modern", "legacy-json", "legacy-text"] {
+    for mode in ["modern", "legacy-json", "legacy-text", "versions"] {
         let (uri, task) = server(mode).await;
         let mut io = super::ServerIo::new(Default::default());
         let connection = super::connect(
@@ -307,6 +307,8 @@ fn reply(mode: &str, message: &Value) -> (&'static str, &'static str, String) {
     } else if message["method"] == "server/discover" && mode != "modern" {
         let reply = if mode == "legacy-text" {
             "initialize first".to_owned()
+        } else if mode == "versions" {
+            json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32022,"message":"unsupported protocol","data":{"supported":["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]}}}).to_string()
         } else {
             json!({"jsonrpc":"2.0","id":"server-error","error":{"code":-32600,"message":"initialize first"}}).to_string()
         };
@@ -317,6 +319,7 @@ fn reply(mode: &str, message: &Value) -> (&'static str, &'static str, String) {
                 json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
             }
             "initialize" => {
+                assert_eq!(message["params"]["protocolVersion"], "2025-11-25");
                 json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
             }
             "tools/list" => {

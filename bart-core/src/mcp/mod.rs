@@ -195,6 +195,29 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for HttpLease<T> {
 
 type HttpCleanup = futures_util::future::BoxFuture<'static, bool>;
 
+fn initialize_version(error: &ClientInitializeError) -> Option<ProtocolVersion> {
+    let ClientInitializeError::NoCompatibleProtocolVersion {
+        client_supported,
+        server_supported,
+    } = error
+    else {
+        return None;
+    };
+    if client_supported
+        .iter()
+        .any(|v| server_supported.contains(v))
+    {
+        return None;
+    }
+    ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE)
+        .iter()
+        .rev()
+        .find(|v| {
+            v.as_str() >= ProtocolVersion::V_2025_03_26.as_str() && server_supported.contains(v)
+        })
+        .cloned()
+}
+
 async fn serve_http(
     client: impl rmcp::transport::streamable_http_client::StreamableHttpClient,
     config: StreamableHttpClientTransportConfig,
@@ -204,12 +227,28 @@ async fn serve_http(
     let transport = StreamableHttpClientTransport::with_client(client, config);
     let owner = Arc::new(tokio::sync::Mutex::new(transport));
     let lease = owner.clone().try_lock_owned().expect("new HTTP transport");
+    let cleanup_owner = Arc::clone(&owner);
     *cleanup = Some(Box::pin(async move {
-        owner.lock_owned().await.close().await.is_ok()
+        cleanup_owner.lock_owned().await.close().await.is_ok()
     }));
-    let service = client_config()
+    let service = match client_config()
         .serve_with_lifecycle(HttpLease(lease), lifecycle)
-        .await?;
+        .await
+    {
+        Err(error) => {
+            let Some(version) = initialize_version(&error) else {
+                return Err(error.into());
+            };
+            client_config()
+                .with_protocol_version(version)
+                .serve_with_lifecycle(
+                    HttpLease(owner.lock_owned().await),
+                    ClientLifecycleMode::Initialize,
+                )
+                .await?
+        }
+        Ok(service) => service,
+    };
     // The service now owns and closes the transport on orderly shutdown.
     *cleanup = None;
     Ok(service)
@@ -920,8 +959,16 @@ async fn connect(
     };
     let discover = async {
         let service = io.service.insert(handshake.await?);
-        let tools = list_tools(service.peer(), budget).await?;
         let info = service.peer_info();
+        if let Some(info) = &info
+            && !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version)
+        {
+            return Err(format!(
+                "server selected unsupported protocol version {}",
+                info.protocol_version
+            ));
+        }
+        let tools = list_tools(service.peer(), budget).await?;
         let guidance = info.as_ref().and_then(|info| info.instructions.clone());
         let about = guidance
             .clone()
