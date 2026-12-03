@@ -185,7 +185,12 @@ async fn lookup<T>(
                 Some(endpoint) => catalog(client, endpoint, credential).await,
             };
             match result {
-                Ok(listed) => *models = Some(listed),
+                Ok(mut listed) => {
+                    for model in &mut listed {
+                        sort_efforts(&mut model.efforts);
+                    }
+                    *models = Some(listed);
+                }
                 Err(error) => {
                     if let Some(issued) = error.reject_command(credential)
                         && std::mem::take(&mut replay)
@@ -202,6 +207,19 @@ async fn lookup<T>(
         }
         return project(models.as_mut().expect("the catalog was just loaded")).await;
     }
+}
+
+fn sort_efforts(efforts: &mut [String]) {
+    efforts.sort_by_key(|effort| match effort.to_ascii_lowercase().as_str() {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => 7,
+    });
 }
 
 pub(super) fn service_tiers(values: &Value) -> Vec<super::ServiceTier> {
