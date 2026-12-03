@@ -19,6 +19,9 @@ pub(crate) use live::Run;
 pub use live::{Live, Snapshot, Summary as LiveSummary};
 mod output;
 mod process;
+pub(crate) use output::runs::{
+    DATABASE as RUN_DATABASE, JOURNAL as RUN_JOURNAL, snapshot as snapshot_runs,
+};
 pub(crate) use process::copy_job_result;
 
 mod execution;

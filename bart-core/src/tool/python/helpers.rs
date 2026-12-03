@@ -358,8 +358,7 @@ pub(super) async fn start_program(
 ) -> Result<ProgramTask, String> {
     let command = request.command.label();
     let timeout = request.timeout;
-    let collector = Collector::open(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
-        .await
+    let collector = Collector::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
         .map_err(|e| format!("cannot collect program output: {e}"))?;
     live.push(format!("[run: {}]\n", command.lines().next().unwrap_or_default()).as_bytes());
     let process = match crate::tool::process::Process::spawn(
@@ -396,8 +395,7 @@ async fn outside_program(
     let reason = request.outside.as_deref().unwrap_or_default();
     let outside = escape::approve(review, "run", &request.command.review_label(), reason).await?;
     let context = review.context;
-    let collector = Collector::open(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
-        .await
+    let collector = Collector::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
         .map_err(|e| format!("cannot collect program output: {e}"))?;
     live.push(format!("[run outside the sandbox: {}]\n", request.command.label()).as_bytes());
     let process = match crate::tool::process::Process::spawn(
@@ -454,6 +452,33 @@ pub(super) async fn helper(
         | Helper::Background(_)
         | Helper::JobWait { .. }
         | Helper::Remaining { .. } => Err("commands require the interpreter exchange".into()),
+        Helper::RunNumbers { cell, view } => {
+            run_artifact(context, move |storage| {
+                Ok(json!(storage.run_numbers(cell, view)?))
+            })
+            .await
+        }
+        Helper::RunRead {
+            key,
+            view,
+            offset,
+            count,
+        } => {
+            run_artifact(context, move |storage| {
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                Ok(json!(
+                    STANDARD.encode(storage.read_run(key, view, offset, count)?)
+                ))
+            })
+            .await
+        }
+        Helper::RunExport { key, view } => {
+            run_artifact(context, move |storage| {
+                storage.export_run(key, view)?;
+                Ok(Value::Null)
+            })
+            .await
+        }
         Helper::Job { id } => context.jobs.snapshot(id, context).await.map(Helped::Value),
         Helper::Kill { job } => context
             .jobs
@@ -507,4 +532,16 @@ pub(super) async fn helper(
                 .map(|outcome| Helped::Mcp(outcome, label))
         }
     }
+}
+
+async fn run_artifact(
+    context: &Context,
+    operation: impl FnOnce(&crate::tool::output::Storage) -> std::io::Result<Value> + Send + 'static,
+) -> Result<Helped, String> {
+    let storage = Arc::clone(&context.artifacts);
+    tokio::task::spawn_blocking(move || operation(&storage))
+        .await
+        .map_err(|error| error.to_string())?
+        .map(Helped::Value)
+        .map_err(|error| error.to_string())
 }

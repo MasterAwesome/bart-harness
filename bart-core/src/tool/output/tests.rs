@@ -218,7 +218,7 @@ async fn raw_stream_artifacts_obey_quotas_and_report_capture_and_save_failures()
                 }
             }
             "session" => {
-                assert!(storage.reserve(MAX_SESSION_BYTES, 0));
+                assert!(storage.reserve(MAX_SESSION_BYTES));
                 collector.stream_bytes(0, b"not admitted");
             }
             "create" => collector.stream_bytes(0, b"must not overwrite"),

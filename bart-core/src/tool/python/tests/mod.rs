@@ -1753,6 +1753,38 @@ async fn cancelling_an_unobserved_foreground_result_stops_its_adopted_descendant
 }
 
 #[tokio::test]
+async fn run_views_are_readable_without_loose_files_and_export_on_demand() {
+    let dir = TempDir::new("python-packed-runs");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let first = Box::pin(cell(&context, r#"
+r = run(["python3", "-c", "import sys; sys.stdout.write('line\\n'*130000); sys.stderr.write('warn\\n')"], check=True)
+assert r.stdout == 'line\n'*130000 and r.stderr == 'warn\n'
+assert len(r.output) == 650005
+assert r.stdout.count('\n') == 130000
+assert list(cell[1].run) == list(cell[1].stdout) == list(cell[1].stderr) == list(cell[1].combined) == [1]
+assert not list(cell[1].code.parent.glob('run-1-*'))
+print('views read')"#)).await;
+    assert!(
+        !first.is_error() && first.text.contains("views read"),
+        "{}",
+        first.text
+    );
+    drop(context);
+    let resumed = session(dir.path(), Confinement::Unrestricted, 10_000);
+    Box::pin(text(
+        &resumed,
+        r"
+assert list(cell[1].run) == [1]
+assert cell[1].stdout[1].read_bytes() == b'line\n'*130000
+assert not list(cell[1].code.parent.glob('run-1-1.log'))
+assert cell[1].stderr[1].read_bytes() == b'warn\n'
+print('restored')",
+        "restored",
+    ))
+    .await;
+}
+
+#[tokio::test]
 async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() {
     let dir = TempDir::new("python-saved");
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
@@ -1930,12 +1962,12 @@ async fn a_busy_cell_keeps_its_number_and_shell_order_while_the_next_call_waits(
 async fn a_foreground_job_that_cannot_get_its_log_is_not_adopted() {
     let dir = TempDir::new("python-adopt-full");
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
-    assert!(context.artifacts.reserve(0, 16_384 - 3));
+    std::fs::write(context.artifacts.dir().join("job-1.log"), "existing log").unwrap();
     let result = cell(
         &context,
         r#"r=run(["bash", "-c", '(sleep 0.05; echo after; touch completed) & exit 0'], check=True)
 assert pathlib.Path('completed').exists()
-assert r.stdout_file.incomplete is not None
+assert r.stdout == "after\n"
 print('after')"#,
     )
     .await;

@@ -171,8 +171,14 @@ impl Sessions {
             fs::create_dir(&output)?;
             for entry in fs::read_dir(&source)? {
                 let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    paths.copy_artifact(&entry.path(), &output.join(entry.file_name()))?;
+                let name = entry.file_name();
+                if !entry.file_type()?.is_file() || name == crate::tool::RUN_JOURNAL {
+                    continue;
+                }
+                if name == crate::tool::RUN_DATABASE {
+                    crate::tool::snapshot_runs(&entry.path(), &output.join(name))?;
+                } else {
+                    paths.copy_artifact(&entry.path(), &output.join(name))?;
                 }
             }
         }

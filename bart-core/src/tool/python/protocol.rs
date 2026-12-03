@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::tool::output::runs::{Key, View};
+
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum HostMessage<'a> {
@@ -62,6 +64,23 @@ pub(super) enum Helper {
     },
     Background(Value),
     Run(Value),
+    #[serde(rename = "run_numbers")]
+    RunNumbers {
+        cell: i64,
+        view: View,
+    },
+    #[serde(rename = "run_read")]
+    RunRead {
+        key: Key,
+        view: View,
+        offset: u64,
+        count: usize,
+    },
+    #[serde(rename = "run_export")]
+    RunExport {
+        key: Key,
+        view: View,
+    },
     Kill {
         job: u32,
     },

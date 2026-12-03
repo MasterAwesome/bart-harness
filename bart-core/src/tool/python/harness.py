@@ -177,7 +177,7 @@ def _call(name, **arguments):
             raise BartError(reply["error"])
         return reply["result"]
     # Search and image delivery are reported by Rust. Job snapshots are internal accessors.
-    if name in ("web_search", "image", "job", "remaining"):
+    if name in ("web_search", "image", "job", "remaining", "run_numbers", "run_read", "run_export"):
         return invoke()
     if name in ("run", "background"):
         argv = arguments["argv"]
@@ -217,12 +217,85 @@ class _SavedPath(type(pathlib.Path())):
     reference: str
 
 
+class _RunView:
+    def __init__(self, cell, run, view):
+        self.key = {"cell": cell, "run": run}
+        self.view = view
+
+    @classmethod
+    def from_path(cls, path, view):
+        _, cell, run = pathlib.Path(path).stem.split("-")
+        return cls(int(cell), int(run), view)
+
+    def export(self):
+        _call("run_export", key=self.key, view=self.view)
+
+    def open(self):
+        return io.BufferedReader(_RunReader(self), buffer_size=32 * 1024)
+
+
+class _RunReader(io.RawIOBase):
+    def __init__(self, view):
+        self._view = view
+        self._offset = 0
+        self._eof = False
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_CUR:
+            offset += self._offset
+        elif whence != io.SEEK_SET:
+            raise OSError("cannot seek from the end of a run view")
+        if offset < 0:
+            raise OSError("negative seek in run view")
+        self._offset = offset
+        self._eof = False
+        return offset
+
+    def tell(self):
+        return self._offset
+
+    def readinto(self, buffer):
+        if not buffer or self._eof:
+            return 0
+        count = min(len(buffer), 512 * 1024)
+        try:
+            data = base64.b64decode(_call("run_read", key=self._view.key, view=self._view.view,
+                                        offset=self._offset, count=count))
+        except BartError as error:
+            raise OSError(str(error)) from None
+        buffer[:len(data)] = data
+        self._offset += len(data)
+        self._eof = len(data) < count
+        return len(data)
+
+
 class SavedStream:
-    def __init__(self, path, incomplete, reference):
-        self.path = _SavedPath(path)
-        self.path.reference = reference
+    def __init__(self, path, incomplete, reference, view=None):
+        self._path = _SavedPath(path)
+        self._path.reference = reference
+        self._view = view
         self.incomplete = incomplete
         self._reference = reference
+
+    @property
+    def path(self):
+        if self._view is not None and not self._path.is_file():
+            self._view.export()
+        return self._path
+
+    @path.setter
+    def path(self, path):
+        self._path = path
+        self._view = None
+
+    def _open(self):
+        return self._path.open("rb") if self._view is None else self._view.open()
 
     def __repr__(self):
         return f"SavedStream(path={self._reference}, incomplete={self.incomplete!r})"
@@ -240,12 +313,13 @@ def _bart(kind, fields):
 class Result:
     """A command result with an attributed display and complete stream accessors."""
 
-    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, state, combined_file):
+    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, state, combined_file, packed=None):
         self.return_code = return_code
         def saved(data, stream, field):
             ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("cell[")
                    else f"{reference}.{field}_file.path")
-            return SavedStream(**data, reference=ref)
+            view = _RunView.from_path(data["path"], stream) if packed is not None else None
+            return SavedStream(**data, reference=ref, view=view)
 
         self.stdout_file = saved(stdout_file, "stdout", "stdout")
         self.stderr_file = saved(stderr_file, "stderr", "stderr")
@@ -255,6 +329,9 @@ class Result:
         self.cleanup_error = cleanup_error
         self.retained_job = retained_job
         self._output = output_file
+        self._display_view = (_RunView.from_path(output_file["path"], "display")
+                              if packed is not None else None)
+        self._display_size = packed
         self._reference = reference
         self._state = state
         self._head = None
@@ -268,7 +345,7 @@ class Result:
         if stream.incomplete is not None:
             raise BartError(f"{name} capture is incomplete: {stream.incomplete}; inspect {name}_file.path for partial bytes")
         try:
-            with stream.path.open("rb") as file:
+            with stream._open() as file:
                 data = file.read(64 * 1024 * 1024 + 1)
             if len(data) > 64 * 1024 * 1024:
                 raise BartError(f"{name} capture exceeds 64 MiB; inspect {name}_file.path")
@@ -302,11 +379,16 @@ class Result:
             flags = [*flags, "incomplete capture; partial output"]
         return _bart(self._kind(), "; ".join([f"{self._reference} {self._state}", *flags]))
 
+    def _open_display(self):
+        if self._display_view is not None:
+            return self._display_view.open()
+        return pathlib.Path(self._output["path"]).open("rb")
+
     def _view_parts(self):
         result = self._snapshot()
         head, tail = getattr(self, "_head", None), getattr(self, "_tail", None)
         try:
-            file = pathlib.Path(result._output["path"]).open("rb")
+            file = result._open_display()
         except OSError as error:
             yield result._heading(["output unavailable"]) + "\n" + _reason(error)
             return
@@ -317,7 +399,8 @@ class Result:
                 if text is not None:
                     yield "\n" + text
                 return
-            remaining = os.fstat(file.fileno()).st_size
+            remaining = (os.fstat(file.fileno()).st_size if result._display_size is None
+                         else result._display_size)
             decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
             if remaining:
                 yield "\n"
@@ -383,8 +466,9 @@ class Result:
         result = self._snapshot()
         flags = []
         try:
-            with pathlib.Path(result._output["path"]).open("rb") as file:
-                size = os.fstat(file.fileno()).st_size
+            with result._open_display() as file:
+                size = (os.fstat(file.fileno()).st_size if result._display_size is None
+                        else result._display_size)
                 if size <= _RUN_ERROR_HEAD_BYTES + _RUN_ERROR_TAIL_BYTES:
                     text = file.read(size).decode("utf-8", errors="backslashreplace").rstrip("\n")
                 else:
@@ -557,6 +641,28 @@ class _Numbered(collections.abc.Mapping):
         return f"{self._label}[{shown}]"
 
 
+class _Runs(_Numbered):
+    def __init__(self, cell, field):
+        self._cell = cell
+        self._view = "display" if field == "run" else field
+        self._ext = "log" if field == "run" else field
+        super().__init__(f"cell[{cell}].{field}", f"run-{cell}-", self._path)
+
+    def _numbers(self):
+        numbers = set(_call("run_numbers", cell=self._cell, view=self._view))
+        for path in _SAVED.glob(f"{self._prefix}*.{self._ext}"):
+            number = path.stem[len(self._prefix):]
+            if number.isdigit():
+                numbers.add(int(number))
+        return sorted(numbers)
+
+    def _path(self, run):
+        name = f"{self._prefix}{run}.{self._ext}"
+        if not (_SAVED / name).is_file():
+            _RunView(self._cell, run, self._view).export()
+        return _saved(name, f"{self._label}[{run}]")
+
+
 class _Remaining(Text):
     def __new__(cls, text, notice):
         value = super().__new__(cls, text)
@@ -598,27 +704,19 @@ class Cell:
 
     @property
     def stdout(self):
-        number = self._number
-        return _Numbered(f"cell[{number}].stdout", f"run-{number}-",
-                         lambda call: _saved(f"run-{number}-{call}.stdout", f"cell[{number}].stdout[{call}]"))
+        return _Runs(self._number, "stdout")
 
     @property
     def stderr(self):
-        number = self._number
-        return _Numbered(f"cell[{number}].stderr", f"run-{number}-",
-                         lambda call: _saved(f"run-{number}-{call}.stderr", f"cell[{number}].stderr[{call}]"))
+        return _Runs(self._number, "stderr")
 
     @property
     def combined(self):
-        number = self._number
-        return _Numbered(f"cell[{number}].combined", f"run-{number}-",
-                         lambda call: _saved(f"run-{number}-{call}.combined", f"cell[{number}].combined[{call}]"))
+        return _Runs(self._number, "combined")
 
     @property
     def run(self):
-        cell = self._number
-        return _Numbered(f"cell[{cell}].run", f"run-{cell}-",
-                         lambda call: _saved(f"run-{cell}-{call}.log", f"cell[{cell}].run[{call}]"))
+        return _Runs(self._number, "run")
 
 
 def _cell(number):

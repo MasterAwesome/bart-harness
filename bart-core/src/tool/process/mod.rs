@@ -48,6 +48,8 @@ pub(in crate::tool) struct ProgramResult {
     pub(in crate::tool) stdout_file: SavedStream,
     pub(in crate::tool) stderr_file: SavedStream,
     combined_file: SavedStream,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<usize>,
     pub(in crate::tool) outcome: JobOutcome,
     pub(in crate::tool) timed_out: bool,
     pub(in crate::tool) cleanup_error: Option<String>,
@@ -173,6 +175,7 @@ impl Process {
                 completion,
                 observation,
                 streams,
+                ..
             } => (text, saved, outcome, completion, observation, streams),
             Collected::Detached => return None,
             Collected::Adopt(_) => unreachable!("background collections never adopt"),
@@ -214,7 +217,7 @@ impl Process {
             )
             .await;
         let mut adopted = None;
-        let (outcome, output_file, streams, observation) = loop {
+        let (outcome, output_file, streams, observation, packed) = loop {
             match result {
                 Collected::Detached => unreachable!("foreground commands cannot detach"),
                 Collected::Done {
@@ -222,6 +225,7 @@ impl Process {
                     outcome,
                     observation,
                     streams,
+                    packed,
                     ..
                 } => {
                     break (
@@ -229,6 +233,7 @@ impl Process {
                         saved,
                         *streams.expect("foreground streams started"),
                         observation,
+                        packed,
                     );
                 }
                 Collected::Adopt(adoption) => {
@@ -247,7 +252,7 @@ impl Process {
                     match jobs.adopt(reservation, process, collector, &job_live, deadline) {
                         Ok(id) => {
                             adopted = Some(id);
-                            break (outcome, saved, streams, Observation::default());
+                            break (outcome, saved, streams, Observation::default(), None);
                         }
                         Err(rejected) => {
                             let (reservation, mut process, collector) = *rejected;
@@ -266,7 +271,9 @@ impl Process {
                 }
             }
         };
-        ProgramResult::new(outcome, output_file, streams, observation, adopted)
+        let mut result = ProgramResult::new(outcome, output_file, streams, observation, adopted);
+        result.packed = packed;
+        result
     }
 
     async fn collect(
@@ -512,11 +519,12 @@ impl Process {
             timed_out,
             cleanup_error,
         };
-        let (text, saved, streams) = tokio::task::spawn_blocking(move || {
+        let (text, saved, streams, packed) = tokio::task::spawn_blocking(move || {
+            let packed = collector.pack_run();
             let streams = collector.finish_streams([end_stdout, end_stderr]);
             let (text, notes, saved) = collector.finish();
             let text = super::output::render(&text, &notes);
-            (text, saved, streams)
+            (text, saved, streams, packed)
         })
         .await
         .expect("output worker");
@@ -530,6 +538,7 @@ impl Process {
             completion,
             observation,
             streams: streams.map(Box::new),
+            packed,
         }
     }
 }
@@ -608,6 +617,7 @@ impl ProgramResult {
             timed_out: observation.timed_out,
             cleanup_error: observation.cleanup_error,
             adopted,
+            packed: None,
         }
     }
 }
@@ -629,6 +639,7 @@ enum Collected {
         completion: Completion,
         observation: Observation,
         streams: Option<Box<[SavedStream; 3]>>,
+        packed: Option<usize>,
     },
     Adopt(Box<(Process, Collector, JobOutcome)>),
 }

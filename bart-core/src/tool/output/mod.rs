@@ -2,6 +2,7 @@ use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,7 +12,16 @@ use crate::history::{ArtifactOmission, Completeness, SavedArtifact};
 pub(in crate::tool) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_SESSION_FILES: usize = 16_384;
+const MAX_CONTINUATIONS: usize = 16_384;
+
+pub(crate) mod runs;
+
+fn session_limit() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        "session artifact limit reached (2 GiB); no evidence deleted",
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Name {
@@ -104,7 +114,8 @@ fn next(counter: &std::sync::atomic::AtomicU64, kind: &str) -> io::Result<u64> {
 
 pub(in crate::tool) struct Storage {
     dir: PathBuf,
-    usage: Mutex<(u64, usize)>,
+    usage: Mutex<u64>,
+    runs: Mutex<Option<runs::Store>>,
     outputs: Mutex<std::collections::BTreeMap<u64, SavedOutput>>,
     writer: std::sync::OnceLock<crate::record::WeakWriterHandle>,
     cells: std::sync::atomic::AtomicU64,
@@ -116,22 +127,20 @@ pub(in crate::tool) struct Storage {
 impl Storage {
     pub(in crate::tool) fn open(dir: &Path) -> io::Result<Arc<Self>> {
         let mut bytes = 0_u64;
-        let mut files = 0_usize;
         let mut highest = Highest::default();
+        let mut linked = std::collections::HashSet::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
             highest.see(&entry.file_name().to_string_lossy());
-            files += 1;
-            bytes = bytes.saturating_add(metadata.len());
-            if files >= MAX_SESSION_FILES {
-                bytes = MAX_SESSION_BYTES;
-                break;
+            if metadata.nlink() == 1 || linked.insert((metadata.dev(), metadata.ino())) {
+                bytes = bytes.saturating_add(metadata.len());
             }
         }
         Ok(Arc::new(Self {
             dir: dir.to_owned(),
-            usage: Mutex::new((bytes, files)),
+            usage: Mutex::new(bytes),
+            runs: Mutex::default(),
             outputs: Mutex::default(),
             writer: std::sync::OnceLock::new(),
             cells: highest.cell.into(),
@@ -177,23 +186,23 @@ impl Storage {
             .transpose()
     }
 
-    pub(in crate::tool) fn reserve(&self, bytes: u64, files: usize) -> bool {
+    pub(in crate::tool) fn reserve(&self, bytes: u64) -> bool {
         let mut usage = self.usage.lock().expect(crate::NOT_POISONED);
-        if usage.0.saturating_add(bytes) > MAX_SESSION_BYTES
-            || usage.1.saturating_add(files) > MAX_SESSION_FILES
-        {
+        if usage.saturating_add(bytes) > MAX_SESSION_BYTES {
             return false;
         }
-        usage.0 += bytes;
-        usage.1 += files;
+        *usage += bytes;
         true
     }
 
-    fn release(&self, bytes: u64, files: usize) {
-        let mut usage = self.usage.lock().expect(crate::NOT_POISONED);
-        usage.0 -= bytes;
-        usage.1 -= files;
+    fn release(&self, bytes: u64) {
+        *self.usage.lock().expect(crate::NOT_POISONED) -= bytes;
     }
+}
+
+enum Target {
+    File(BufWriter<File>),
+    Buffer(Vec<u8>),
 }
 
 struct Artifact {
@@ -202,7 +211,7 @@ struct Artifact {
     path: PathBuf,
     reference: String,
     earlier: Option<ArtifactOmission>,
-    file: io::Result<BufWriter<File>>,
+    target: io::Result<Target>,
     written: usize,
     capped: bool,
     pending: Vec<u8>,
@@ -229,7 +238,7 @@ impl Artifact {
             path,
             reference: name.reference(),
             earlier,
-            file: Ok(BufWriter::new(file)),
+            target: Ok(Target::File(BufWriter::new(file))),
             written,
             capped: false,
             pending: Vec::new(),
@@ -238,16 +247,10 @@ impl Artifact {
 
     fn create(path: PathBuf, reference: String, storage: &Arc<Storage>) -> io::Result<Self> {
         let lease = storage.try_lease_writer()?;
-        if !storage.reserve(0, 1) {
-            return Err(io::Error::other(
-                "session artifact limit reached (2 GiB or 16384 files); no evidence deleted",
-            ));
-        }
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
-            .inspect_err(|_| storage.release(0, 1))?;
+            .open(&path)?;
         Ok(Self {
             storage: Arc::clone(storage),
             lease,
@@ -255,11 +258,33 @@ impl Artifact {
             path,
             reference,
             earlier: None,
-            file: Ok(BufWriter::new(file)),
+            target: Ok(Target::File(BufWriter::new(file))),
             written: 0,
             capped: false,
             pending: Vec::new(),
         })
+    }
+
+    fn buffered(path: PathBuf, reference: String, storage: &Arc<Storage>) -> io::Result<Self> {
+        Ok(Self {
+            lease: storage.try_lease_writer()?,
+            storage: Arc::clone(storage),
+            path,
+            reference,
+            earlier: None,
+            session_capped: false,
+            target: Ok(Target::Buffer(Vec::new())),
+            written: 0,
+            capped: false,
+            pending: Vec::new(),
+        })
+    }
+
+    fn buffer(&self) -> Option<&[u8]> {
+        match &self.target {
+            Ok(Target::Buffer(bytes)) => Some(bytes),
+            _ => None,
+        }
     }
 
     fn write(&mut self, text: &[u8], end: &[u8]) {
@@ -267,19 +292,23 @@ impl Artifact {
         if !self.admit(length) {
             return;
         }
-        self.pending.extend_from_slice(text);
-        self.pending.extend_from_slice(end);
+        let bytes = match &mut self.target {
+            Ok(Target::Buffer(bytes)) => bytes,
+            _ => &mut self.pending,
+        };
+        bytes.extend_from_slice(text);
+        bytes.extend_from_slice(end);
     }
 
     fn admit(&mut self, length: usize) -> bool {
-        if self.file.is_err() || self.capped || self.session_capped || self.earlier.is_some() {
+        if self.target.is_err() || self.capped || self.session_capped || self.earlier.is_some() {
             return false;
         }
         if self.written + length > MAX_FILE_BYTES {
             self.capped = true;
             return false;
         }
-        if !self.storage.reserve(length as u64, 0) {
+        if self.buffer().is_none() && !self.storage.reserve(length as u64) {
             self.session_capped = true;
             return false;
         }
@@ -288,33 +317,35 @@ impl Artifact {
     }
 
     fn flush(&mut self) {
-        if let Ok(file) = &mut self.file
+        if let Ok(Target::File(file)) = &mut self.target
             && let Err(error) = file
                 .write_all(&std::mem::take(&mut self.pending))
                 .and_then(|()| file.flush())
         {
-            self.file = Err(error);
+            self.target = Err(error);
         }
     }
 
     async fn flush_live(&mut self) {
-        if self.file.is_err() || self.pending.is_empty() {
+        if self.target.is_err() || self.pending.is_empty() {
             return;
         }
         let file = std::mem::replace(
-            &mut self.file,
+            &mut self.target,
             Err(io::Error::other(
                 "artifact flush interrupted; saved prefix may be incomplete",
             )),
         );
         let pending = std::mem::take(&mut self.pending);
         let lease = self.lease.clone();
-        self.file = tokio::task::spawn_blocking(move || {
+        self.target = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let mut file = file?;
+            let Target::File(mut file) = file? else {
+                unreachable!("only files buffer pending writes")
+            };
             file.write_all(&pending)?;
             file.flush()?;
-            Ok(file)
+            Ok(Target::File(file))
         })
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)));
@@ -322,7 +353,7 @@ impl Artifact {
 
     fn finalize(&mut self) {
         self.flush();
-        if let Ok(file) = &self.file
+        if let Ok(Target::File(file)) = &self.target
             && let Err(error) = file.get_ref().sync_all().and_then(|()| {
                 File::open(
                     self.path
@@ -332,7 +363,7 @@ impl Artifact {
                 .sync_all()
             })
         {
-            self.file = Err(error);
+            self.target = Err(error);
         }
     }
 
@@ -343,7 +374,7 @@ impl Artifact {
         if self.session_capped {
             return Completeness::Incomplete(ArtifactOmission::SessionLimit);
         }
-        match (&self.file, self.capped) {
+        match (&self.target, self.capped) {
             (Err(error), _) => {
                 Completeness::Incomplete(ArtifactOmission::WriteFailed(error.to_string()))
             }
@@ -362,7 +393,7 @@ impl Artifact {
         } else if self.session_capped {
             Some("session artifact limit reached (2 GiB); no evidence deleted".to_owned())
         } else {
-            match (&self.file, self.capped) {
+            match (&self.target, self.capped) {
                 (Err(error), _) => Some(format!("save failed: {error}")),
                 (Ok(_), true) => Some(format!(
                     "file limit reached ({} MiB); the saved prefix may be shorter",
@@ -382,7 +413,7 @@ impl Artifact {
 impl Artifact {
     fn remove(&self) {
         if fs::remove_file(&self.path).is_ok() {
-            self.storage.release(self.written as u64, 1);
+            self.storage.release(self.written as u64);
         }
     }
 }
@@ -394,10 +425,10 @@ pub(in crate::tool) fn save(
 ) -> io::Result<PathBuf> {
     let mut output = Artifact::named(storage, name)?;
     if output.admit(bytes.len())
-        && let Ok(file) = &mut output.file
+        && let Ok(Target::File(file)) = &mut output.target
         && let Err(error) = file.write_all(bytes)
     {
-        output.file = Err(error);
+        output.target = Err(error);
     }
     output.finalize();
     if !output.complete() {
@@ -543,6 +574,15 @@ impl Collector {
         .map_err(io::Error::other)?
     }
 
+    pub(in crate::tool) fn open_run(
+        budget: usize,
+        storage: &Arc<Storage>,
+        name: Name,
+    ) -> io::Result<Self> {
+        let output = Artifact::buffered(storage.dir.join(name.file()), name.reference(), storage)?;
+        Ok(Self::with(budget, name, output))
+    }
+
     pub(in crate::tool) async fn reopen(
         budget: usize,
         storage: &Arc<Storage>,
@@ -590,6 +630,11 @@ impl Collector {
     pub(super) async fn start_streams(&mut self) {
         let storage = Arc::clone(&self.output.storage);
         let path = self.output.path.clone();
+        let create = if self.output.buffer().is_some() {
+            Artifact::buffered
+        } else {
+            Artifact::create
+        };
         let references = RAW_STREAMS.map(|stream| match self.name {
             Name::Process { cell, call } => format!("cell[{cell}].{stream}[{call}]"),
             Name::Job(id) if stream == "combined" => format!("job[{id}].output_file.path"),
@@ -599,7 +644,7 @@ impl Collector {
         self.streams = Some(
             tokio::task::spawn_blocking(move || {
                 std::array::from_fn(|i| {
-                    Artifact::create(
+                    create(
                         path.with_extension(RAW_STREAMS[i]),
                         references[i].clone(),
                         &storage,
@@ -655,13 +700,84 @@ impl Collector {
         self.output.remove();
     }
 
-    pub(in crate::tool) fn link(&self, name: Name) -> io::Result<()> {
-        let storage = &self.output.storage;
-        if !storage.reserve(0, 1) {
-            return Err(io::Error::other("session artifact limit reached"));
+    pub(super) fn pack_run(&mut self) -> Option<usize> {
+        let Name::Process { cell, call } = self.name else {
+            return None;
+        };
+        let display = self.output.buffer()?;
+        let display_len = display.len();
+        let streams = self.streams.as_mut().expect("process streams started");
+        let [stdout, stderr, combined] = streams
+            .each_ref()
+            .map(|stream| stream.as_ref().ok().and_then(Artifact::buffer));
+        let saved = runs::Key::new(cell, call).and_then(|key| {
+            self.output
+                .storage
+                .save_run(key, [Some(display), stdout, stderr, combined])
+        });
+        if let Err(error) = saved {
+            for artifact in std::iter::once(&mut self.output)
+                .chain(streams.iter_mut().filter_map(|stream| stream.as_mut().ok()))
+            {
+                artifact.session_capped = error.kind() == io::ErrorKind::StorageFull;
+                artifact.target = Err(io::Error::new(error.kind(), error.to_string()));
+            }
+            return None;
         }
-        fs::hard_link(&self.output.path, storage.dir.join(name.file()))
-            .inspect_err(|_| storage.release(0, 1))
+        Some(display_len)
+    }
+
+    pub(in crate::tool) fn link(&mut self, name: Name) -> io::Result<()> {
+        let storage = Arc::clone(&self.output.storage);
+        let linked = storage.dir.join(name.file());
+        if self.output.buffer().is_none() {
+            return fs::hard_link(&self.output.path, linked);
+        }
+        let mut artifacts = std::iter::once(&mut self.output)
+            .chain(
+                self.streams
+                    .as_mut()
+                    .expect("process streams started")
+                    .iter_mut()
+                    .filter_map(|stream| stream.as_mut().ok()),
+            )
+            .collect::<Vec<_>>();
+        let bytes = artifacts
+            .iter()
+            .map(|artifact| artifact.written as u64)
+            .sum();
+        if !storage.reserve(bytes) {
+            return Err(session_limit());
+        }
+        let mut prepared = Vec::new();
+        let result = (|| {
+            for artifact in &artifacts {
+                let mut file = tempfile::NamedTempFile::new_in(&storage.dir)?;
+                file.write_all(artifact.buffer().expect("buffered process artifact"))?;
+                file.as_file().sync_all()?;
+                let file = file
+                    .persist_noclobber(&artifact.path)
+                    .map_err(|error| error.error)?;
+                prepared.push(BufWriter::new(file));
+            }
+            fs::hard_link(&artifacts[0].path, &linked)?;
+            File::open(&storage.dir)
+                .and_then(|dir| dir.sync_all())
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&linked);
+                })
+        })();
+        if result.is_ok() {
+            for (artifact, file) in artifacts.iter_mut().zip(prepared) {
+                artifact.target = Ok(Target::File(file));
+            }
+        } else {
+            for artifact in &artifacts[..prepared.len()] {
+                let _ = fs::remove_file(&artifact.path);
+            }
+            storage.release(bytes);
+        }
+        result
     }
 
     pub(in crate::tool) fn saved(&self) -> SavedArtifact {
@@ -956,7 +1072,7 @@ impl Storage {
         shown: Option<usize>,
     ) -> (usize, Recovery) {
         let mut outputs = self.outputs.lock().expect(crate::NOT_POISONED);
-        if !outputs.contains_key(&cell) && outputs.len() == MAX_SESSION_FILES {
+        if !outputs.contains_key(&cell) && outputs.len() == MAX_CONTINUATIONS {
             outputs.pop_first();
         }
         let output = outputs.entry(cell).or_insert_with(|| SavedOutput {
