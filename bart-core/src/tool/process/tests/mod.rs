@@ -39,13 +39,14 @@ try:
             break
         data += part
 finally:
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except PermissionError:
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            raise
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done == 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        _, status = os.waitpid(pid, 0)
     os.close(fd)
-_, status = os.waitpid(pid, 0)
 assert os.waitstatus_to_exitcode(status) == 0, data
 assert b'BART_TTY_LEAK' not in data, data
 "#,
