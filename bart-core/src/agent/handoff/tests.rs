@@ -1,8 +1,38 @@
 use super::*;
 use crate::history::{Assistant, Part, ToolCall, ToolResult};
 
+fn plan_with(
+    history: &[Message],
+    measurements: &[crate::conversation::Estimate],
+    budget: super::super::ContextBudget,
+    instructions: &str,
+    archive: u64,
+    epoch: u64,
+) -> Result<Plan, Error> {
+    Preflight::check(history, budget, instructions)?.plan(PlanInput {
+        history,
+        measurements,
+        max_output_tokens: None,
+        instructions,
+        archive,
+        epoch,
+        inventory: "",
+        definitions: &[],
+    })
+}
+
 fn plan(history: &[Message], window: u64, instructions: &str) -> Result<Plan, Error> {
-    Plan::new(history, &[], window, instructions, 1, String::new(), &[])
+    plan_with(
+        history,
+        &[],
+        super::super::ContextBudget::new(
+            std::num::NonZeroU64::new(window).unwrap(),
+            crate::preferences::CompactionThreshold::DEFAULT,
+        ),
+        instructions,
+        1,
+        1,
+    )
 }
 
 fn user(text: &str) -> Message {
@@ -69,7 +99,7 @@ fn invalid_or_unfinished_exchanges_and_oversized_atomic_inputs_are_rejected() {
 fn summary_fragments_preserve_unicode_and_obey_the_input_bound() {
     for text in ["🦀α\n".repeat(70_000), "\0\n\"\\🦀".repeat(30_000)] {
         let budget = 10_000;
-        let split = segments(&[user(&text)], budget, None).unwrap();
+        let split = segments(&[user(&text)], budget, None, false).unwrap();
         let mut restored = String::new();
         for segment in split {
             assert!(segment.iter().map(compact::estimate).sum::<u64>() <= budget);
@@ -85,8 +115,31 @@ fn summary_fragments_preserve_unicode_and_obey_the_input_bound() {
 #[test]
 fn summaries_cannot_overrun_the_planned_carry_budget_in_a_small_window() {
     let plan = plan(&[user("Read-only audit")], 10_000, "system").unwrap();
-    let oversized = "x".repeat((plan.output_tokens as usize + 1) * 4);
-    assert!(plan.finish(&oversized, 1, "system").is_err());
+    let budget = plan.budget;
+    let output_tokens = plan.output_tokens;
+    let oversized = Summary {
+        text: "A".repeat((output_tokens as usize + 1) * 4),
+        truncated: false,
+    };
+    let reduced = plan.finish(&oversized, 1, "system").unwrap();
+    assert!(reduced.estimate.tokens <= budget);
+    let summary = reduced
+        .window
+        .iter()
+        .find_map(|m| match m {
+            Message::Instruction(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(summary.contains("truncated at output budget; inspect history[1]"));
+    let kept_as = summary.bytes().filter(|&b| b == b'A').count();
+    let expected_min = (output_tokens as usize * 4).saturating_sub(256);
+    assert!(
+        kept_as >= expected_min,
+        "kept only {kept_as} bytes, expected >= {expected_min}"
+    );
+    let (utf8, clipped) = fit_summary("done 🦀", 128, true, Some(1)).unwrap();
+    assert!(clipped && utf8.starts_with("done 🦀"));
 }
 
 #[test]
@@ -112,7 +165,7 @@ fn oversized_user_source_splits_when_window_shrinks() {
         index: 0,
     });
     let budget = 10_000;
-    let split = segments(&[source], budget, None).unwrap();
+    let split = segments(&[source], budget, None, false).unwrap();
     assert!(split.len() > 1);
     for segment in split {
         assert!(segment.iter().map(compact::estimate).sum::<u64>() <= budget);
@@ -161,14 +214,16 @@ fn provider_reported_usage_prevents_false_two_stage_split_and_tail_retains_recen
         messages: after,
         tokens: usage.input_tokens + usage.output_tokens,
     };
-    let planned = Plan::new(
+    let planned = plan_with(
         &history,
         &[reported],
-        64_000,
+        super::super::ContextBudget::new(
+            std::num::NonZeroU64::new(64_000).unwrap(),
+            crate::preferences::CompactionThreshold::DEFAULT,
+        ),
         "system",
         1,
-        String::new(),
-        &[],
+        1,
     )
     .unwrap();
     assert_eq!(
@@ -181,4 +236,110 @@ fn provider_reported_usage_prevents_false_two_stage_split_and_tail_retains_recen
         4,
         "consecutive small recent tool exchanges in the active turn should stay together in tail"
     );
+}
+
+#[test]
+fn epoch_scoped_user_retention_folds_earlier_epochs_when_new_user_messages_arrive() {
+    let budget = super::super::ContextBudget::new(
+        std::num::NonZeroU64::new(64_000).unwrap(),
+        crate::preferences::CompactionThreshold::DEFAULT,
+    );
+    let epoch1_source = Message::UserSource(UserSource {
+        text: "Epoch 1 task".into(),
+        archive: 1,
+        index: 0,
+    });
+    let summary = Summary {
+        text: "Epoch 2 summary.".into(),
+        truncated: false,
+    };
+
+    let interactive = vec![
+        epoch1_source.clone(),
+        step("c1"),
+        result("c1", "ok"),
+        user("Epoch 2 task"),
+        step("c2"),
+        result("c2", "ok"),
+    ];
+    let reduced = plan_with(&interactive, &[], budget, "system", 2, 2)
+        .unwrap()
+        .finish(&summary, 2, "system")
+        .unwrap();
+    let user_texts: Vec<&str> = reduced
+        .window
+        .iter()
+        .filter_map(|m| match m {
+            Message::UserSource(s) => Some(s.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["Epoch 2 task"]);
+    let checkpoint = reduced
+        .window
+        .iter()
+        .find_map(|m| match m {
+            Message::Instruction(t) => Some(t.as_ref()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        checkpoint.contains("history[1]") && checkpoint.contains("history[2]"),
+        "{checkpoint}"
+    );
+
+    let autonomous = vec![
+        epoch1_source,
+        step("c1"),
+        result("c1", "ok"),
+        step("c2"),
+        result("c2", "ok"),
+    ];
+    let reduced = plan_with(&autonomous, &[], budget, "system", 2, 2)
+        .unwrap()
+        .finish(&summary, 2, "system")
+        .unwrap();
+    let user_texts: Vec<&str> = reduced
+        .window
+        .iter()
+        .filter_map(|m| match m {
+            Message::UserSource(s) => Some(s.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["Epoch 1 task"]);
+
+    let with_tail_user = vec![
+        user("User A"),
+        step("c1"),
+        result("c1", "ok"),
+        user("User B"),
+    ];
+    let first_reduced = plan_with(&with_tail_user, &[], budget, "system", 1, 1)
+        .unwrap()
+        .finish(&summary, 1, "system")
+        .unwrap();
+    assert!(
+        !first_reduced
+            .window
+            .iter()
+            .any(|m| matches!(m, Message::User(_))),
+        "all retained users including tail users must become UserSource"
+    );
+    let mut second_history = first_reduced.window;
+    second_history.push(step("c2"));
+    second_history.push(result("c2", "ok"));
+    let second_reduced = plan_with(&second_history, &[], budget, "system", 2, 2)
+        .unwrap()
+        .finish(&summary, 2, "system")
+        .unwrap();
+    let preserved: Vec<&str> = second_reduced
+        .window
+        .iter()
+        .filter_map(|m| match m {
+            Message::UserSource(s) => Some(s.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(preserved, vec!["User A", "User B"]);
 }

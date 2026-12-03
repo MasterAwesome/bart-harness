@@ -430,6 +430,8 @@ fn invalid(error: &serde_json::Error) -> Error {
 pub(super) struct Observed {
     pub(super) usage: Option<Usage>,
     pub(super) refused: bool,
+    pub(super) max_tokens: bool,
+    pub(super) saw_tool_use: bool,
 }
 
 pub(super) struct Stream {
@@ -482,6 +484,25 @@ impl Stream {
         }
     }
 
+    pub(super) fn refused(&self) -> bool {
+        self.stop == Some(StopReason::Refusal)
+    }
+
+    pub(super) fn max_tokens(&self) -> bool {
+        self.stop == Some(StopReason::MaxTokens)
+    }
+
+    pub(super) fn saw_tool_use(&self) -> bool {
+        self.blocks.values().any(|block| {
+            matches!(
+                block.kind,
+                Kind::ToolUse { .. }
+                    | Kind::ServerToolUse { .. }
+                    | Kind::WebSearchToolResult { .. }
+            )
+        })
+    }
+
     pub(super) fn observe(
         &mut self,
         data: &Value,
@@ -492,6 +513,8 @@ impl Stream {
             Ok(Some(Observed {
                 usage: self.tokens.and_then(Tokens::usage),
                 refused: self.stop == Some(StopReason::Refusal),
+                max_tokens: self.stop == Some(StopReason::MaxTokens),
+                saw_tool_use: self.saw_tool_use(),
             }))
         } else {
             Ok(None)
@@ -603,7 +626,7 @@ impl Stream {
                 | StopReason::Refusal,
             ) if !calls => {}
             Some(StopReason::ToolUse) if calls => {}
-            Some(StopReason::MaxTokens) => return Err(Error::Incomplete("max_tokens".into())),
+            Some(StopReason::MaxTokens) => {}
             Some(StopReason::ModelContextWindowExceeded) => {
                 return Err(Error::ContextOverflow(
                     "generation reached the model's context window".into(),
@@ -620,11 +643,19 @@ impl Stream {
                 ));
             }
         }
-        let parts = std::mem::take(&mut self.blocks)
-            .into_values()
-            .map(Block::part)
-            .collect::<Result<_, _>>()?;
-        Ok(Assistant {
+        let output_limit = self.stop == Some(StopReason::MaxTokens);
+        let mut parts = Vec::with_capacity(self.blocks.len());
+        for block in std::mem::take(&mut self.blocks).into_values() {
+            let is_unknown = matches!(block.kind, Kind::Unknown);
+            match block.part() {
+                Ok(part) => parts.push(part),
+                Err(_) if output_limit && !is_unknown => {
+                    return Err(Error::Incomplete("max_tokens".into()));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let assistant = Assistant {
             protocol: crate::provider::Protocol::Messages,
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -633,7 +664,14 @@ impl Stream {
             continues: self.stop == Some(StopReason::PauseTurn),
             refused: self.stop == Some(StopReason::Refusal),
             served_model: self.served.take(),
-        })
+        };
+        if output_limit {
+            return Err(Error::OutputLimit {
+                reason: "max_tokens".into(),
+                partial: Box::new(assistant),
+            });
+        }
+        Ok(assistant)
     }
 }
 

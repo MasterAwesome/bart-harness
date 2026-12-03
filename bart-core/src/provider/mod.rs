@@ -480,21 +480,30 @@ impl<F: FnMut(Delta<'_>) + Send> Observer for F {
 }
 
 fn finish(
+    request: &Request<'_>,
     result: Result<Assistant, Error>,
     mut trace: Option<Trace>,
     credential: Option<&Resolved>,
 ) -> Result<Assistant, Error> {
     use crate::diagnostics::Outcome;
+    let result = match result {
+        Ok(assistant) => validate(request, &assistant).map(|()| assistant),
+        Err(Error::OutputLimit { reason, partial }) => match validate(request, &partial) {
+            Ok(()) => Err(Error::OutputLimit { reason, partial }),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
     if let Some(trace) = &mut trace {
         trace.finish(match &result {
             Ok(_) => Outcome::Completed,
             Err(Error::Transport(_)) => Outcome::TransportError,
             Err(Error::Http { .. }) => Outcome::HttpError,
             Err(Error::Interrupted(_)) => Outcome::Interrupted,
-            Err(Error::Invalid(_)) => Outcome::InvalidResponse,
+            Err(Error::Invalid(_) | Error::DisallowedToolCall) => Outcome::InvalidResponse,
             Err(Error::Limit(_)) => Outcome::LimitExceeded,
             Err(Error::Failed { .. }) => Outcome::ProviderFailed,
-            Err(Error::Incomplete(_)) => Outcome::Incomplete,
+            Err(Error::Incomplete(_) | Error::OutputLimit { .. }) => Outcome::Incomplete,
             Err(Error::ContextOverflow(_)) => Outcome::ContextOverflow,
             Err(Error::Credential(_)) => Outcome::CredentialError,
         });
@@ -502,15 +511,25 @@ fn finish(
     result.map_err(|error| error.sanitized(credential))
 }
 
+pub(crate) fn has_disallowed_tool(part: &crate::history::Part) -> bool {
+    matches!(part.content, crate::history::Content::ToolCall(_))
+        || part.replay.as_ref().is_some_and(|item| {
+            matches!(
+                item["type"].as_str(),
+                Some("server_tool_use" | "web_search_tool_result" | "web_search_call")
+            ) || item
+                .get("groundingMetadata")
+                .is_some_and(|meta| meta.as_object().is_none_or(|map| !map.is_empty()))
+        })
+}
+
 fn validate(request: &Request<'_>, assistant: &Assistant) -> Result<(), Error> {
     let mut ids = std::collections::HashSet::new();
     for part in &assistant.parts {
+        if matches!(request.tools, Tools::Disabled(_)) && has_disallowed_tool(part) {
+            return Err(Error::DisallowedToolCall);
+        }
         if let crate::history::Content::ToolCall(call) = &part.content {
-            if matches!(request.tools, Tools::Disabled(_)) {
-                return Err(Error::Invalid(
-                    "tool call in a request with tools disabled".into(),
-                ));
-            }
             if call.id.is_empty() || call.name.is_empty() {
                 return Err(Error::Invalid("tool call without id or name".into()));
             }

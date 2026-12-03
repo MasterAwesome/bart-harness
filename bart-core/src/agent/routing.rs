@@ -102,11 +102,12 @@ impl Routing {
         let preferences = &self.preferences.effective;
         let provider = self.settings.provider.name();
         let model = &self.settings.model;
+        let compaction = preferences.compaction_threshold;
         preferences
             .window(provider, model, entry)
             .map_err(super::Error::Context)?
             .and_then(NonZeroU64::new)
-            .map(ContextBudget::new)
+            .map(|window| ContextBudget::new(window, compaction))
             .ok_or_else(|| {
                 let reason = match &self.catalog {
                     Catalog::Failed { reason, .. } => format!("its model list could not be loaded: {reason}"),

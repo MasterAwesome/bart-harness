@@ -22,6 +22,7 @@ use crate::{
 const REASONING: &str = "Reasoning text";
 const PYTHON: &str = "Python interpreter";
 const CONTEXT: &str = "Context window";
+const COMPACTION: &str = "Compaction threshold";
 const TOOL_INPUT: &str = "Tool input";
 const TIER: &str = "Service tier";
 const SEARCH: &str = "Web search";
@@ -260,7 +261,7 @@ impl SettingsPicker {
                 tools_rows(p, self.python_row(), self.setup, self.mcp_retry.as_ref()),
             ),
             section("Provider", self.provider_rows()),
-            section("Model", vec![self.context_row()]),
+            section("Model", vec![self.context_row(), compaction_row(p)]),
             section("Permissions", permissions_rows(p, self.setup)),
         ]
     }
@@ -563,6 +564,11 @@ impl SettingsPicker {
                     }
                 },
             )),
+            COMPACTION => {
+                let next = self.preferences.compaction_threshold.step(backwards);
+                (next != self.preferences.compaction_threshold)
+                    .then_some(Change::CompactionThreshold(next))
+            }
             "Tool view" => Some(Change::Ui(match self.preferences.ui {
                 crate::preferences::Ui::Cells => crate::preferences::Ui::ToolsOnly,
                 crate::preferences::Ui::ToolsOnly => crate::preferences::Ui::Cells,
@@ -895,6 +901,16 @@ fn tools_rows(
         rows.push(retry);
     }
     rows
+}
+
+fn compaction_row(preferences: &Preferences) -> Row {
+    let mut item = row(
+        COMPACTION,
+        &format!("{}%", preferences.compaction_threshold.percent()),
+        true,
+    );
+    item.detail = Clean::literal("Auto-compact at this share of the context window (40–85%)");
+    item
 }
 
 fn ui_rows(preferences: &Preferences) -> Vec<Row> {

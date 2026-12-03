@@ -6,7 +6,7 @@ use tokio::time;
 use super::{
     Decoder, Error, Events, HttpAuth, HttpEndpoint, HttpProtocol, IDLE_TIMEOUT, Observer, Request,
     Resolved, Trace, chat, chatgpt, deliver, gemini, http_error, messages, observe, observe_limits,
-    prepare, responses, validate,
+    prepare, responses,
 };
 use crate::{auth, history::Assistant};
 
@@ -189,13 +189,12 @@ pub(super) async fn send(
         }
         HttpProtocol::Gemini => Events::Gemini(gemini::Stream::new(endpoint.name(), request.model)),
     };
-    read_stream(response, Decoder::new(events), request, on_delta, trace).await
+    read_stream(response, Decoder::new(events), on_delta, trace).await
 }
 
 async fn read_stream(
     mut response: reqwest::Response,
     mut decoder: Decoder,
-    request: &Request<'_>,
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<Assistant, Error> {
@@ -221,7 +220,6 @@ async fn read_stream(
             })?;
             on_delta.flush().await;
             if let Some(assistant) = assistant {
-                validate(request, &assistant)?;
                 return Ok(assistant);
             }
         }

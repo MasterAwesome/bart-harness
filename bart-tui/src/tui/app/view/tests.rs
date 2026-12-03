@@ -76,7 +76,10 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
     let (mut app, _) = attached_fixture(dir.path(), provider).await;
     let accounting = Accounting {
         context_tokens: 32_400,
-        context_budget: Some(ContextBudget::new(NonZeroU64::new(200_000).unwrap())),
+        context_budget: Some(ContextBudget::new(
+            NonZeroU64::new(200_000).unwrap(),
+            crate::preferences::CompactionThreshold::DEFAULT,
+        )),
         usage: UsageSummary {
             cost: Some(0.082),
             last: Some(Usage {
@@ -112,33 +115,33 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
             false,
         ),
         (
-            134_399,
-            "134k/200k",
-            "67%",
+            127_999,
+            "128k/200k",
+            "64%",
             Color::Reset,
             theme().success,
             false,
         ),
         (
-            134_400,
-            "134k/200k",
-            "67%",
+            128_000,
+            "128k/200k",
+            "64%",
             theme().literal,
             theme().literal,
             true,
         ),
         (
-            159_599,
-            "160k/200k",
-            "80%",
+            151_999,
+            "152k/200k",
+            "76%",
             theme().literal,
             theme().literal,
             true,
         ),
         (
-            159_600,
-            "160k/200k",
-            "80%",
+            152_000,
+            "152k/200k",
+            "76%",
             theme().error,
             theme().error,
             true,
@@ -167,14 +170,14 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
     for (width, expected, context) in [
         (
             100,
-            "sandbox off · 160k/200k · $0.08 · 85% cached · 1.2k out · 5h 12% used",
-            "160k/200k",
+            "sandbox off · 152k/200k · $0.08 · 85% cached · 1.2k out · 5h 12% used",
+            "152k/200k",
         ),
-        (99, "sandbox off · 80% · $0.08", "80%"),
-        (34, "sandbox off · 80% · $0.08", "80%"),
-        (26, "sandbox off · 80%", "80%"),
-        (19, "sandbox off", "80%"),
-        (18, "", "80%"),
+        (99, "sandbox off · 76% · $0.08", "76%"),
+        (34, "sandbox off · 76% · $0.08", "76%"),
+        (26, "sandbox off · 76%", "76%"),
+        (19, "sandbox off", "76%"),
+        (18, "", "76%"),
     ] {
         let row = paint_status(&mut app, width, "● ready", expected);
         assert_usage_styles(&row, expected, Some((context, theme().error, true)));
@@ -227,7 +230,10 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
         UiEvent::ToolBytes(5_000),
         UiEvent::Accounting(Accounting {
             context_tokens: 160_000,
-            context_budget: Some(ContextBudget::new(NonZeroU64::new(200_000).unwrap())),
+            context_budget: Some(ContextBudget::new(
+                NonZeroU64::new(200_000).unwrap(),
+                crate::preferences::CompactionThreshold::DEFAULT,
+            )),
             usage: UsageSummary {
                 cost: Some(0.08),
                 ..UsageSummary::default()

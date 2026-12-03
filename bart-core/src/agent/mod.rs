@@ -68,12 +68,16 @@ impl<F: FnMut(Event<'_>) + Send> Reporter for F {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextBudget {
     window: NonZeroU64,
+    compaction: crate::preferences::CompactionThreshold,
 }
 
 impl ContextBudget {
     #[must_use]
-    pub const fn new(window: NonZeroU64) -> Self {
-        Self { window }
+    pub const fn new(
+        window: NonZeroU64,
+        compaction: crate::preferences::CompactionThreshold,
+    ) -> Self {
+        Self { window, compaction }
     }
 
     #[must_use]
@@ -83,7 +87,15 @@ impl ContextBudget {
 
     #[must_use]
     pub fn compaction_threshold(self) -> u64 {
-        compact::threshold(self.window())
+        compact::threshold(self.window(), self.compaction)
+    }
+
+    #[must_use]
+    pub fn max_threshold(self) -> u64 {
+        compact::threshold(
+            self.window(),
+            crate::preferences::CompactionThreshold::MAX_THRESHOLD,
+        )
     }
 }
 
@@ -182,11 +194,47 @@ pub struct Finish {
     pub cleanup_error: Option<String>,
 }
 
+#[derive(Default)]
+struct CompactionGate {
+    cooldown: Option<(u64, u64)>,
+}
+
+impl CompactionGate {
+    fn should_trigger(&self, messages: &[Message], tokens: u64, budget: ContextBudget) -> bool {
+        if tokens < budget.compaction_threshold() {
+            return false;
+        }
+        let rearm_step = (budget.window() / 10).clamp(1, 16_000);
+        let deferred = tokens < budget.window()
+            && self.cooldown.is_some_and(|(at, window)| {
+                window == budget.window() && tokens >= at && tokens < at.saturating_add(rearm_step)
+            });
+        if deferred {
+            return false;
+        }
+        messages
+            .iter()
+            .any(|m| matches!(m, Message::Assistant(_) | Message::ToolResult(_)))
+            || (messages.iter().any(|m| matches!(m, Message::User(_)))
+                && messages.iter().any(|m| matches!(m, Message::UserSource(_))))
+    }
+
+    fn defer(&mut self, tokens: u64, budget: ContextBudget) {
+        self.cooldown = Some((tokens, budget.window()));
+    }
+
+    fn after_compaction(&mut self, post_tokens: u64, budget: ContextBudget) {
+        self.cooldown = (post_tokens >= budget.compaction_threshold())
+            .then_some((post_tokens, budget.window()));
+    }
+}
+
 pub struct Session {
     routing: Routing,
     context: Arc<Context>,
     instructions: Instructions,
     context_tokens: u64,
+    compaction: CompactionGate,
     cache_key: String,
     journal: Journal,
     inbox: Inbox,
@@ -281,6 +329,7 @@ impl Session {
             routing,
             context: Arc::new(context),
             context_tokens: compact::base(instructions.as_str()),
+            compaction: CompactionGate::default(),
             instructions,
             cache_key,
             journal: Journal::new(record),
@@ -342,6 +391,7 @@ impl Session {
 
     async fn resume(&mut self, meta: Option<&Meta>, restored: journal::Restored) {
         self.journal.resume(meta, restored).await;
+        self.compaction = CompactionGate::default();
         self.rebase_context();
         self.journal.settle_recording().await;
     }
@@ -446,6 +496,7 @@ impl Session {
             Err(error) => format!("removed messages were not saved: {error}"),
         };
         let text = self.journal.rewind(at).await?;
+        self.compaction = CompactionGate::default();
         self.rebase_context();
         on_event.event(Event::Accounting(self.accounting()));
         self.context.jobs.stop_all();
@@ -707,7 +758,6 @@ impl Session {
         self.refresh_model(on_event).await;
         let budget = self.routing.context_budget()?;
         let full_window = budget.window();
-        let limit = budget.compaction_threshold();
         let context = self.route_context();
         let before = compact::tokens(context, self.instructions.as_str());
         if at_least == 0 && before <= full_window / 3 {
@@ -716,6 +766,7 @@ impl Session {
         }
         let measurements: Vec<_> = context.measurements().collect();
         let history = context.messages().to_vec();
+        let preflight = handoff::Preflight::check(&history, budget, self.instructions.as_str())?;
         let mut inventory = self.context.python_inventory();
         if let Some(jobs) = self.context.jobs.inventory() {
             inventory.push_str("\nActive background jobs: ");
@@ -732,26 +783,29 @@ impl Session {
         let archive = self.archive_context(&evidence).await?;
         let instructions = self.instructions.as_str().to_owned();
         let definitions = tool::definitions(&self.context);
-        let summary_definitions = definitions.clone();
-        let plan = tokio::task::spawn_blocking(move || {
-            handoff::Plan::new(
-                &history,
-                &measurements,
-                full_window,
-                &instructions,
-                archive,
-                inventory,
-                &summary_definitions,
-            )
-        })
-        .await
-        .map_err(|e| Error::Context(format!("summary planning failed: {e}")))??;
         let request = self.routing.request(
             &[],
             &definitions,
             self.instructions.as_str(),
             Some(self.cache()),
         );
+        let max_output_tokens = request.max_output_tokens;
+        let summary_definitions = definitions.clone();
+        let epoch = self.journal.compactions().saturating_add(1);
+        let plan = tokio::task::spawn_blocking(move || {
+            preflight.plan(handoff::PlanInput {
+                history: &history,
+                measurements: &measurements,
+                max_output_tokens,
+                instructions: &instructions,
+                archive,
+                epoch,
+                inventory: &inventory,
+                definitions: &summary_definitions,
+            })
+        })
+        .await
+        .map_err(|e| Error::Context(format!("summary planning failed: {e}")))??;
         let summary = handoff::summarize(
             &self.routing,
             self.context.diagnostics.as_ref(),
@@ -762,7 +816,7 @@ impl Session {
         .await?;
         let compact::Reduced { window, estimate } =
             plan.finish(&summary, archive, self.instructions.as_str())?;
-        if estimate.tokens >= limit || estimate.tokens >= before.max(at_least) {
+        if estimate.tokens >= before.max(at_least) {
             return Err(Error::Context(
                 "summary exceeds the context budget; context retained".into(),
             ));
@@ -772,6 +826,7 @@ impl Session {
             "Compacted context: ~{before} → ~{} tokens.",
             estimate.tokens
         );
+        self.compaction.after_compaction(estimate.tokens, budget);
         self.journal.checkpoint(window, estimate).await;
         self.rebase_context();
         on_event.event(Event::Accounting(self.accounting()));
@@ -779,7 +834,7 @@ impl Session {
         on_event.event(Event::Compacted {
             report: &report,
             summary: checkpoint_summary(self.journal.model_context().messages())
-                .unwrap_or(&summary),
+                .unwrap_or(&summary.text),
         });
         Ok(())
     }
@@ -906,8 +961,21 @@ impl Session {
                 })
                 .unwrap_or(false);
             let budget = self.routing.context_budget()?;
-            if accounting.context_tokens >= budget.compaction_threshold() && !continuing {
-                self.compact_with(on_event, 0).await?;
+            if !continuing
+                && self.compaction.should_trigger(
+                    self.journal.model_context().messages(),
+                    accounting.context_tokens,
+                    budget,
+                )
+            {
+                match self.compact_with(on_event, 0).await {
+                    Ok(()) => {}
+                    Err(Error::Context(_)) if accounting.context_tokens < budget.window() => {
+                        self.compaction.defer(accounting.context_tokens, budget);
+                        on_event.event(Event::CompactionNoop);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             let definitions = tool::definitions(&self.context);
             self.journal

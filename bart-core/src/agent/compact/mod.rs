@@ -3,12 +3,12 @@ use crate::{
     history::{Content, Message},
 };
 
-const RESERVE: u64 = 32_000;
 const IMAGE_TOKENS: u64 = 2600;
 const BYTES_PER_TOKEN: u64 = 4;
 
-pub(super) fn threshold(window: u64) -> u64 {
-    window.saturating_sub(RESERVE.min(window / 4))
+pub(super) fn threshold(window: u64, percent: crate::preferences::CompactionThreshold) -> u64 {
+    let value = u128::from(window) * u128::from(percent.percent()) / 100;
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn bytes(len: usize) -> u64 {

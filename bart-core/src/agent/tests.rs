@@ -137,8 +137,14 @@ async fn accounting_tracks_catalog_budgets_before_the_next_turn() {
     assert_eq!(
         snapshots,
         [
-            Some((64_000, compact::threshold(64_000))),
-            Some((200_000, compact::threshold(200_000))),
+            Some((
+                64_000,
+                compact::threshold(64_000, crate::preferences::CompactionThreshold::DEFAULT),
+            )),
+            Some((
+                200_000,
+                compact::threshold(200_000, crate::preferences::CompactionThreshold::DEFAULT),
+            )),
             None,
         ]
     );
@@ -1154,7 +1160,10 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
             .unwrap(),
         "Continue."
     );
-    assert!(session.accounting().context_tokens < compact::threshold(64_000));
+    assert!(
+        session.accounting().context_tokens
+            < compact::threshold(64_000, crate::preferences::CompactionThreshold::DEFAULT)
+    );
     turn(&mut session, "Try instead.").await;
     {
         let requests = requests.lock().unwrap();
@@ -1305,7 +1314,7 @@ async fn mid_turn_summary_preserves_the_task_and_live_python_state() {
     let mut session = session_on(provider, dir.path());
     turn(
         &mut session,
-        &format!("Seed. {}", "background ".repeat(10400)),
+        &format!("Seed. {}", "background ".repeat(11800)),
     )
     .await;
     session.routing.assume(Some(model(64_000)));
@@ -1434,9 +1443,9 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
         assert_eq!(request["prompt_cache_key"], key);
         assert_eq!(request["instructions"], requests[0]["instructions"]);
         assert_eq!(
-            request
+            request["input"]
                 .to_string()
-                .contains("checkpoint output contract takes precedence"),
+                .contains(bart!(const Summary, "request")),
             index == 4
         );
         assert_eq!(request["tools"], requests[0]["tools"]);
@@ -2451,29 +2460,119 @@ async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_sta
 }
 
 #[tokio::test]
+async fn soft_compaction_trigger_does_not_block_a_first_turn_that_fits_the_window() {
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("soft-trigger-first-turn");
+    let (provider, requests) = serve(dir.path(), vec![Reply::text("Handled.")]).await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(20_000)));
+    session
+        .prefer(
+            &Change::CompactionThreshold(crate::preferences::CompactionThreshold::new(40).unwrap()),
+            |_: Event<'_>| {},
+        )
+        .await
+        .unwrap();
+    turn(&mut session, &"a".repeat(28_600)).await;
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_or_tool_using_summary_never_replaces_history_or_executes_tools() {
     use crate::provider::mock::{Reply, serve};
-    for reply in [
-        Reply::text(""),
-        Reply::text(&"x".repeat(32_001)),
-        Reply::text("  [Bart summary: insufficient] Pending operation and constraints cannot fit."),
-        Reply::python(
-            "forbidden",
-            &json!({"code":"write('should-not-exist', 'bad')"}),
-        ),
+    for replies in [
+        vec![Reply::text("   "), Reply::text("   ")],
+        vec![
+            Reply::python(
+                "forbidden",
+                &json!({"code":"write('should-not-exist', 'bad')"}),
+            ),
+            Reply::python(
+                "forbidden-2",
+                &json!({"code":"write('should-not-exist', 'bad')"}),
+            ),
+        ],
     ] {
         let dir = TempDir::new("summary-refusal");
-        let (provider, requests) = serve(dir.path(), vec![reply]).await;
+        let (provider, requests) = serve(dir.path(), replies).await;
         let mut session = session_on(provider, dir.path());
         session.routing.assume(Some(model(64_000)));
         let original = checkpoint_history();
         session.journal.append(original.clone()).await;
-        assert!(session.compact(|_: Event<'_>| {}).await.is_err());
+        let err = session.compact(|_: Event<'_>| {}).await.unwrap_err();
         assert_eq!(session.journal.model_context().messages(), original);
         assert_eq!(session.journal.compactions(), 0);
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2, "{err:?}");
         assert!(!dir.path().join("should-not-exist").exists());
     }
+    let dir = TempDir::new("summary-tool-retry");
+    let (provider, requests) = serve(
+        dir.path(),
+        vec![
+            Reply::python(
+                "forbidden",
+                &json!({"code":"write('should-not-exist', 'bad')"}),
+            ),
+            Reply::text("Recovered checkpoint summary."),
+        ],
+    )
+    .await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(64_000)));
+    session.journal.append(checkpoint_history()).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(session.journal.compactions(), 1);
+    assert!(!dir.path().join("should-not-exist").exists());
+}
+
+#[tokio::test]
+async fn length_truncated_summary_installs_marked_checkpoint_and_tool_failure_defers_below_window()
+{
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("summary-length-truncated");
+    let length_reply = Reply {
+        chunks: vec![
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Partial progress summary"}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+        ],
+        ..Reply::text("")
+    };
+    let (provider, _) = serve(dir.path(), vec![length_reply]).await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(64_000)));
+    session.journal.append(checkpoint_history()).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    let installed = checkpoint_summary(session.journal.model_context().messages()).unwrap();
+    assert!(
+        installed.contains("Partial progress summary")
+            && installed.contains("truncated at output budget; inspect history[1]"),
+        "{installed}"
+    );
+
+    let dir = TempDir::new("summary-tool-defers");
+    let (provider, requests) = serve(
+        dir.path(),
+        vec![
+            Reply::python("bad1", &json!({"code": "1"})),
+            Reply::python("bad2", &json!({"code": "2"})),
+            Reply::text("Ordinary reply."),
+        ],
+    )
+    .await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(48_000)));
+    session
+        .prefer(
+            &Change::CompactionThreshold(crate::preferences::CompactionThreshold::new(40).unwrap()),
+            |_: Event<'_>| {},
+        )
+        .await
+        .unwrap();
+    session.journal.append(checkpoint_history()).await;
+    turn(&mut session, "Proceed.").await;
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(session.journal.compactions(), 0);
 }
 
 #[tokio::test]
@@ -2990,22 +3089,22 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
         let checkpoint = system(&requests[0]);
         assert!(normal.contains("Always answer with a JSON object."));
         assert_eq!(checkpoint, normal);
-        assert!(
-            requests[0]
-                .to_string()
-                .contains("checkpoint output contract takes precedence")
-        );
-        assert!(!normal.contains("Bart is creating a continuation checkpoint"));
-        let messages = if matches!(protocol, HttpProtocol::Responses) {
-            &requests[1]["input"]
-        } else if matches!(protocol, HttpProtocol::Gemini) {
-            &requests[1]["contents"]
-        } else {
-            &requests[1]["messages"]
+        let payload = |request: &serde_json::Value| -> Vec<serde_json::Value> {
+            let key = if matches!(protocol, HttpProtocol::Responses) {
+                "input"
+            } else if matches!(protocol, HttpProtocol::Gemini) {
+                "contents"
+            } else {
+                "messages"
+            };
+            request[key].as_array().cloned().unwrap()
         };
+        let last_checkpoint_msg = payload(&requests[0]).last().unwrap().to_string();
+        let last_normal_msg = payload(&requests[1]).last().unwrap().to_string();
+        assert!(last_checkpoint_msg.contains(bart!(const Summary, "request")));
+        assert!(!last_normal_msg.contains(bart!(const Summary, "request")));
+        let messages = payload(&requests[1]);
         let restored = messages
-            .as_array()
-            .unwrap()
             .iter()
             .find(|m| {
                 m.to_string()
@@ -3276,7 +3375,10 @@ async fn small_windows_compact_with_reserves_based_on_the_actual_request() {
         assert!(!requests.is_empty());
         let output = requests[0]["max_completion_tokens"].as_u64().unwrap();
         assert!(output > 0 && output <= 8192);
-        assert!(session.accounting().context_tokens < compact::threshold(window));
+        assert!(
+            session.accounting().context_tokens
+                < compact::threshold(window, crate::preferences::CompactionThreshold::DEFAULT)
+        );
     }
 }
 

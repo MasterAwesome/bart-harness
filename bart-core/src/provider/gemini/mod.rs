@@ -456,7 +456,10 @@ impl Stream {
         match candidate.finish_reason.as_deref() {
             None | Some("FINISH_REASON_UNSPECIFIED") => Ok(None),
             Some("STOP") => self.finish().map(Some),
-            Some("MAX_TOKENS") => Err(Error::Incomplete("max_tokens".into())),
+            Some("MAX_TOKENS") => Err(Error::OutputLimit {
+                reason: "max_tokens".into(),
+                partial: Box::new(self.finish()?),
+            }),
             Some("CONTINUATION") => Err(Error::Failed {
                 code: "unsupported_continuation".into(),
                 message: "Gemini opaque-token continuation is not supported; response retained only in diagnostics, no calls executed".into(),

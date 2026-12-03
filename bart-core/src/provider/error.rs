@@ -34,6 +34,11 @@ pub enum Error {
         message: String,
     },
     Incomplete(String),
+    OutputLimit {
+        reason: String,
+        partial: Box<crate::history::Assistant>,
+    },
+    DisallowedToolCall,
     ContextOverflow(String),
     Interrupted(String),
     Invalid(String),
@@ -86,6 +91,9 @@ impl Error {
         match &mut self {
             Self::Http { message, .. }
             | Self::Incomplete(message)
+            | Self::OutputLimit {
+                reason: message, ..
+            }
             | Self::ContextOverflow(message)
             | Self::Interrupted(message)
             | Self::Invalid(message)
@@ -96,7 +104,7 @@ impl Error {
                 clean(code);
                 clean(message);
             }
-            Self::Transport(_) | Self::Credential(_) => {}
+            Self::Transport(_) | Self::Credential(_) | Self::DisallowedToolCall => {}
         }
         self
     }
@@ -110,7 +118,12 @@ impl fmt::Display for Error {
                 status, message, ..
             } => write!(f, "HTTP {status}: {message}"),
             Self::Failed { code, message } => write!(f, "response failed ({code}): {message}"),
-            Self::Incomplete(reason) => write!(f, "response incomplete: {reason}"),
+            Self::Incomplete(reason) | Self::OutputLimit { reason, .. } => {
+                write!(f, "response incomplete: {reason}")
+            }
+            Self::DisallowedToolCall => {
+                f.write_str("invalid provider response: tool call in a request with tools disabled")
+            }
             Self::ContextOverflow(message) => {
                 write!(f, "the context window was exceeded: {message}")
             }
@@ -148,6 +161,8 @@ impl Error {
             Self::Transport(_)
             | Self::Failed { .. }
             | Self::Incomplete(_)
+            | Self::OutputLimit { .. }
+            | Self::DisallowedToolCall
             | Self::ContextOverflow(_)
             | Self::Invalid(_)
             | Self::Limit(_)

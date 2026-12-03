@@ -135,7 +135,7 @@ impl Transport {
                     .await
                 }
             };
-            let result = finish(result, trace, credential);
+            let result = finish(request, result, trace, credential);
             if let Some(issued) = result
                 .as_ref()
                 .err()

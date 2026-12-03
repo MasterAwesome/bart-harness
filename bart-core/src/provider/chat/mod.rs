@@ -596,7 +596,7 @@ impl Stream {
                     "stream ended without a finish reason".into(),
                 ));
             }
-            Some(FinishReason::Length) => return Err(Error::Incomplete("length".into())),
+            Some(FinishReason::Length) => {}
             Some(FinishReason::ContentFilter) => {
                 return Err(Error::Failed {
                     code: "content_filter".into(),
@@ -651,17 +651,24 @@ impl Stream {
                 replay: None,
             });
         }
+        let output_limit = self.finish == Some(FinishReason::Length);
         self.calls.sort_by_key(|call| call.index);
         for call in std::mem::take(&mut self.calls) {
             let (Some(id), Some(name)) = (call.id, call.name) else {
+                if output_limit {
+                    return Err(Error::Incomplete("length".into()));
+                }
                 return Err(Error::Invalid(format!(
                     "tool call {} without id or name",
                     call.index
                 )));
             };
-            let raw = call
-                .arguments
-                .ok_or_else(|| Error::Invalid("tool call without arguments".into()))?;
+            let Some(raw) = call.arguments else {
+                if output_limit {
+                    return Err(Error::Incomplete("length".into()));
+                }
+                return Err(Error::Invalid("tool call without arguments".into()));
+            };
             parts.push(Part {
                 content: Content::ToolCall(ToolCall {
                     id,
@@ -673,7 +680,7 @@ impl Stream {
                 }),
             });
         }
-        Ok(Assistant {
+        let assistant = Assistant {
             protocol: crate::provider::Protocol::Chat,
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -682,7 +689,14 @@ impl Stream {
             continues: false,
             refused: self.refused,
             served_model: None,
-        })
+        };
+        if output_limit {
+            return Err(Error::OutputLimit {
+                reason: "length".into(),
+                partial: Box::new(assistant),
+            });
+        }
+        Ok(assistant)
     }
 }
 

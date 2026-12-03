@@ -45,6 +45,71 @@ pub enum Python {
     Custom(std::path::PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct CompactionThreshold(u8);
+
+impl CompactionThreshold {
+    pub const MIN: u8 = 40;
+    pub const DEFAULT: Self = Self(80);
+    pub const MAX: u8 = 85;
+    pub const MAX_THRESHOLD: Self = Self(Self::MAX);
+    pub const STEP: u8 = 5;
+
+    #[must_use]
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent >= Self::MIN && percent <= Self::MAX {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn percent(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn step(self, backwards: bool) -> Self {
+        let next = if backwards {
+            let floored = self.0.saturating_sub(1) / Self::STEP * Self::STEP;
+            if floored < Self::MIN {
+                Self::MIN
+            } else {
+                floored
+            }
+        } else {
+            let ceiled = (self.0 / Self::STEP + 1) * Self::STEP;
+            if ceiled > Self::MAX {
+                Self::MAX
+            } else {
+                ceiled
+            }
+        };
+        Self(next)
+    }
+}
+
+impl Default for CompactionThreshold {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionThreshold {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = u8::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "compaction_threshold must be between {} and {}",
+                Self::MIN,
+                Self::MAX
+            ))
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -55,6 +120,7 @@ pub struct Preferences {
     pub permissions: Permissions,
     #[serde(skip)]
     pub service_tier: Option<String>,
+    pub compaction_threshold: CompactionThreshold,
     pub wait_for_reset: bool,
     pub reasoning_summaries: ReasoningText,
     pub diffs: bool,
@@ -115,6 +181,7 @@ impl Default for Preferences {
             tool_input: BTreeMap::new(),
             permissions: Permissions::default(),
             service_tier: None,
+            compaction_threshold: CompactionThreshold::DEFAULT,
             wait_for_reset: true,
             reasoning_summaries: ReasoningText::Inline,
             diffs: true,
@@ -250,6 +317,7 @@ pub enum Change {
     Sandbox(bool),
     Network(crate::confinement::Network),
     ServiceTier(Option<String>),
+    CompactionThreshold(CompactionThreshold),
     ToolInput {
         provider: String,
         mode: InputMode,
@@ -301,6 +369,7 @@ impl Change {
                 }
             },
             Self::ServiceTier(tier) => preferences.service_tier.clone_from(tier),
+            Self::CompactionThreshold(threshold) => preferences.compaction_threshold = *threshold,
             Self::WaitForReset(enabled) => preferences.wait_for_reset = *enabled,
             Self::ReasoningSummaries(mode) => preferences.reasoning_summaries = *mode,
             Self::Python(runtime) => preferences.python.clone_from(runtime),

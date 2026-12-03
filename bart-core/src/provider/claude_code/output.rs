@@ -4,16 +4,43 @@ use super::super::messages::{Stream, Tokens};
 use super::{Error, Observer, Protocol, Request, Trace, deliver};
 use crate::history::{Assistant, Content, Part, Usage};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MessageStop {
+    #[default]
+    Normal,
+    MaxTokens,
+    Refused,
+}
+
+#[derive(Default)]
+struct StopFlags {
+    current: MessageStop,
+    retained_max_tokens: bool,
+    saw_tool_use: bool,
+}
+
+impl StopFlags {
+    fn latch(&mut self, refused: bool, max_tokens: bool, saw_tool_use: bool) {
+        if refused {
+            self.current = MessageStop::Refused;
+        } else if max_tokens && self.current != MessageStop::Refused {
+            self.current = MessageStop::MaxTokens;
+        }
+        self.saw_tool_use |= saw_tool_use;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Output {
     parts: Vec<Part>,
+    message_parts: Vec<Part>,
     message: Option<String>,
     tokens: Option<Tokens>,
     stream: Option<Stream>,
     streamed: bool,
     usage: Option<Usage>,
     served_model: Option<String>,
-    refused: bool,
+    stops: StopFlags,
 }
 
 impl Output {
@@ -25,20 +52,23 @@ impl Output {
         mut trace: Option<&mut Trace>,
     ) -> Result<(), Error> {
         if event["type"] == "message_start" {
-            self.finish_usage();
+            self.finish_message();
             self.message = event["message"]["id"].as_str().map(str::to_owned);
             self.stream = None;
             self.streamed = true;
-            self.refused = false;
         }
         let stream = self
             .stream
             .get_or_insert_with(|| Stream::observing(request.provider.name(), request.model));
-        if let Some(observed) = stream.observe(event, &mut |delta| {
+        let finished = stream.observe(event, &mut |delta| {
             deliver(trace.as_deref_mut(), observer, delta);
-        })? {
-            self.add_usage(observed.usage);
-            self.refused = observed.refused;
+        })?;
+        self.stops
+            .latch(stream.refused(), stream.max_tokens(), stream.saw_tool_use());
+        if let Some(finished) = finished {
+            self.add_usage(finished.usage);
+            self.stops
+                .latch(finished.refused, finished.max_tokens, finished.saw_tool_use);
             self.stream = None;
         }
         Ok(())
@@ -50,13 +80,16 @@ impl Output {
             .as_str()
             .ok_or_else(|| super::failure("Claude Code assistant message has no ID"))?;
         if self.message.as_deref() != Some(id) {
-            self.finish_usage();
+            self.finish_message();
             self.message = Some(id.to_owned());
             self.streamed = false;
-            self.refused = false;
         }
+        self.stops.latch(
+            message["stop_reason"] == "refusal",
+            message["stop_reason"] == "max_tokens",
+            false,
+        );
         if !self.streamed {
-            self.refused = message["stop_reason"] == "refusal";
             self.tokens = Some(serde_json::from_value(message["usage"].clone()).map_err(
                 |error| super::failure(format!("invalid Claude Code assistant usage: {error}")),
             )?);
@@ -65,6 +98,12 @@ impl Output {
         let blocks = message["content"]
             .as_array()
             .ok_or_else(|| super::failure("Claude Code assistant content is not an array"))?;
+        self.stops.saw_tool_use |= blocks.iter().any(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("tool_use" | "server_tool_use" | "web_search_tool_result")
+            )
+        });
         for block in blocks {
             let content = match block["type"].as_str() {
                 Some("text") => block["text"]
@@ -74,7 +113,7 @@ impl Output {
                     .as_str()
                     .map(|text| Content::Reasoning(text.to_owned().into())),
                 Some("redacted_thinking") => {
-                    self.parts.push(Part {
+                    self.message_parts.push(Part {
                         content: Content::Other,
                         replay: Some(block.clone().into()),
                     });
@@ -83,13 +122,27 @@ impl Output {
                 _ => None,
             };
             if let Some(content) = content {
-                self.parts.push(Part {
+                self.message_parts.push(Part {
                     content,
                     replay: None,
                 });
             }
         }
         Ok(())
+    }
+
+    fn finish_message(&mut self) {
+        self.finish_usage();
+        match std::mem::take(&mut self.stops.current) {
+            MessageStop::Refused => self.message_parts.clear(),
+            MessageStop::MaxTokens => {
+                if !self.message_parts.is_empty() {
+                    self.stops.retained_max_tokens = true;
+                }
+                self.parts.append(&mut self.message_parts);
+            }
+            MessageStop::Normal => self.parts.append(&mut self.message_parts),
+        }
     }
 
     fn finish_usage(&mut self) {
@@ -109,11 +162,20 @@ impl Output {
         self.usage = Some(usage);
     }
 
+    pub(super) fn take_stop_flags(&mut self) -> (bool, bool) {
+        (
+            self.stops.current == MessageStop::MaxTokens
+                || std::mem::take(&mut self.stops.retained_max_tokens),
+            std::mem::take(&mut self.stops.saw_tool_use),
+        )
+    }
+
     pub(super) fn take(&mut self, request: &Request<'_>, finished: bool) -> Assistant {
         if finished {
             self.finish_usage();
         }
-        let refused = std::mem::take(&mut self.refused);
+        let refused = std::mem::take(&mut self.stops.current) == MessageStop::Refused;
+        self.parts.append(&mut self.message_parts);
         Assistant {
             protocol: Protocol::Claude,
             provider: request.provider.name().to_owned(),

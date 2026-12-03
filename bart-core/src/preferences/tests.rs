@@ -9,6 +9,8 @@ fn invalid_settings_are_reported_not_silently_replaced() {
         br#"{"service_tier":"flex"}"#,
         b"{\"wait_for_reset\":\"no\"}",
         b"{\"diffs\":\"off\"}",
+        b"{\"compaction_threshold\":39}",
+        b"{\"compaction_threshold\":86}",
         b"{\"models\":{\"p\":{\"m\":{\"context_window\":9999}}}}",
         b"{\"permissions\":{\"approval\":{\"mode\":\"auto\"}}}",
         &vec![b' '; 4097],

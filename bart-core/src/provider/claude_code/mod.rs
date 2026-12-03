@@ -442,6 +442,7 @@ impl Connection {
                         return Err(self.failed(&frame, trace));
                     }
                     self.peer.finish_turn()?;
+                    let (max_tokens, saw_tool_use) = self.output.take_stop_flags();
                     let mut assistant = self.output.take(request, true);
                     if let Some(total) = frame["total_cost_usd"]
                         .as_f64()
@@ -452,6 +453,17 @@ impl Connection {
                             usage.cost_is_estimate = true;
                         }
                         self.reported_cost = total;
+                    }
+                    if matches!(request.tools, Tools::Disabled(_)) {
+                        if saw_tool_use {
+                            return Err(Error::DisallowedToolCall);
+                        }
+                        if max_tokens {
+                            return Err(Error::OutputLimit {
+                                reason: "max_tokens".into(),
+                                partial: Box::new(assistant),
+                            });
+                        }
                     }
                     return Ok(assistant);
                 }

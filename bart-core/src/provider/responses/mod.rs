@@ -478,7 +478,7 @@ pub(super) struct ResponseStream<P> {
     policy: std::marker::PhantomData<P>,
     tool_input: InputMode,
     items: Vec<(u64, Value)>,
-    open: Vec<(u64, String)>,
+    open: Vec<(u64, String, String)>,
 }
 
 impl<P: TerminalPolicy> ResponseStream<P> {
@@ -508,7 +508,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                 if item.kind == "message" {
                     on_delta(Delta::MessageBoundary);
                 }
-                self.added(output_index, item.id)?;
+                self.added(output_index, item.id, item.kind)?;
             }
             Event::TextDelta { delta } => on_delta(Delta::Text(&delta)),
             Event::SummaryPart { summary_index } if summary_index > 0 => {
@@ -533,7 +533,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
             Event::Completed { response, .. } => {
                 response.validate("completed")?;
                 let continues = response.policy.continues();
-                return self.finish(*response, continues).map(Some);
+                return self.finish(*response, continues, false).map(Some);
             }
             Event::Incomplete { response } => {
                 let reason = response["incomplete_details"]["reason"]
@@ -543,7 +543,17 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                     let response =
                         Terminal::deserialize(&response).map_err(|error| invalid(&error))?;
                     response.validate("incomplete")?;
-                    return self.finish(response, true).map(Some);
+                    return self.finish(response, true, false).map(Some);
+                }
+                if reason == "max_output_tokens" {
+                    let terminal =
+                        Terminal::deserialize(&response).map_err(|error| invalid(&error))?;
+                    terminal.validate("incomplete")?;
+                    let assistant = self.finish(terminal, false, true)?;
+                    return Err(Error::OutputLimit {
+                        reason: reason.into(),
+                        partial: Box::new(assistant),
+                    });
                 }
                 return Err(Error::Incomplete(reason.into()));
             }
@@ -568,8 +578,8 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         Ok(None)
     }
 
-    fn added(&mut self, index: u64, id: String) -> Result<(), Error> {
-        if self.open.iter().any(|(seen, _)| *seen == index)
+    fn added(&mut self, index: u64, id: String, kind: String) -> Result<(), Error> {
+        if self.open.iter().any(|(seen, _, _)| *seen == index)
             || self.items.iter().any(|&(seen, _)| seen == index)
         {
             return Err(Error::Invalid("output item started twice".into()));
@@ -579,10 +589,12 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                 "more than {MAX_OUTPUT_ITEMS} output items"
             )));
         }
-        if id.is_empty() {
-            return Err(Error::Invalid("added output item without id".into()));
+        if id.is_empty() || kind.is_empty() {
+            return Err(Error::Invalid(
+                "added output item without id or type".into(),
+            ));
         }
-        self.open.push((index, id));
+        self.open.push((index, id, kind));
         Ok(())
     }
 
@@ -598,20 +610,27 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         if !item["type"].is_string() {
             return Err(Error::Invalid(format!("output item {index} has no type")));
         }
-        if self
-            .open
-            .iter()
-            .any(|(open, id)| *open == index && item["id"].as_str() != Some(id))
-        {
-            return Err(Error::Invalid("output item changed its id".into()));
+        if self.open.iter().any(|(open, id, kind)| {
+            *open == index
+                && (item["id"].as_str() != Some(id) || item["type"].as_str() != Some(kind))
+        }) {
+            return Err(Error::Invalid("output item changed its id or type".into()));
         }
-        self.open.retain(|(open, _)| *open != index);
+        self.open.retain(|(open, _, _)| *open != index);
         self.items.push((index, item));
         Ok(())
     }
 
-    fn finish(&mut self, response: Terminal<P>, continues: bool) -> Result<Assistant, Error> {
-        if let Some((index, _)) = self.open.first() {
+    fn finish(
+        &mut self,
+        response: Terminal<P>,
+        continues: bool,
+        allow_incomplete: bool,
+    ) -> Result<Assistant, Error> {
+        if let Some((index, _, _)) = self.open.first() {
+            if allow_incomplete {
+                return Err(Error::Incomplete("max_output_tokens".into()));
+            }
             return Err(Error::Invalid(format!(
                 "the response completed with output item {index} unfinished"
             )));
@@ -632,7 +651,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         }
         let parts: Vec<Part> = std::mem::take(&mut self.items)
             .into_iter()
-            .map(|(_, item)| part(item, self.tool_input))
+            .map(|(_, item)| part(item, self.tool_input, allow_incomplete))
             .collect::<Result<_, _>>()?;
         let mut item_ids = std::collections::HashSet::new();
         if !parts
@@ -703,17 +722,21 @@ impl<P> Terminal<P> {
     }
 }
 
-fn part(item: Value, mode: InputMode) -> Result<Part, Error> {
+fn part(item: Value, mode: InputMode, allow_incomplete: bool) -> Result<Part, Error> {
     if item["id"].as_str().is_none_or(str::is_empty) {
         return Err(Error::Invalid("output item without id".into()));
     }
-    if item
-        .get("status")
-        .is_some_and(|status| status != "completed")
+    if let Some(status) = item.get("status")
+        && status != "completed"
     {
-        return Err(Error::Invalid(
-            "completed output item has non-completed status".into(),
-        ));
+        if allow_incomplete && status == "in_progress" {
+            return Err(Error::Incomplete("max_output_tokens".into()));
+        }
+        if !(allow_incomplete && status == "incomplete") {
+            return Err(Error::Invalid(
+                "completed output item has non-completed status".into(),
+            ));
+        }
     }
     let content = match Item::deserialize(&item).map_err(|error| invalid(&error))? {
         Item::Message {
@@ -721,7 +744,9 @@ fn part(item: Value, mode: InputMode) -> Result<Part, Error> {
             status,
             content,
         } => {
-            if role != "assistant" || status != "completed" {
+            if role != "assistant"
+                || (status != "completed" && !(allow_incomplete && status == "incomplete"))
+            {
                 return Err(Error::Invalid(
                     "completed assistant message requires role assistant and status completed"
                         .into(),
