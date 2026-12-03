@@ -29,9 +29,13 @@ use crate::{
     history::{Assistant, Message as Item},
 };
 
+pub(super) mod catalog;
 #[cfg(test)]
 mod tests;
 mod upgrade;
+mod wire;
+use wire::{Create, options};
+pub(super) use wire::{Stream, http_body};
 
 const BETA: &str = "responses_websockets=2026-02-06";
 pub(super) const TURN_STATE: &str = "x-codex-turn-state";
@@ -348,7 +352,7 @@ async fn receive(
     let Some(Resolved::Chatgpt(tokens)) = credential else {
         return Err(Error::wrong_credential());
     };
-    let version = super::catalog::codex_version().await;
+    let version = catalog::version().await;
     let mut state = route.0.lock().await;
     state.sync_owner(&tokens.account_id);
     if state.http {
@@ -394,10 +398,8 @@ async fn receive(
             turn_metadata.as_deref(),
         );
         let last = connection.last.take();
-        let url = endpoint.base_url().clone();
-        let codex = endpoint.codex();
         let prepared = prepare::encode(request, move |snapshot| {
-            frame(snapshot, &url, codex, last, metadata, generate)
+            frame(snapshot, last, metadata, generate)
         })
         .await?;
         if let Some(trace) = &mut trace {
@@ -453,32 +455,27 @@ async fn receive(
 
 fn frame(
     snapshot: Snapshot,
-    endpoint: &reqwest::Url,
-    codex: bool,
     last: Option<Last>,
     metadata: Option<BTreeMap<String, String>>,
     generate: bool,
 ) -> Result<Prepared, Error> {
-    let image = |error: std::io::Error| Error::Failed {
-        code: "image_file".into(),
-        message: error.to_string(),
-    };
-    let options = responses::options(&snapshot.request(&[]), endpoint, codex);
+    let options = options(&snapshot.request(&[]));
     let previous =
         last.filter(|last| last.options == options && snapshot.history.starts_with(&last.prefix));
     let start = previous.as_ref().map_or(0, |last| last.prefix.len());
     let input = options
         .input(&snapshot.request(&snapshot.history), start)
-        .map_err(image)?;
-    let payload = options.payload(
-        Some("response.create"),
-        previous.as_ref().map(|last| last.response_id.as_str()),
-        input,
-        (!generate).then_some(false),
-        metadata,
-    );
-    let text = serde_json::to_string(&payload)
-        .map_err(|error| Error::Invalid(format!("cannot encode the request: {error}")))?;
+        .map_err(Error::image_file)?;
+    let payload = Create {
+        kind: "response.create",
+        previous_response_id: previous.as_ref().map(|last| last.response_id.as_str()),
+        generate: (!generate).then_some(false),
+        request: wire::Body {
+            response: options.payload(input),
+            client_metadata: metadata,
+        },
+    };
+    let text = serde_json::to_string(&payload).map_err(Error::encode_request)?;
     Ok(Prepared {
         text,
         options,
@@ -705,7 +702,7 @@ async fn read(
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<Read, Error> {
-    let mut stream = responses::Stream::new(request, true);
+    let mut stream = Stream::new(request);
     let mut bytes = 0usize;
     let mut response_id = String::new();
     let mut first = true;

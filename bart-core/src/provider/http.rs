@@ -67,22 +67,21 @@ fn serialize_body(
     request: &Request<'_>,
     client_metadata: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, Error> {
-    let image = |error: std::io::Error| Error::Failed {
-        code: "image_file".into(),
-        message: error.to_string(),
-    };
-    let encode =
-        |error: serde_json::Error| Error::Invalid(format!("cannot encode the request: {error}"));
     match protocol {
+        HttpProtocol::Responses if codex => chatgpt::http_body(request, client_metadata),
         HttpProtocol::Responses => {
-            let options = responses::options(request, endpoint, codex);
-            let input = options.input(request, 0).map_err(image)?;
-            let payload = options.payload(None, None, input, None, client_metadata);
-            serde_json::to_vec(&payload).map_err(encode)
+            let options = responses::options(&Request {
+                cache: request
+                    .cache
+                    .filter(|_| super::at(endpoint, "api.openai.com", "/v1")),
+                ..*request
+            });
+            let input = options.input(request, 0).map_err(Error::image_file)?;
+            serde_json::to_vec(&options.payload(input)).map_err(Error::encode_request)
         }
         HttpProtocol::Chat => {
-            let body = chat::body(request, endpoint).map_err(image)?;
-            serde_json::to_vec(&body).map_err(encode)
+            let body = chat::body(request, endpoint).map_err(Error::image_file)?;
+            serde_json::to_vec(&body).map_err(Error::encode_request)
         }
         HttpProtocol::Messages => {
             let body = messages::body(
@@ -92,12 +91,12 @@ fn serialize_body(
                     .max_output_tokens
                     .unwrap_or(messages::DEFAULT_MAX_TOKENS),
             )
-            .map_err(image)?;
-            serde_json::to_vec(&body).map_err(encode)
+            .map_err(Error::image_file)?;
+            serde_json::to_vec(&body).map_err(Error::encode_request)
         }
         HttpProtocol::Gemini => {
-            let body = gemini::body(request).map_err(image)?;
-            serde_json::to_vec(&body).map_err(encode)
+            let body = gemini::body(request).map_err(Error::image_file)?;
+            serde_json::to_vec(&body).map_err(Error::encode_request)
         }
     }
 }
@@ -142,7 +141,7 @@ pub(super) async fn send(
         credential,
     )?;
     if codex {
-        let version = super::catalog::codex_version().await;
+        let version = chatgpt::catalog::version().await;
         let turn_state = turn.and_then(|turn| turn.state.get().map(String::as_str));
         for (name, value) in
             chatgpt::codex_headers(request, version, turn_metadata.as_deref(), turn_state)
@@ -182,7 +181,8 @@ pub(super) async fn send(
         let _ = turn.state.set(value.to_owned());
     }
     let events = match protocol {
-        HttpProtocol::Responses => Events::Responses(responses::Stream::new(request, codex)),
+        HttpProtocol::Responses if codex => Events::Codex(chatgpt::Stream::new(request)),
+        HttpProtocol::Responses => Events::Responses(responses::Stream::new(request)),
         HttpProtocol::Chat => Events::Chat(chat::Stream::new(endpoint.name(), request.model)),
         HttpProtocol::Messages => {
             Events::Messages(messages::Stream::new(endpoint.name(), request.model))

@@ -50,7 +50,10 @@ impl App {
                     ),
                     _ => (false, false),
                 };
-                self.transcript.set_ui(preferences.effective.ui);
+                self.transcript.set_display(
+                    preferences.effective.ui,
+                    preferences.effective.reasoning_summaries,
+                );
                 self.info.preferences = *preferences;
                 if prompted {
                     self.set_picker(None);

@@ -22,7 +22,7 @@ pub(in crate::tui) async fn project_rewind(session: &Session) -> Transcript {
             .and_then(Result::ok)
             .unwrap_or_default();
     let mut transcript = Transcript::with_pastes(previews);
-    transcript.configure_tools(session.live(), session.preferences().effective.ui);
+    transcript.configure(session.live(), &session.preferences().effective);
     for entry in session.journal().entries() {
         let blocks = transcript.project(entry, session.journal().reviews(), 120);
         transcript.append(blocks, None);

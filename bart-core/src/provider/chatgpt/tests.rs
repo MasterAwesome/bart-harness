@@ -70,9 +70,8 @@ fn service_tier_on_the_wire() {
     for tier in [None, Some("priority"), Some("turbo")] {
         request.service_tier = tier;
         let snapshot = super::super::prepare::Snapshot::new(&request);
-        let options =
-            responses::options(&snapshot.request(&[]), provider.endpoint().unwrap(), false);
-        let payload = options.payload(None, None, Vec::new(), None, None);
+        let options = responses::options(&snapshot.request(&[]));
+        let payload = options.payload(Vec::new());
         let body = serde_json::to_value(&payload).unwrap();
         assert_eq!(body.get("service_tier"), tier.map(|t| json!(t)).as_ref());
     }
@@ -115,7 +114,7 @@ fn service_tier_choices_follow_provider_catalog() {
 #[test]
 fn service_tier_is_limited_to_codex_catalog() {
     let provider = provider("http://localhost");
-    let models = responses::codex_models(&json!({"models":[
+    let models = super::catalog::models(&json!({"models":[
         {"slug":"one","service_tiers":[{"id":"flex","description":"0.5x cost"},{"id":"custom_tier"}]},
         {"slug":"none", "service_tiers":[]}
     ]}))
@@ -271,7 +270,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let full = |history: &[Message], effort| {
         let mut request = request(&provider, history);
         request.reasoning_effort = effort;
-        let options = responses::options(&request, provider.endpoint().unwrap(), true);
+        let options = super::options(&request);
         Value::Array(options.input(&request, 0).unwrap())
     };
 
@@ -1022,8 +1021,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
 
 #[test]
 fn responses_stream_handles_excluded_delta_sequence_numbers_and_added_reasoning() {
-    let mut stream =
-        responses::Stream::new(&request(&provider("https://fixture.invalid"), &[]), true);
+    let mut stream = super::Stream::new(&request(&provider("https://fixture.invalid"), &[]));
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut collect = |delta: super::Delta<'_>| match delta {
@@ -1084,30 +1082,29 @@ fn responses_custom_python_gating_stream_and_replay() {
             let mut req = request(provider, &[]);
             req.tools = Tools::Functions(&tools);
             req.tool_input = mode;
-            let endpoint = provider.http().unwrap();
-            let options = responses::options(&req, endpoint.base_url(), endpoint.codex());
-            let body =
-                serde_json::to_value(options.payload(None, None, vec![], None, None)).unwrap();
+            let options = responses::options(&req);
+            let body = serde_json::to_value(options.payload(vec![])).unwrap();
             assert_eq!(body["tools"][0]["type"], "function");
             assert_eq!(body["tools"][1]["type"], expected);
         }
     }
-    let mut stream = responses::Stream::new(&request(&other, &[]), false);
+    let mut stream = responses::Stream::new(&request(&other, &[]));
     let mut tool_bytes = 0usize;
     let mut collect = |delta: super::Delta<'_>| {
         if let super::Delta::ToolBytes(n) = delta {
             tool_bytes += n;
         }
     };
+    let item = json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"python","input":"%restart\nprint(1)","status":"completed"});
     let events = [
         json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call"}}),
         json!({"type":"response.custom_tool_call_input.delta","delta":"%restart\nprint(1)"}),
-        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"id":"ctc_1","type":"custom_tool_call","call_id":"call_1","name":"python","input":"%restart\nprint(1)","status":"completed"}}),
-        completed("m", &[]),
+        json!({"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":item}),
+        completed("m", &[item]),
     ];
     let mut functions = request(&other, &[]);
     functions.tool_input = InputMode::Function;
-    let mut other_stream = responses::Stream::new(&functions, false);
+    let mut other_stream = responses::Stream::new(&functions);
     for event in &events[..3] {
         other_stream
             .event(&event.to_string(), &mut |_| panic!("unexpected delta"))
@@ -1141,13 +1138,13 @@ fn responses_custom_python_gating_stream_and_replay() {
     ];
 
     let suffix_req = request(&other, &history);
-    let options = responses::options(&suffix_req, other.endpoint().unwrap(), false);
+    let options = responses::options(&suffix_req);
     let suffix_items = options.input(&suffix_req, 1).unwrap();
     assert_eq!(suffix_items[0]["type"], "custom_tool_call_output");
 
     let mut req = request(&other, &history);
     req.tool_input = InputMode::Function;
-    let options = responses::options(&req, other.endpoint().unwrap(), false);
+    let options = responses::options(&req);
     let items = options.input(&req, 0).unwrap();
     assert_eq!(items[0]["type"], "function_call");
     assert_eq!(

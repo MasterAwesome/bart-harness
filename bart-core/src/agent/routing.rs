@@ -163,7 +163,13 @@ impl Routing {
                 .as_deref()
                 .or_else(|| entry.and_then(|model| model.default_effort.as_deref())),
             summaries: self.preferences.effective.reasoning_summaries
-                && entry.and_then(|model| model.summaries).unwrap_or(true),
+                && entry.and_then(|model| model.summaries).unwrap_or_else(|| {
+                    self.settings.provider.protocol() != provider::Protocol::Responses
+                        || self.settings.reasoning_effort.is_some()
+                        || entry.is_some_and(|model| {
+                            model.default_effort.is_some() || !model.efforts.is_empty()
+                        })
+                }),
             verbosity: entry.and_then(|model| model.verbosity.as_deref()),
             max_output_tokens: entry.and_then(|model| model.max_output_tokens),
             cache,

@@ -266,6 +266,7 @@ pub(super) struct Transcript {
     prose: u64,
     reasoning: markdown::Stream,
     reasoning_preview: ReasoningPreview,
+    hide_reasoning: bool,
     reasoning_detail: Option<(DetailSequence, crate::terminal_text::Display)>,
     text: markdown::Stream,
     responded: bool,
@@ -294,8 +295,9 @@ impl Transcript {
     pub(super) fn answer(&self, index: usize) -> Result<&str, AnswerLookupError> {
         self.answers.get(index)
     }
-    pub(super) fn set_ui(&mut self, ui: crate::preferences::Ui) {
+    pub(super) fn set_display(&mut self, ui: crate::preferences::Ui, reasoning: bool) {
         self.ui = ui;
+        self.hide_reasoning = !reasoning;
     }
 
     pub(super) fn with_pastes(previews: super::paste::Previews) -> Self {
@@ -311,13 +313,13 @@ impl Transcript {
         }
     }
 
-    pub(super) fn configure_tools(
+    pub(super) fn configure(
         &mut self,
         live: Arc<crate::tool::Live>,
-        ui: crate::preferences::Ui,
+        preferences: &crate::preferences::Preferences,
     ) {
         self.live_tools = Some(live);
-        self.ui = ui;
+        self.set_display(preferences.ui, preferences.reasoning_summaries);
     }
 
     fn tool_rows(&self, width: u16, tick: usize) -> Vec<RenderRow> {
@@ -891,6 +893,9 @@ impl Transcript {
     }
 
     pub(super) fn stream_reasoning(&mut self, delta: &str, done: &mut Vec<Block>) {
+        if self.hide_reasoning {
+            return;
+        }
         self.start_response(done);
         if !self.text.is_empty() {
             self.flush_text(done);

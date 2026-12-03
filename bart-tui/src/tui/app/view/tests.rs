@@ -813,7 +813,7 @@ mod cell_click_and_hover {
         let dir = TempDir::new("tui-cell-hover-click");
         let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
         let (mut app, _) = attached_fixture(dir.path(), provider).await;
-        app.transcript.set_ui(Ui::Cells);
+        app.transcript.set_display(Ui::Cells, true);
         app.update(Msg::Events(vec![
             UiEvent::ToolStarted {
                 id: "first".into(),

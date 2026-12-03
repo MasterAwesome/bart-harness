@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -10,106 +8,6 @@ use crate::history::{
 use crate::preferences::InputMode;
 
 const MAX_OUTPUT_ITEMS: usize = 4096;
-
-#[derive(Deserialize)]
-struct CodexList {
-    models: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct CodexModel {
-    slug: String,
-    display_name: Option<String>,
-    priority: Option<i64>,
-    #[serde(default)]
-    visibility: Value,
-    context_window: Option<u64>,
-    max_context_window: Option<u64>,
-    #[serde(default)]
-    supported_reasoning_levels: Vec<Level>,
-    default_reasoning_level: Option<String>,
-    supports_reasoning_summary_parameter: Option<bool>,
-    #[serde(default)]
-    support_verbosity: bool,
-    default_verbosity: Option<String>,
-    service_tiers: Option<Value>,
-    input_modalities: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Level {
-    effort: String,
-}
-
-pub(super) fn service_tiers(values: &Value) -> Vec<super::ServiceTier> {
-    let mut tiers: Vec<super::ServiceTier> = Vec::new();
-    for value in values.as_array().into_iter().flatten() {
-        let Some(id) = value.get("id").unwrap_or(value).as_str() else {
-            continue;
-        };
-        let id = id.trim();
-        if id.is_empty() || tiers.iter().any(|seen| seen.id == id) {
-            continue;
-        }
-        let description = value
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned);
-        tiers.push(super::ServiceTier {
-            id: id.to_owned(),
-            description,
-        });
-    }
-    tiers
-}
-
-pub(super) fn codex_models(list: &Value) -> Result<Vec<super::Model>, Error> {
-    let list = CodexList::deserialize(list)
-        .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))?;
-    let mut listed: Vec<(i64, super::Model)> = list
-        .models
-        .iter()
-        .filter_map(|model| CodexModel::deserialize(model).ok())
-        .map(|model| {
-            (
-                model.priority.unwrap_or(i64::MAX),
-                super::Model {
-                    id: model.slug,
-                    visibility: super::Visibility::parse(&model.visibility),
-                    name: model.display_name,
-                    service_tiers: model
-                        .service_tiers
-                        .as_ref()
-                        .map_or_else(Vec::new, service_tiers),
-                    efforts: model
-                        .supported_reasoning_levels
-                        .into_iter()
-                        .map(|level| level.effort)
-                        .collect(),
-                    default_effort: model.default_reasoning_level,
-                    summaries: model.supports_reasoning_summary_parameter,
-                    verbosity: model.default_verbosity.filter(|_| model.support_verbosity),
-                    images: model
-                        .input_modalities
-                        .as_ref()
-                        .and_then(super::ImageInput::from_modalities)
-                        .unwrap_or(super::ImageInput::Supported),
-                    context_window: model.context_window,
-                    max_context_window: model.max_context_window,
-                    max_output_tokens: None,
-                },
-            )
-        })
-        .collect();
-    listed.sort_by_key(|(priority, _)| *priority);
-    Ok(listed.into_iter().map(|(_, model)| model).collect())
-}
-
-pub(super) fn openai_api(url: &reqwest::Url) -> bool {
-    super::at(url, "api.openai.com", "/v1")
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Routing {
@@ -133,10 +31,8 @@ struct StableOptions {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Reasoning>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    store: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    include: Option<Vec<&'static str>>,
+    store: bool,
+    include: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,7 +48,8 @@ pub(super) struct Options {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Reasoning {
-    effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<&'static str>,
 }
@@ -165,38 +62,19 @@ struct Text {
 // Keep routing fields first so gateways can inspect them before large input arrays.
 #[derive(Serialize)]
 pub(super) struct Payload<'a> {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
     #[serde(flatten)]
     routing: &'a Routing,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    previous_response_id: Option<&'a str>,
     input: Vec<Value>,
     #[serde(flatten)]
     rest: &'a StableOptions,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generate: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    client_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Options {
-    pub(super) fn payload<'a>(
-        &'a self,
-        kind: Option<&'static str>,
-        previous_response_id: Option<&'a str>,
-        input: Vec<Value>,
-        generate: Option<bool>,
-        client_metadata: Option<BTreeMap<String, String>>,
-    ) -> Payload<'a> {
+    pub(super) fn payload(&self, input: Vec<Value>) -> Payload<'_> {
         Payload {
-            kind,
             routing: &self.routing,
-            previous_response_id,
             input,
             rest: &self.rest,
-            generate,
-            client_metadata,
         }
     }
 
@@ -271,15 +149,10 @@ fn custom_output(request: &Request, before: usize, id: &str) -> bool {
     false
 }
 
-pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -> Options {
+pub(super) fn options(request: &Request) -> Options {
     let tool_input = request.tool_input;
-    let openai = codex || openai_api(endpoint);
     let service_tier = request.service_tier.map(str::to_owned);
-    let mut include = Vec::new();
-    let store = openai.then_some(false);
-    if openai {
-        include.push("reasoning.encrypted_content");
-    }
+    let mut include = vec!["reasoning.encrypted_content"];
     let (tools, tool_choice, parallel_tool_calls) = match request.tools {
         super::Tools::WebSearch => {
             include.push("web_search_call.action.sources");
@@ -315,20 +188,19 @@ pub(super) fn options(request: &Request, endpoint: &reqwest::Url, codex: bool) -
         rest: StableOptions {
             instructions: (!request.instructions.is_empty())
                 .then(|| request.instructions.to_owned()),
-            max_output_tokens: request.max_output_tokens.filter(|_| !codex),
+            max_output_tokens: request.max_output_tokens,
             tools,
             tool_choice,
             parallel_tool_calls,
-            reasoning: request.reasoning_effort.map(|effort| Reasoning {
-                effort: effort.to_owned(),
-                summary: request.summaries.then_some("auto"),
+            reasoning: (request.reasoning_effort.is_some() || request.summaries).then(|| {
+                Reasoning {
+                    effort: request.reasoning_effort.map(str::to_owned),
+                    summary: request.summaries.then_some("auto"),
+                }
             }),
-            store,
-            include: (!include.is_empty()).then_some(include),
-            prompt_cache_key: request
-                .cache
-                .filter(|_| openai)
-                .map(|cache| cache.key.to_owned()),
+            store: false,
+            include,
+            prompt_cache_key: request.cache.map(|cache| cache.key.to_owned()),
             text: request.verbosity.map(|verbosity| Text {
                 verbosity: verbosity.to_owned(),
             }),
@@ -375,7 +247,7 @@ fn rebuild(content: &Content) -> Option<Value> {
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-enum Event {
+enum Event<P> {
     #[serde(rename = "response.output_item.added")]
     Added {
         #[serde(rename = "sequence_number")]
@@ -407,7 +279,7 @@ enum Event {
     Completed {
         #[serde(rename = "sequence_number")]
         _sequence_number: u64,
-        response: Box<Terminal>,
+        response: Box<Terminal<P>>,
     },
     #[serde(rename = "response.incomplete")]
     Incomplete { response: Value },
@@ -454,7 +326,7 @@ impl ApiError {
 }
 
 #[derive(Deserialize)]
-struct Terminal {
+struct Terminal<P> {
     id: String,
     object: String,
     #[serde(rename = "created_at")]
@@ -465,7 +337,8 @@ struct Terminal {
     incomplete_details: Value,
     output: Vec<Value>,
     usage: Option<ResponsesUsage>,
-    end_turn: Option<bool>,
+    #[serde(flatten)]
+    policy: P,
 }
 
 #[derive(Deserialize)]
@@ -583,22 +456,38 @@ fn invalid(error: &serde_json::Error) -> Error {
     Error::Invalid(format!("invalid Responses event: {error}"))
 }
 
-pub(super) struct Stream {
+pub(super) trait TerminalPolicy: serde::de::DeserializeOwned {
+    const STREAMED_OUTPUT_ONLY: bool = false;
+    fn continues(&self) -> bool {
+        false
+    }
+    fn resume_incomplete(_: &str) -> bool {
+        false
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Standard {}
+impl TerminalPolicy for Standard {}
+
+pub(super) type Stream = ResponseStream<Standard>;
+
+pub(super) struct ResponseStream<P> {
     provider: String,
     model: String,
-    codex: bool,
+    policy: std::marker::PhantomData<P>,
     tool_input: InputMode,
     items: Vec<(u64, Value)>,
     open: Vec<(u64, String)>,
 }
 
-impl Stream {
-    pub(super) fn new(request: &Request, codex: bool) -> Self {
+impl<P: TerminalPolicy> ResponseStream<P> {
+    pub(super) fn new(request: &Request) -> Self {
         Self {
             provider: request.provider.name().into(),
             model: request.model.into(),
             tool_input: request.tool_input,
-            codex,
+            policy: std::marker::PhantomData,
             items: Vec::new(),
             open: Vec::new(),
         }
@@ -612,7 +501,7 @@ impl Stream {
         if data == "[DONE]" {
             return Ok(None);
         }
-        match serde_json::from_str(data).map_err(|error| invalid(&error))? {
+        match serde_json::from_str::<Event<P>>(data).map_err(|error| invalid(&error))? {
             Event::Added {
                 output_index, item, ..
             } => {
@@ -643,14 +532,14 @@ impl Stream {
             }
             Event::Completed { response, .. } => {
                 response.validate("completed")?;
-                let continues = self.codex && response.end_turn == Some(false);
+                let continues = response.policy.continues();
                 return self.finish(*response, continues).map(Some);
             }
             Event::Incomplete { response } => {
                 let reason = response["incomplete_details"]["reason"]
                     .as_str()
                     .unwrap_or("unknown");
-                if reason == "interrupted" && self.codex {
+                if P::resume_incomplete(reason) {
                     let response =
                         Terminal::deserialize(&response).map_err(|error| invalid(&error))?;
                     response.validate("incomplete")?;
@@ -721,7 +610,7 @@ impl Stream {
         Ok(())
     }
 
-    fn finish(&mut self, response: Terminal, continues: bool) -> Result<Assistant, Error> {
+    fn finish(&mut self, response: Terminal<P>, continues: bool) -> Result<Assistant, Error> {
         if let Some((index, _)) = self.open.first() {
             return Err(Error::Invalid(format!(
                 "the response completed with output item {index} unfinished"
@@ -729,13 +618,13 @@ impl Stream {
         }
         self.items.sort_by_key(|&(index, _)| index);
         let output = &response.output;
-        // The ChatGPT backend sends an empty terminal output after a streamed function call;
-        // an empty array repeats nothing, a non-empty one must match what was streamed.
-        if !output.is_empty()
+        if !(P::STREAMED_OUTPUT_ONLY && output.is_empty())
             && (output.len() != self.items.len()
-                || self.items.iter().enumerate().any(|(at, (index, item))| {
-                    usize::try_from(*index) != Ok(at) || output[at] != *item
-                }))
+                || self.items.iter().zip(output).enumerate().any(
+                    |(at, ((index, item), terminal))| {
+                        usize::try_from(*index) != Ok(at) || !same_output_item(item, terminal)
+                    },
+                ))
         {
             return Err(Error::Invalid(
                 "terminal response output does not match completed output items".into(),
@@ -773,7 +662,22 @@ impl Stream {
     }
 }
 
-impl Terminal {
+fn same_output_item(streamed: &Value, terminal: &Value) -> bool {
+    if streamed["type"] == "reasoning"
+        && streamed["encrypted_content"].is_string()
+        && terminal["encrypted_content"].is_string()
+        && let (Some(left), Some(right)) = (streamed.as_object(), terminal.as_object())
+    {
+        left.len() == right.len()
+            && left
+                .iter()
+                .all(|(key, value)| key == "encrypted_content" || right.get(key) == Some(value))
+    } else {
+        streamed == terminal
+    }
+}
+
+impl<P> Terminal<P> {
     fn validate(&self, status: &str) -> Result<(), Error> {
         if self.id.is_empty() || self.model.is_empty() {
             return Err(Error::Invalid(

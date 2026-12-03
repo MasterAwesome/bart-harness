@@ -253,7 +253,7 @@ fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_
         .unwrap();
     runtime.block_on(async {
         let dir = TempDir::new("approval-journal-order");
-        let (_, requests, _, _) = serve_catalog(dir.path(), vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], serde_json::json!({"models":[{"slug":"codex-auto-review","visibility":"hide"}]})).await;
+        let (_, requests, _, _) = serve_catalog(dir.path(), vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], serde_json::json!({"data":[{"id":"codex-auto-review","visibility":"hide"}]})).await;
         let client = reqwest::Client::new();
         let store = crate::auth::Store::new(dir.path().join("auth.json"));
         let mut approval = Approval::default();

@@ -42,6 +42,17 @@ pub enum Error {
 }
 
 impl Error {
+    pub(super) fn image_file(error: std::io::Error) -> Error {
+        Error::Failed {
+            code: "image_file".into(),
+            message: error.to_string(),
+        }
+    }
+
+    pub(super) fn encode_request(error: serde_json::Error) -> Error {
+        Error::Invalid(format!("cannot encode the request: {error}"))
+    }
+
     pub(super) fn wrong_credential() -> Self {
         Self::Credential("the credential does not belong to this provider".into())
     }

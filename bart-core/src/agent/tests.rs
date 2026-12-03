@@ -324,7 +324,7 @@ async fn reviewer_requests_are_isolated_from_session_bytes_and_compaction() {
         session.interactive();
         let review_dir = dir.path().join("review");
         std::fs::create_dir_all(&review_dir).unwrap();
-        let (_, requests, _, _) = serve_catalog(&review_dir, vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], json!({"models": [{"slug":"codex-auto-review", "visibility":"hide"}]})).await;
+        let (_, requests, _, _) = serve_catalog(&review_dir, vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], json!({"data": [{"id":"codex-auto-review", "visibility":"hide"}]})).await;
         let reviewer = Provider::named("mock", &review_dir).unwrap();
         crate::provider::CustomUpdate::prepare(
             dir.path(),
@@ -3732,9 +3732,9 @@ async fn python_display_tracks_catalog_image_input_across_model_switches() {
     )
     .unwrap();
     let catalog = json!({
-        "models": [
-            { "slug": "text-only", "context_window": 100_000, "input_modalities": ["text"] },
-            { "slug": "vision", "context_window": 100_000, "input_modalities": ["text", "image"] }
+        "data": [
+            { "id": "text-only", "context_window": 100_000, "input_modalities": ["text"] },
+            { "id": "vision", "context_window": 100_000, "input_modalities": ["text", "image"] }
         ]
     });
     let call = |id| Reply::python(id, &json!({"code": "display('pixel.png')"}));

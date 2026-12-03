@@ -10,8 +10,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::time;
 
 use super::{
-    ERROR_BODY_TIMEOUT, Error, Protocol, Provider, Resolved, authorize, credential, gemini,
-    http_error, messages, refresh_command, responses,
+    ERROR_BODY_TIMEOUT, Error, Protocol, Provider, Resolved, authorize, chatgpt, credential,
+    gemini, http_error, messages, refresh_command,
 };
 use crate::auth::Store;
 
@@ -84,11 +84,6 @@ pub struct Model {
     pub max_output_tokens: Option<u64>,
 }
 
-#[cfg(not(test))]
-const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/latest";
-const CODEX_FALLBACK_VERSION: &str = "0.200.0";
-#[cfg(not(test))]
-static CODEX_VERSION: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 const MAX_MODELS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MODEL_PAGES: usize = 16;
 
@@ -209,42 +204,28 @@ async fn lookup<T>(
     }
 }
 
-#[cfg(test)]
-pub(super) async fn codex_version() -> &'static str {
-    CODEX_FALLBACK_VERSION
-}
-
-#[cfg(not(test))]
-pub(super) async fn codex_version() -> &'static str {
-    CODEX_VERSION
-        .get_or_init(|| async {
-            let latest = async {
-                let response = Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .ok()?
-                    .get(CODEX_RELEASES)
-                    .send()
-                    .await
-                    .ok()?;
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)?
-                    .to_str()
-                    .ok()?;
-                let version = location
-                    .rsplit_once("/tag/")?
-                    .1
-                    .trim_start_matches(|c: char| !c.is_ascii_digit());
-                (!version.is_empty() && version.split('.').all(|part| part.parse::<u64>().is_ok()))
-                    .then(|| version.to_owned())
-            };
-            latest
-                .await
-                .unwrap_or_else(|| CODEX_FALLBACK_VERSION.to_owned())
-        })
-        .await
+pub(super) fn service_tiers(values: &Value) -> Vec<super::ServiceTier> {
+    let mut tiers: Vec<super::ServiceTier> = Vec::new();
+    for value in values.as_array().into_iter().flatten() {
+        let Some(id) = value.get("id").unwrap_or(value).as_str() else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() || tiers.iter().any(|seen| seen.id == id) {
+            continue;
+        }
+        let description = value
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        tiers.push(super::ServiceTier {
+            id: id.to_owned(),
+            description,
+        });
+    }
+    tiers
 }
 
 async fn catalog(
@@ -252,14 +233,10 @@ async fn catalog(
     endpoint: super::HttpEndpoint<'_>,
     credential: Option<&Resolved>,
 ) -> Result<Vec<Model>, Error> {
+    if endpoint.codex() {
+        return chatgpt::catalog::list(client, endpoint, credential).await;
+    }
     let mut url = endpoint.url("/models");
-    let version = if endpoint.codex() {
-        let version = codex_version().await;
-        url.query_pairs_mut().append_pair("client_version", version);
-        Some(version)
-    } else {
-        None
-    };
     let paging = match endpoint.protocol() {
         super::HttpProtocol::Messages => Some(messages::PAGING),
         super::HttpProtocol::Gemini => Some(gemini::PAGING),
@@ -275,19 +252,15 @@ async fn catalog(
         if let (Some(cursor), Some(paging)) = (&cursor, paging) {
             page.query_pairs_mut().append_pair(paging.cursor, cursor);
         }
-        let list = model_page(client, endpoint, credential, page, version).await?;
+        let list = model_page(
+            authorize(client.get(page.clone()), &page, endpoint, credential)?,
+            credential,
+        )
+        .await?;
         let Page {
             models: listed,
             next,
         } = match endpoint.protocol() {
-            super::HttpProtocol::Responses | super::HttpProtocol::Chat
-                if list.get("models").is_some() && list.get("data").is_none() =>
-            {
-                Page {
-                    models: responses::codex_models(&list)?,
-                    next: None,
-                }
-            }
             super::HttpProtocol::Responses | super::HttpProtocol::Chat => Page {
                 models: data_models(&list)?,
                 next: None,
@@ -397,24 +370,17 @@ pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
             service_tiers: model
                 .service_tiers
                 .as_ref()
-                .map_or_else(Vec::new, responses::service_tiers),
+                .map_or_else(Vec::new, service_tiers),
             max_context_window: model.max_context_window,
             max_output_tokens: None,
         })
         .collect())
 }
 
-async fn model_page(
-    client: &Client,
-    endpoint: super::HttpEndpoint<'_>,
+pub(super) async fn model_page(
+    builder: reqwest::RequestBuilder,
     credential: Option<&Resolved>,
-    url: reqwest::Url,
-    version: Option<&str>,
 ) -> Result<Value, Error> {
-    let mut builder = authorize(client.get(url.clone()), &url, endpoint, credential)?;
-    if let Some(version) = version {
-        builder = builder.header("version", version);
-    }
     let deadline = time::Instant::now() + ERROR_BODY_TIMEOUT;
     let response = time::timeout_at(deadline, builder.send())
         .await
@@ -706,7 +672,7 @@ mod tests {
         assert_eq!(images(&anthropic, "a-text"), ImageInput::Unsupported);
         assert_eq!(images(&anthropic, "a-unknown"), ImageInput::Supported);
 
-        let codex = responses::codex_models(&serde_json::json!({
+        let codex = chatgpt::catalog::models(&serde_json::json!({
             "models": [
                 { "slug": "c-text", "input_modalities": ["text"] },
                 { "slug": "c-vision", "input_modalities": ["text", "image"] },

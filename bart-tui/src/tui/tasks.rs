@@ -175,7 +175,7 @@ pub(super) async fn opened((session, id): (Session, String)) -> Box<Opened> {
                 .map(|pastes| pastes.previews.clone())
                 .unwrap_or_default(),
         );
-        transcript.configure_tools(session.live(), session.preferences().effective.ui);
+        transcript.configure(session.live(), &session.preferences().effective);
         super::transcript::project(&mut transcript, &session, 120);
         transcript.resumed(session.journal());
         let mut recent_inputs: Vec<_> = session

@@ -20,7 +20,7 @@ fn verdict(risk: &str) -> Reply {
 }
 
 fn catalog() -> Value {
-    json!({"models": [{"slug": "reviewer"}]})
+    json!({"data": [{"id": "reviewer"}]})
 }
 
 fn approval(mode: Mode) -> Approval {

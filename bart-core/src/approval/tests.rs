@@ -16,7 +16,7 @@ fn route() -> crate::choice::Choice {
     }
 }
 fn catalog() -> Value {
-    json!({"models": [{"slug": "codex-auto-review", "visibility": "hide", "supported_reasoning_levels": [{"effort": "low"}]}]})
+    json!({"data": [{"id": "codex-auto-review", "visibility": "hide", "reasoning": {"supported_efforts": ["low"]}}]})
 }
 fn verdict(risk: &str, authorization: &str, outcome: &str) -> String {
     json!({"constraint_conflict": false, "risk_level": risk, "user_authorization": authorization, "outcome": outcome, "rationale": "bounded local operation"}).to_string()

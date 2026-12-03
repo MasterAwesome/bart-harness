@@ -256,7 +256,7 @@ impl Provider {
         };
         let web_search = http.codex()
             || match http.protocol() {
-                HttpProtocol::Responses => responses::openai_api(http.url),
+                HttpProtocol::Responses => at(http.url, "api.openai.com", "/v1"),
                 HttpProtocol::Chat => false,
                 HttpProtocol::Messages => at(http.url, "api.anthropic.com", "/v1"),
                 HttpProtocol::Gemini => {
@@ -400,6 +400,7 @@ struct Decoder {
 
 enum Events {
     Responses(responses::Stream),
+    Codex(chatgpt::Stream),
     Chat(chat::Stream),
     Messages(messages::Stream),
     Gemini(gemini::Stream),
@@ -433,6 +434,7 @@ impl Decoder {
             }
             let done = match &mut self.events {
                 Events::Responses(stream) => stream.event(&data, on_delta),
+                Events::Codex(stream) => stream.event(&data, on_delta),
                 Events::Chat(stream) => stream.event(&data, on_delta),
                 Events::Messages(stream) => stream.event(&data, on_delta),
                 Events::Gemini(stream) => stream.event(&data, on_delta),
