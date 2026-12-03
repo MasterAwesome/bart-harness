@@ -15,7 +15,6 @@ pub(super) use stream::{project, project_rewind};
 use tools::{Subject, diff_style, tools};
 
 use std::{
-    fmt::Write as _,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -731,7 +730,7 @@ impl Transcript {
             ..
         } = &kind
         {
-            let (mark, style, status) = match outcome {
+            let (mark, style, status): (_, _, String) = match outcome {
                 JobOutcome::Exit(0) => ("✓", Style::new().fg(theme().success), "finished".into()),
                 JobOutcome::Exit(code) => (
                     "✗",
@@ -748,21 +747,26 @@ impl Transcript {
                 }
                 JobOutcome::Unknown => ("?", muted(Style::new()), "ended · status unknown".into()),
             };
-            let mut status = format!("job {id} {status}");
-            let room = usize::from(width).saturating_sub(text::width(&status) + 5);
-            if room > 0 && !command.is_empty() {
-                let _ = write!(
-                    status,
-                    " · {}",
-                    clip_end(&command.replace('\n', " ⏎ "), room)
-                );
-            }
+            let name = format!("job[{id}]");
+            let room = usize::from(width).saturating_sub(5 + text::width(&name));
+            let status = clip_end(&status, room);
+            let room = room - text::width(&status);
+            let subject = if room > 3 && !command.is_empty() {
+                format!(" · {}", clip_end(&command.replace('\n', " ⏎ "), room - 3))
+            } else {
+                String::new()
+            };
+            let gap = room.saturating_sub(text::width(&subject)) + 2;
+            let quiet = muted(Style::new().italic());
             self.emit(
                 Kind::Notice,
                 vec![RenderRow::detail(
                     Line::from(vec![
                         Span::styled(format!("{mark} "), style),
-                        Span::raw(status),
+                        Span::styled(name, quiet.bold()),
+                        Span::styled(subject, quiet),
+                        Span::raw(" ".repeat(gap)),
+                        Span::styled(status, quiet),
                     ]),
                     sequence,
                 )],

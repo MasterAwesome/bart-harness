@@ -907,7 +907,7 @@ mod cell_click_and_hover {
             ("first", "first output"),
             ("second", "failure preview\nproblem"),
             ("Context compacted", "compaction body"),
-            ("job 1 finished", "job detail"),
+            ("job[1] · echo ok", "job detail"),
         ] {
             let term = paint(&mut app);
             let pos = locate(&term, token);
@@ -951,18 +951,18 @@ mod cell_click_and_hover {
 
         // Stationary pointer hover follows the row under the pointer when content appends.
         let term = paint(&mut app);
-        let job_pos = locate(&term, "job 1 finished");
+        let job_pos = locate(&term, "job[1] · echo ok");
         mouse(&mut app, MouseEventKind::Moved, job_pos);
         let term = paint(&mut app);
-        assert!(is_underlined(&term, "job 1 finished"));
+        assert!(is_underlined(&term, "job[1] · echo ok"));
         let filler = "row\n".repeat(12);
         app.update(Msg::Events(vec![
             UiEvent::Text(format!("```txt\n{filler}```")),
             UiEvent::Responded,
         ]));
         let term = paint(&mut app);
-        assert!(locate(&term, "job 1 finished").1 < job_pos.1);
-        assert!(!is_underlined(&term, "job 1 finished"));
+        assert!(locate(&term, "job[1] · echo ok").1 < job_pos.1);
+        assert!(!is_underlined(&term, "job[1] · echo ok"));
 
         // Oversized compaction replay summary evicted by bound_details does not panic.
         let oversized = "x".repeat(33 * 1024 * 1024);
