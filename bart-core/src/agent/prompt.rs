@@ -23,7 +23,7 @@ Before finishing, verify the actual final deliverable as it will be used—cover
 
 const AUTONOMOUS_GUIDANCE: &str = "If you're unsure about details, make your best judgment rather than asking the user—the user is not available to respond—and do not emit a final response without tool calls while required work remains unfinished.";
 
-const INTERACTIVE_GUIDANCE: &str = "If you're unsure about the user's intent, ask for clarification rather than making assumptions; once the goal is clear, do not emit a final response without tool calls while required work remains unfinished.";
+const INTERACTIVE_GUIDANCE: &str = "Format responses in GitHub-flavored Markdown; whenever you reference a resource whose URL you know, format it as a clickable Markdown link rather than bare shorthand. If you're unsure about the user's intent, ask for clarification rather than making assumptions; once the goal is clear, do not emit a final response without tool calls while required work remains unfinished.";
 
 const POLICY_TAIL: &str = r#"
 
