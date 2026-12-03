@@ -257,7 +257,7 @@ mod cell_click_and_hover {
         tui::{
             app::{Effect, Msg},
             input::ReadEvent,
-            tasks::{Copy, Task},
+            tasks::Task,
             transcript::MAX_DETAILS,
         },
     };
@@ -685,7 +685,7 @@ mod cell_click_and_hover {
             let effects = mouse(&mut app, MouseEventKind::Up(MouseButton::Left), end);
             assert!(effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Spawn(_, Task::Copy(Copy::Text { text, .. })) if text == value
+                Effect::Spawn(_, Task::Copy { text, .. }) if text == value
             )));
         }
 
@@ -800,7 +800,7 @@ mod cell_click_and_hover {
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
-                Effect::Spawn(_, Task::Copy(Copy::Text { text, .. })) if text == wanted
+                Effect::Spawn(_, Task::Copy { text, .. }) if text == wanted
             )),
             "expected viewer copy of {wanted:?}"
         );
@@ -898,7 +898,7 @@ mod cell_click_and_hover {
         assert!(app.surface.is_none());
         assert!(effects.iter().any(|effect| matches!(
             effect,
-            Effect::Spawn(_, Task::Copy(Copy::Text { text, .. })) if text == "first"
+            Effect::Spawn(_, Task::Copy { text, .. }) if text == "first"
         )));
 
         // Clicking opens the exact cell or notice directly.
@@ -945,7 +945,7 @@ mod cell_click_and_hover {
         assert!(
             !effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::Spawn(_, Task::Copy(_))))
+                .any(|effect| matches!(effect, Effect::Spawn(_, Task::Copy { .. })))
         );
 
         // Stationary pointer hover follows the row under the pointer when content appends.

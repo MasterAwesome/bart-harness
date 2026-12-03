@@ -170,12 +170,6 @@ impl App {
         }
     }
 
-    fn copy_conversation(&mut self) {
-        self.start_task(Task::Copy(Copy::Conversation(
-            self.transcript.copy_sources(),
-        )));
-    }
-
     fn global_key(&mut self, key: KeyEvent) -> bool {
         if !key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
@@ -183,9 +177,6 @@ impl App {
         if matches!(key.code, KeyCode::Char('c' | 'C'))
             && key.modifiers.contains(KeyModifiers::SHIFT)
         {
-            if self.surface.is_none() {
-                self.copy_conversation();
-            }
             return true;
         }
         match key.code {

@@ -6,13 +6,13 @@ pub(in crate::tui) struct Block {
 }
 
 pub(super) enum Kind {
-    User(Arc<Clean>),
+    User,
     Prose(u64),
     Reasoning,
     Tools(Vec<Call>),
     Diff,
     Notice,
-    Compaction(Arc<Clean>),
+    Compaction,
 }
 
 impl Block {
@@ -20,13 +20,6 @@ impl Block {
         Self {
             kind,
             rows: Arc::new(text.into().lines),
-        }
-    }
-
-    pub(super) fn source(&self) -> CopySource {
-        match &self.kind {
-            Kind::User(source) | Kind::Compaction(source) => CopySource::Text(source.clone()),
-            _ => CopySource::Rows(self.rows.clone()),
         }
     }
 
@@ -58,7 +51,6 @@ impl Block {
     }
     pub(super) fn bytes(&self) -> usize {
         let extra: usize = match &self.kind {
-            Kind::User(source) | Kind::Compaction(source) => source.len(),
             Kind::Tools(calls) => calls
                 .iter()
                 .map(|call| {
@@ -81,9 +73,4 @@ impl Block {
         };
         size_of::<Self>() + self.rows.iter().map(RenderRow::bytes).sum::<usize>() + extra
     }
-}
-
-pub(in crate::tui) enum CopySource {
-    Text(Arc<Clean>),
-    Rows(Arc<Vec<RenderRow>>),
 }

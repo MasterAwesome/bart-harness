@@ -45,7 +45,7 @@ impl Transcript {
             Entry::Compact(summary) => {
                 self.flush_text(&mut done);
                 let detail = self.compaction_note(summary);
-                done.push(self.compaction_block(summary, detail));
+                done.push(self.compaction_block(detail));
                 return done;
             }
             Entry::Message(message) => message,
@@ -109,7 +109,7 @@ impl Transcript {
             Message::Image(image) => {
                 if !matches!(
                     self.blocks.back().map(|entry| &entry.block.kind),
-                    Some(Kind::User(_))
+                    Some(Kind::User)
                 ) {
                     done.extend(self.apply(UiEvent::Image(image.path.clone()), width));
                 }
@@ -121,8 +121,7 @@ impl Transcript {
             Message::Skill(skill) => {
                 if let Some(
                     block @ Block {
-                        kind: Kind::User(_),
-                        ..
+                        kind: Kind::User, ..
                     },
                 ) = self.blocks.back_mut().map(|entry| &mut entry.block)
                 {
@@ -139,7 +138,7 @@ impl Transcript {
         }
         done
     }
-    pub(super) fn compaction_block(&mut self, summary: &str, detail: DetailSequence) -> Block {
+    pub(super) fn compaction_block(&mut self, detail: DetailSequence) -> Block {
         let text = self
             .spacing
             .render(
@@ -151,7 +150,7 @@ impl Transcript {
                 .into(),
             )
             .unwrap_or_default();
-        Block::new(Kind::Compaction(Arc::new(Clean::new(summary))), text)
+        Block::new(Kind::Compaction, text)
     }
 }
 

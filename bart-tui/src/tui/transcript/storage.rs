@@ -52,10 +52,4 @@ impl Transcript {
     pub(in crate::tui) fn tail(&self) -> &Arc<[RenderRow]> {
         &self.tail
     }
-    pub(in crate::tui) fn copy_sources(&self) -> Vec<CopySource> {
-        self.blocks
-            .iter()
-            .map(|entry| entry.block.source())
-            .collect()
-    }
 }

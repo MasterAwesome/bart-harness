@@ -1,5 +1,5 @@
 use super::session::Command;
-use super::tasks::{Copy, Kind, OpenFrom, Ticket};
+use super::tasks::{Kind, OpenFrom, Ticket};
 use super::viewer::Viewer;
 use super::{
     composer::Composer,
@@ -608,7 +608,7 @@ impl App {
     }
 
     fn copy_text(&mut self, text: String, what: String) {
-        self.start_task(Task::Copy(Copy::Text { text, what }));
+        self.start_task(Task::Copy { text, what });
     }
 
     fn start_task(&mut self, task: Task) {
@@ -758,9 +758,7 @@ mod tests {
         let copy = |app: &mut App, command, expected_text, expected_what| {
             let effects = submit(app, command);
             assert!(
-                matches!(effects.as_slice(), [Effect::Spawn(ticket, Task::Copy(
-                Copy::Text { text, what }
-            ))] if ticket.kind == Kind::Copy && text == expected_text && what == expected_what)
+                matches!(effects.as_slice(), [Effect::Spawn(ticket, Task::Copy { text, what })] if ticket.kind == Kind::Copy && text == expected_text && what == expected_what)
             );
             let Effect::Spawn(ticket, _) = effects[0] else {
                 unreachable!();
@@ -821,9 +819,7 @@ mod tests {
                 KeyCode::Char(code),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             )))));
-            assert!(
-                matches!(effects.as_slice(), [Effect::Spawn(ticket, Task::Copy(Copy::Conversation(_)))] if ticket.kind == Kind::Copy)
-            );
+            assert!(effects.is_empty() && app.quit_armed.is_none());
         }
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Char('c'),
@@ -832,7 +828,7 @@ mod tests {
         assert!(
             !effects
                 .iter()
-                .any(|effect| matches!(effect, Effect::Spawn(_, Task::Copy(_))))
+                .any(|effect| matches!(effect, Effect::Spawn(_, Task::Copy { .. })))
         );
         assert!(app.quit_armed.is_some());
         runtime.running.take().unwrap().driver.stop().await.unwrap();

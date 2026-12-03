@@ -9,8 +9,8 @@ mod stream;
 mod tools;
 
 pub(super) use answers::LookupError as AnswerLookupError;
+pub(super) use block::Block;
 use block::Kind;
-pub(super) use block::{Block, CopySource};
 pub(super) use stream::{project, project_rewind};
 use tools::{Subject, diff_style, tools};
 
@@ -225,12 +225,12 @@ impl Spacing {
         );
         let mut lines = Vec::new();
         for line in text.lines {
-            if !matches!(kind, Kind::User(_)) && line.is_blank() {
+            if !matches!(kind, Kind::User) && line.is_blank() {
                 self.blank = true;
                 continue;
             }
             let distinct = self.last != Some(element)
-                || matches!(kind, Kind::User(_) | Kind::Notice) && lines.is_empty();
+                || matches!(kind, Kind::User | Kind::Notice) && lines.is_empty();
             if self.last.is_some() && (distinct || self.blank) {
                 lines.push(RenderRow::literal(
                     Line::default().style(Style::new().bg(Color::Reset)),
@@ -358,7 +358,7 @@ impl Transcript {
                 muted(Style::new()),
             )));
         }
-        let kind = Kind::User(Arc::new(text));
+        let kind = Kind::User;
         let rows = self.spacing.render(&kind, rendered).expect("user rows");
         Block::new(kind, rows)
     }
@@ -455,7 +455,7 @@ impl Transcript {
                     existing.unwrap_or_else(|| self.compaction_note(&summary))
                 });
                 self.flush_text(&mut done);
-                done.push(self.compaction_block(&summary, detail));
+                done.push(self.compaction_block(detail));
             }
             UiEvent::Reasoning(delta) => self.stream_reasoning(&delta, &mut done),
             UiEvent::Text(delta) => self.stream_text(&delta, &mut done),

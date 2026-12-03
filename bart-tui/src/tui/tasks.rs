@@ -215,51 +215,13 @@ pub(super) struct Opening {
     pub(super) preferences: Current,
     pub(super) from: OpenFrom,
 }
-pub(super) enum Copy {
-    Text { text: String, what: String },
-    Conversation(Vec<super::transcript::CopySource>),
-}
-
-impl Copy {
-    async fn run(self) -> TaskResult {
-        let (text, what) = match self {
-            Self::Text { text, what } => (text, what),
-            Self::Conversation(sources) => {
-                match tokio::task::spawn_blocking(move || conversation_text(&sources)).await {
-                    Ok(text) => (
-                        text,
-                        "the retained conversation (older content may be omitted)".into(),
-                    ),
-                    Err(error) => return TaskResult::Failed(error.to_string()),
-                }
-            }
-        };
-        if clipboard::copy_native(&text).await {
-            TaskResult::Copied(what)
-        } else {
-            TaskResult::CopyToTerminal { text, what }
-        }
-    }
-}
-
-fn conversation_text(sources: &[super::transcript::CopySource]) -> String {
-    sources
-        .iter()
-        .flat_map(|source| match source {
-            super::transcript::CopySource::Text(text) => vec![text.to_string()],
-            super::transcript::CopySource::Rows(rows) => rows
-                .iter()
-                .map(super::markdown::RenderRow::source)
-                .collect(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(super) enum Task {
     SignIn,
     FinishLogin(CatalogLoader, crate::auth::chatgpt::BrowserLogin),
-    Copy(Copy),
+    Copy {
+        text: String,
+        what: String,
+    },
     Remember(PathBuf, Settings),
     Close {
         ticket: Ticket,
@@ -322,7 +284,7 @@ fn resumed_session(
 impl Task {
     pub(super) fn kind(&self) -> Kind {
         match self {
-            Self::Copy(..) => Kind::Copy,
+            Self::Copy { .. } => Kind::Copy,
             Self::Remember(..) => Kind::Remember,
             Self::Close { ticket, .. } => ticket.kind,
             Self::Catalog { .. } | Self::SignIn | Self::FinishLogin(..) => Kind::Catalog,
@@ -357,7 +319,13 @@ impl Task {
                 };
                 TaskResult::SignedIn(result)
             }
-            Self::Copy(copy) => copy.run().await,
+            Self::Copy { text, what } => {
+                if clipboard::copy_native(&text).await {
+                    TaskResult::Copied(what)
+                } else {
+                    TaskResult::CopyToTerminal { text, what }
+                }
+            }
             Self::Remember(state, settings) => {
                 TaskResult::Remembered(super::remember(&state, &settings).await)
             }
@@ -662,24 +630,6 @@ impl Tasks {
 mod tests {
     use super::*;
     use crate::agent::Event;
-
-    #[test]
-    fn copy_conversation_formats_tables_and_keeps_code_indent() {
-        let mut transcript = super::super::transcript::Transcript::default();
-        let message = transcript.user("Show an example.", &[], false);
-        transcript.append([message], None);
-        let blocks = transcript.apply(super::super::session::UiEvent::Text(
-            "> Example\n\n| Name | Value |\n| :--- | ---: |\n| a \\| b | 2 |\n\n```text\n    one two three    \n      four\n```".into(),
-        ), 18);
-        transcript.append(blocks, None);
-        let blocks = transcript.end(None, 18);
-        transcript.append(blocks, None);
-        let text = conversation_text(&transcript.copy_sources());
-        assert_eq!(
-            text,
-            "Show an example.\n\nExample\n\n| Name | Value |\n| :--- | ---: |\n| a \\| b | 2 |\n\n    one two three    \n      four"
-        );
-    }
 
     #[tokio::test]
     async fn close_reports_record_io_errors() {
