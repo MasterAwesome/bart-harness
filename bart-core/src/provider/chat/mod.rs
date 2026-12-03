@@ -197,6 +197,23 @@ struct ChoiceDelta {
     annotations: Option<Vec<Value>>,
 }
 
+impl ChoiceDelta {
+    fn is_empty(&self) -> bool {
+        [
+            &self.content,
+            &self.refusal,
+            &self.reasoning,
+            &self.reasoning_content,
+        ]
+        .into_iter()
+        .all(|text| text.as_deref().is_none_or(str::is_empty))
+            && self.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && self.reasoning_details.as_ref().is_none_or(Vec::is_empty)
+            && self.annotations.as_ref().is_none_or(Vec::is_empty)
+            && self.function_call.is_none()
+    }
+}
+
 #[derive(Deserialize)]
 struct CallFragment {
     index: u64,
@@ -367,7 +384,13 @@ impl Stream {
                 "expected exactly one chat choice with index 0".into(),
             ));
         }
-        if self.finish.is_some() {
+        if let Some(finish) = self.finish {
+            if chunk.usage.is_some()
+                && choice.finish_reason.is_none_or(|reason| reason == finish)
+                && choice.delta.is_empty()
+            {
+                return Ok(None);
+            }
             return Err(Error::Invalid(
                 "chat choice arrived after its finish reason".into(),
             ));

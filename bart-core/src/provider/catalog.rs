@@ -281,7 +281,7 @@ async fn catalog(
             next,
         } = match endpoint.protocol() {
             super::HttpProtocol::Responses | super::HttpProtocol::Chat
-                if list.get("models").is_some() =>
+                if list.get("models").is_some() && list.get("data").is_none() =>
             {
                 Page {
                     models: responses::codex_models(&list)?,
@@ -337,6 +337,8 @@ struct ListedModel {
     max_context_window: Option<u64>,
     input_modalities: Option<Value>,
     architecture: Option<Value>,
+    meta: Option<Value>,
+    reasoning: Option<Value>,
     #[serde(default)]
     visibility: Value,
 }
@@ -359,8 +361,20 @@ pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
             id: model.id,
             visibility: Visibility::parse(&model.visibility),
             name: model.name.or(model.display_name),
-            efforts: Vec::new(),
-            default_effort: None,
+            efforts: model
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| reasoning["supported_efforts"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            default_effort: model
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| reasoning["default_effort"].as_str())
+                .map(str::to_owned),
             summaries: None,
             verbosity: None,
             images: model
@@ -378,7 +392,8 @@ pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
             context_window: model
                 .context_length
                 .or(model.context_window)
-                .or(model.max_input_tokens),
+                .or(model.max_input_tokens)
+                .or_else(|| model.meta.as_ref()?.get("n_ctx")?.as_u64()),
             service_tiers: model
                 .service_tiers
                 .as_ref()
