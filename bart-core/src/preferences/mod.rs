@@ -12,30 +12,19 @@ pub enum Ui {
     ToolsOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningText {
+    #[default]
+    Inline,
     Details,
-    #[serde(untagged)]
-    Enabled(bool),
+    Off,
 }
 
 impl ReasoningText {
     #[must_use]
     pub fn enabled(self) -> bool {
-        self != Self::Enabled(false)
-    }
-}
-
-impl Default for ReasoningText {
-    fn default() -> Self {
-        Self::Enabled(true)
-    }
-}
-
-impl From<bool> for ReasoningText {
-    fn from(enabled: bool) -> Self {
-        Self::Enabled(enabled)
+        self != Self::Off
     }
 }
 
@@ -127,7 +116,7 @@ impl Default for Preferences {
             permissions: Permissions::default(),
             service_tier: None,
             wait_for_reset: true,
-            reasoning_summaries: ReasoningText::Enabled(true),
+            reasoning_summaries: ReasoningText::Inline,
             diffs: true,
             python: Python::System,
             ui: Ui::Cells,

@@ -240,6 +240,7 @@ impl App {
                 }
                 ConfirmOutcome::Configure => {
                     self.interrupt(false);
+                    self.load_context();
                     self.set_picker(Some(Picker::interpreter(
                         self.info.preferences.effective.clone(),
                         self.info.mcp_retry.clone(),

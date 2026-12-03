@@ -298,10 +298,10 @@ impl Transcript {
     pub(super) fn set_display(
         &mut self,
         ui: crate::preferences::Ui,
-        reasoning: impl Into<crate::preferences::ReasoningText>,
+        reasoning: crate::preferences::ReasoningText,
     ) {
         self.ui = ui;
-        self.reasoning_mode = reasoning.into();
+        self.reasoning_mode = reasoning;
     }
 
     pub(super) fn with_pastes(previews: super::paste::Previews) -> Self {
@@ -905,7 +905,7 @@ impl Transcript {
             self.flush_text(done);
         }
         self.project_reasoning(delta);
-        if self.reasoning_mode == crate::preferences::ReasoningText::Enabled(true) {
+        if self.reasoning_mode == crate::preferences::ReasoningText::Inline {
             self.reasoning.append(delta);
         }
     }

@@ -552,12 +552,15 @@ impl SettingsPicker {
             }
             REASONING => Some(Change::ReasoningSummaries(
                 match (self.preferences.reasoning_summaries, backwards) {
-                    (ReasoningText::Enabled(true), false)
-                    | (ReasoningText::Enabled(false), true) => ReasoningText::Details,
-                    (ReasoningText::Details, false) | (ReasoningText::Enabled(true), true) => {
-                        ReasoningText::Enabled(false)
+                    (ReasoningText::Inline, false) | (ReasoningText::Off, true) => {
+                        ReasoningText::Details
                     }
-                    _ => ReasoningText::Enabled(true),
+                    (ReasoningText::Details, false) | (ReasoningText::Inline, true) => {
+                        ReasoningText::Off
+                    }
+                    (ReasoningText::Off, false) | (ReasoningText::Details, true) => {
+                        ReasoningText::Inline
+                    }
                 },
             )),
             "Tool view" => Some(Change::Ui(match self.preferences.ui {
@@ -908,9 +911,9 @@ fn ui_rows(preferences: &Preferences) -> Vec<Row> {
     ];
     let mut reasoning = row(REASONING, "", true);
     reasoning.options = [
-        ("inline", ReasoningText::Enabled(true)),
+        ("inline", ReasoningText::Inline),
         ("details only", ReasoningText::Details),
-        ("off", ReasoningText::Enabled(false)),
+        ("off", ReasoningText::Off),
     ]
     .map(|(name, mode)| {
         (
@@ -1222,8 +1225,8 @@ mod tests {
         picker.menu.select_key(REASONING);
         for mode in [
             ReasoningText::Details,
-            ReasoningText::Enabled(false),
-            ReasoningText::Enabled(true),
+            ReasoningText::Off,
+            ReasoningText::Inline,
         ] {
             let choice = picker.key(key(KeyCode::Right), None);
             assert_eq!(choice, Choice::Prefer(Change::ReasoningSummaries(mode)));

@@ -1020,7 +1020,10 @@ mod tests {
 
         // Resizing a completed tool cell cancels its width-dependent selection instead of copying padding.
         let mut transcript = Transcript::default();
-        transcript.set_display(crate::preferences::Ui::Cells, true);
+        transcript.set_display(
+            crate::preferences::Ui::Cells,
+            crate::preferences::ReasoningText::Inline,
+        );
         let blocks = transcript.apply(
             UiEvent::ToolStarted {
                 id: "t1".into(),

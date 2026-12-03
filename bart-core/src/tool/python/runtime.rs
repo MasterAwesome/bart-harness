@@ -83,7 +83,7 @@ async fn probe(context: &Context, interpreter: &std::ffi::OsStr) -> Result<Probe
     let mut command = confined("/bin/sh", context)?;
     command.args(["-c", r#"exec "$@""#, "bart-probe"]).arg(interpreter)
         .args(["-I", "-c", "import sys\nif sys.version_info < (3, 10):\n print(sys.version.split()[0]); sys.exit(43)\nimport json, pathlib, threading\nsys.exit(42)"])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = Owner::spawn(&mut command)
         .await
         .map_err(|e| e.to_string())?;
