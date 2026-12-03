@@ -400,8 +400,6 @@ mod cell_click_and_hover {
                 assert!(frame.contains("2 matches /Needle"));
             }
 
-            // Enter transitions to modal Find Navigation — n/N/Enter/Shift+Enter/arrows step
-            // matches without touching the preserved composer draft!
             press(&mut app, KeyCode::Enter);
             let frame = painted(&mut app);
             assert!(frame.contains("find /Needle [2/2]"));
@@ -413,13 +411,11 @@ mod cell_click_and_hover {
             paste(&mut app, "ignored paste");
             assert_eq!(app.drafts.composer.text(), "unfinished draft");
 
-            // Ctrl+C exits Find Mode without erasing the preserved composer draft.
             key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
             assert!(!app.scrollback.search().in_mode());
             assert_eq!(app.drafts.composer.text(), "unfinished draft");
             app.quit_armed = None;
 
-            // Re-enter Find Mode and verify a stale post-resize click does not exit Find Mode.
             open(&mut app);
             paste(&mut app, "Needle");
             press(&mut app, KeyCode::Enter);
@@ -439,7 +435,6 @@ mod cell_click_and_hover {
             assert!(app.scrollback.search().in_mode());
             assert!(!app.drafts.composer.selecting());
 
-            // Clicking inside the painted composer exits Find Mode back to editing the draft.
             let term = paint(&mut app);
             let draft_pos = locate(&term, "unfinished");
             mouse(&mut app, MouseEventKind::Down(MouseButton::Left), draft_pos);
@@ -885,19 +880,16 @@ mod cell_click_and_hover {
         assert!(!is_underlined(&term, "first"));
         let first_pos = locate(&term, "first");
 
-        // Hover underlines the hovered cell only.
         mouse(&mut app, MouseEventKind::Moved, first_pos);
         let term = paint(&mut app);
         assert!(is_underlined(&term, "first"));
         assert!(!is_underlined(&term, "second"));
 
-        // Moving outside conversation clears hover underline.
         let outside = (0, app.geometry.conversation.bottom());
         mouse(&mut app, MouseEventKind::Moved, outside);
         let term = paint(&mut app);
         assert!(!is_underlined(&term, "first"));
 
-        // Dragging text on a cell row copies without opening the viewer.
         let drag_end = (first_pos.0 + 4, first_pos.1);
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), first_pos);
         mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), drag_end);
@@ -908,7 +900,6 @@ mod cell_click_and_hover {
             Effect::Spawn(_, Task::Copy { text, .. }) if text == "first"
         )));
 
-        // Clicking opens the exact cell or notice directly.
         for (token, expected) in [
             ("first", "first output"),
             ("second", "failure preview\nproblem"),
@@ -922,11 +913,9 @@ mod cell_click_and_hover {
             assert_viewer_output(&mut app, expected);
         }
 
-        // Ctrl+O keeps its standard behavior (opens latest detail, not failed cell).
         key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert_viewer_output(&mut app, "job detail");
 
-        // Evicted detail shows status instead of panicking or opening wrong item.
         for _ in 0..MAX_DETAILS {
             app.transcript.note("filler", "filler");
         }
@@ -937,7 +926,6 @@ mod cell_click_and_hover {
         assert!(app.surface.is_none());
         assert_eq!(app.status.text(), Some("detail is no longer retained"));
 
-        // Drag updates against stale geometry after resize are ignored so they cannot pull in a resized tool row.
         app.update(Msg::Events(vec![
             UiEvent::Text("Before".into()),
             UiEvent::Responded,
@@ -955,7 +943,6 @@ mod cell_click_and_hover {
                 .any(|effect| matches!(effect, Effect::Spawn(_, Task::Copy { .. })))
         );
 
-        // Stationary pointer hover follows the row under the pointer when content appends.
         let term = paint(&mut app);
         let job_pos = locate(&term, "job[1] · echo ok");
         mouse(&mut app, MouseEventKind::Moved, job_pos);

@@ -138,7 +138,6 @@ pub enum Event<'a> {
     Refused,
     Accounting(Accounting),
     Notification(&'a Notification),
-    /// The initial input has been added to the journal. Steers use `Steered`.
     InputAccepted(&'a Input),
     Steered(&'a Input),
     InputRejected(&'a Input),

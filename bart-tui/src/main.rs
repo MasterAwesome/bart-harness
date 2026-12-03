@@ -445,7 +445,6 @@ fn state_dir() -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
-// A remembered provider may have been removed from configuration; only an explicit one is an error.
 fn chosen(
     provider: Option<String>,
     explicit: bool,

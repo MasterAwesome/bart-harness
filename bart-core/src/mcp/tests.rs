@@ -130,8 +130,6 @@ async fn mcp_get_closes_registry_on_success_and_failure_without_hiding_listing_e
     file.try_lock().unwrap();
     drop(file);
 
-    // On listing failure (unknown server name), get_tools still closes the running
-    // registry and preserves the original listing error.
     let lock_fail = dir.path().join("exclusive-fail");
     let mcp = registry(dir.path(), &json!({"FIXTURE_LOCK": lock_fail}));
     mcp.describe("fx", "echo").await.unwrap();

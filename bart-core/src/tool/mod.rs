@@ -394,7 +394,6 @@ pub struct Output {
     pub activities: Activities,
 }
 
-// Add all notes before applying the output size limit.
 pub async fn deliver(
     output: &mut Output,
     context: &Context,

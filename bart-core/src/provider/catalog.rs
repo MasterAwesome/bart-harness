@@ -89,7 +89,6 @@ const MAX_MODEL_PAGES: usize = 16;
 
 static CATALOGS: LazyLock<Mutex<HashMap<String, Arc<Entry>>>> = LazyLock::new(Mutex::default);
 
-// Models load once under this entry's lock. A failed or cancelled load leaves it empty.
 struct Entry {
     provider: Provider,
     owner: Owner,

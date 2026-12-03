@@ -172,7 +172,6 @@ pub(super) fn command(
     Ok(command)
 }
 
-// `.git`, plus the git directories a gitfile (worktrees, --separate-git-dir) points to inside the project.
 fn git_metadata(cwd: &Path) -> Result<Vec<PathBuf>, String> {
     let git = cwd.join(".git");
     let Ok(kind) = git.symlink_metadata() else {
@@ -389,7 +388,6 @@ fn jail_environment(home: &Path, toolchains: &[PathBuf], tools: &Tools) -> Vec<O
     arguments
 }
 
-/// Propagate the host git author/committer identity into the clean jail environment.
 fn git_identity(git: &Path) -> &'static [(&'static str, OsString)] {
     static IDENTITY: OnceLock<Vec<(&str, OsString)>> = OnceLock::new();
     IDENTITY.get_or_init(|| {

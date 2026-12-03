@@ -1013,12 +1013,10 @@ mod tests {
         let blocks = transcript.apply(UiEvent::Text("**".into()), 40);
         transcript.append(blocks, None);
         assert_eq!(scrollback.selected_text(&mut transcript), None);
-        // Repeating the drag at the same unpainted coordinates still rejects the stale tail.
         scrollback.select(row, col, false);
         scrollback.select(row, col + 4, true);
         assert_eq!(scrollback.selected_text(&mut transcript), None);
 
-        // Resizing a completed tool cell cancels its width-dependent selection instead of copying padding.
         let mut transcript = Transcript::default();
         transcript.set_display(
             crate::preferences::Ui::Cells,

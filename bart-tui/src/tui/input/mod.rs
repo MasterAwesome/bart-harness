@@ -198,7 +198,6 @@ impl InputReader {
         tokio::select! {
             biased;
             _ = termination => {
-                // Delivered once; the shutdown it starts must not be restarted.
                 self.terminations = None;
                 Ok(ReadEvent::Terminate)
             }

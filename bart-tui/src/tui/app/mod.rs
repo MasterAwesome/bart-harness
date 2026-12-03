@@ -942,7 +942,6 @@ mod tests {
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
 
-        // Up can recall the first send while the driver is still prewarming.
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Up,
             KeyModifiers::NONE,
@@ -1763,7 +1762,6 @@ mod tests {
             .await;
             let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
 
-            // Complete two turns (and auto-rename after turn 1) so we have a message to rewind.
             for (prompt, expected) in [("first-kept", "reply-1"), ("second-removed", "reply-2")] {
                 app.insert(prompt);
                 app.prepare_or_commit(Delivery::Send);
@@ -1799,8 +1797,6 @@ mod tests {
                 }
             }
 
-            // Queue Command::Rewind(2) (removes "second-removed" and "reply-2") and
-            // immediately submit a new prompt so both are pending together in idle().
             run_runtime_effects(
                 &mut app,
                 &mut runtime,
@@ -1852,7 +1848,6 @@ mod tests {
             std::fs::create_dir_all(&config).unwrap();
             std::fs::create_dir_all(&project).unwrap();
 
-            // Hold the old HTTP MCP worker open so close() times out.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let held_url = format!("http://{}/mcp", listener.local_addr().unwrap());
             let old_config = crate::mcp::Config::parse(
@@ -1895,7 +1890,6 @@ mod tests {
             let mut body = vec![0; length];
             socket.read_exact(&mut body).await.unwrap();
 
-            // Configure mcp.json with a healthy stdio replacement that records startup.
             let marker = dir.path().join("replacement-started");
             let fixture = include_str!("../../../../bart-core/src/mcp/fixtures/server.py");
             let script = format!(
@@ -2009,7 +2003,6 @@ mod tests {
                 }
             };
 
-            // Open /settings and apply the confinement change through SettingsPicker.
             open_settings(&mut app, &mut runtime);
             for event in [Event::Paste("Sandbox".into()), Event::Key(key(KeyCode::Enter))] {
                 let effects = app.update(Msg::Input(ReadEvent::Terminal(event)));
@@ -2031,7 +2024,6 @@ mod tests {
             let effects = std::mem::take(&mut app.effects);
             run_runtime_effects(&mut app, &mut runtime, effects);
 
-            // Attempt 1: shutdown times out -> warning and explicit retry row appear.
             assert!(!wait_preferred(&mut app, &mut runtime).await);
             let warning = app.status.text().expect("expected shutdown warning");
             assert!(warning.contains("shutdown unconfirmed"), "{warning}");
@@ -2052,7 +2044,6 @@ mod tests {
             };
             assert_eq!(picker.menu().selected_key(), Some("MCP restart"));
 
-            // Dismiss /settings, do intervening Python + background-job work, then reopen /settings.
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
                 KeyCode::Esc,
             )))));
@@ -2120,7 +2111,6 @@ mod tests {
             };
             assert_eq!(picker.menu().selected_key(), Some("MCP restart"));
 
-            // Release the held worker and invoke retry directly with Enter.
             drop(socket);
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
                 KeyCode::Enter,
@@ -2140,7 +2130,6 @@ mod tests {
             };
             assert_ne!(picker.menu().selected_key(), Some("MCP restart"));
 
-            // Intervening Python state and running background job must survive MCP-only retry.
             assert_eq!(
                 app.session.as_ref().unwrap().jobs.running_count(),
                 1,
@@ -2166,8 +2155,6 @@ mod tests {
             assert!(tools.contains("echo"), "{tools}");
             assert!(marker.exists());
 
-            // Close /settings and confirm the live interpreter still holds the binding,
-            // sees the running job, and reaches the replacement MCP server.
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
                 KeyCode::Esc,
             )))));

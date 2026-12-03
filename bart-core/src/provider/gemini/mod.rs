@@ -598,7 +598,6 @@ pub(super) fn collect_search(parts: &[Part], search: &mut super::search::SearchR
         .filter_map(|part| part.replay.as_deref()?.get("groundingMetadata"))
         .filter_map(|metadata| Grounding::deserialize(metadata).ok())
         .collect();
-    // Support indices refer to the chunks of their own metadata block.
     for metadata in &grounding {
         for support in &metadata.grounding_supports {
             let claim = support.segment.as_ref().map_or("", |segment| &segment.text);

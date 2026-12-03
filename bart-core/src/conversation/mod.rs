@@ -183,7 +183,6 @@ impl Selected {
     }
 }
 
-// Each saved selection covers only the history present when it was compacted.
 // A later summary must never survive a rewind into the turns it summarizes.
 struct SavedSelection {
     through: usize,

@@ -144,7 +144,6 @@ fn service_tier_is_limited_to_codex_catalog() {
     );
 }
 
-/// Serves Responses over WebSocket. Emits `response.metadata` turn state on each response.
 async fn serve() -> (String, Frames) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -662,15 +661,12 @@ async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode()
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        // First connection: send an unsolicited Ping coalesced right behind the 101 response,
-        // then close after receiving the request, and verify the client flushes a Close reply.
         let (mut tcp, _) = listener.accept().await.unwrap();
         let accept = read_ws_handshake_key(&mut tcp).await;
         let mut coalesced = format!(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )
         .into_bytes();
-        // Server-to-client unmasked text frame containing a response.created event.
         let payload = json!({
             "type": "response.created",
             "response": {"id": "resp-coalesced"}
@@ -793,7 +789,6 @@ async fn idle_close_is_acknowledged_before_discarding_socket() {
 #[tokio::test(start_paused = true)]
 async fn handoff_does_not_wait_for_a_blocked_heartbeat() {
     let (parked, mut peer) = parked_socket(1).await;
-    // One byte of capacity cannot hold a complete client Ping.
     assert_eq!(peer.read_u8().await.unwrap(), 0x89);
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(1), parked.take())

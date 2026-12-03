@@ -3610,7 +3610,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&project).unwrap();
 
-    // Start an HTTP MCP server whose handshake POST stays open so close() times out.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let held_url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let old_config =
@@ -3625,7 +3624,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
         &store,
     );
 
-    // Wait until the held startup POST arrives before attempting reconfinement.
     let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
@@ -3645,7 +3643,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
 
-    // Configure mcp.json with a healthy stdio replacement that records when it starts.
     let marker = dir.path().join("replacement-started");
     let fixture = include_str!("../mcp/fixtures/server.py");
     let script = format!(
@@ -3688,7 +3685,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
         None,
     );
 
-    // Attempt 1: old HTTP worker is held open -> close times out, no replacement starts.
     let (_, warning) = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
         .await
@@ -3709,7 +3705,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
         Confinement::Unrestricted
     );
 
-    // Release the held worker and retry the exact same setting.
     drop(socket);
     let (_, warning) = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
@@ -3735,7 +3730,6 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
     assert!(tools.contains("echo"), "{tools}");
     assert!(marker.exists());
 
-    // Once recovered, repeating the same setting must not needlessly replace MCP again.
     let (_, warning) = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
         .await

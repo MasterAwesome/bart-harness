@@ -263,7 +263,6 @@ impl Drop for ServerIo {
         {
             handle.spawn_blocking(move || drop(child));
         }
-        // Without an entered runtime the field drops synchronously.
     }
 }
 
@@ -1139,7 +1138,6 @@ fn secrets(name: &str, server: Option<&config::Server>, store: &Store) -> Vec<St
         .collect()
 }
 
-// Redacting very short values would hide unrelated text.
 const MIN_URL_SECRET_CHARS: usize = 4;
 
 fn url_secrets(url: &str) -> Vec<String> {

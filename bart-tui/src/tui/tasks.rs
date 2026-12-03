@@ -897,7 +897,6 @@ mod tests {
                     from: if existing {
                         OpenFrom::Resume(Box::new(sessions.resume(&id).unwrap()))
                     } else if stage < 2 {
-                        // Quit must not apply deletion from a replacement it never attached.
                         OpenFrom::DeleteCurrent(id.clone())
                     } else {
                         OpenFrom::New

@@ -192,8 +192,6 @@ async fn held_handshake(close: bool) {
                 if close {
                     drop(socket);
                 } else {
-                    // Both retries see the same unsettled owner. Once it exits,
-                    // only one may install its replacement under that permission.
                     let (first, second, ()) = tokio::join!(biased;
                         registry.apply("fx", &replacement),
                         registry.apply("fx", &replacement),

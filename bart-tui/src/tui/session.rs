@@ -428,7 +428,6 @@ async fn drive_session(
                     Work::Rename(name) => {
                         let result = session.rename(name.as_deref(), &mut report).await;
                         rename_failed = result.is_err();
-                        // A failed automatic name leaves the session unnamed without a message.
                         if let (Some(_), Err(error)) = (&name, result) {
                             report.pending.push(UiEvent::Renamed(Err(error)));
                         }
@@ -731,7 +730,6 @@ mod tests {
             let (commands, receiver) = mpsc::channel(4);
             let state = dir.path().join("state.json");
             let task = tokio::spawn(async move {
-                // Start with a cold route so input is held during the catalog lookup.
                 drive_session(&mut session, receiver, sender, state).await;
                 session.journal().user_messages()
             });

@@ -709,7 +709,6 @@ fn inner_grid_table_renders_column_pipes_and_row_dividers_without_outer_frame() 
             .any(|line| line.starts_with(['┌', '│', '├', '└', '╭', '╰']))
     );
 
-    // Dragging through the trailing header rule includes the header row; starting on it excludes it.
     let with_above = format!("Above\n\n{source}");
     let rows = render_detail(&with_above, 60);
     let range = (hit(&rows, "Above", false), hit(&rows, "────┼", true));
@@ -723,7 +722,6 @@ fn inner_grid_table_renders_column_pipes_and_row_dividers_without_outer_frame() 
         Some("| api | Validates JWT tokens and keys | 12 |")
     );
 
-    // Dragging from row 1 onto the inter-row divider stops at row 1 without pulling in row 2.
     let body_rule_row = rows
         .iter()
         .rposition(|row| row.line().to_string().contains('┼'))
@@ -738,7 +736,6 @@ fn inner_grid_table_renders_column_pipes_and_row_dividers_without_outer_frame() 
         Some("| job | Retries webhook deliveries | 48 |")
     );
 
-    // 20 1-char columns fit at width 80 (20 + 19*3 = 77 <= 80) without stacking.
     let cols = 20;
     let hdr = format!("|{}", " x |".repeat(cols));
     let sep = format!("|{}", " - |".repeat(cols));
@@ -755,7 +752,6 @@ fn inner_grid_table_renders_column_pipes_and_row_dividers_without_outer_frame() 
     assert_eq!(overwide.len(), 6);
     assert!(overwide.iter().any(|line| line.starts_with('─')));
 
-    // An open streaming table after a closed fence and footnote ref keeps consistent widths.
     let start = "```txt\nhi\n```\n\nSee [^ref]\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
     let mut stream = Stream::default();
     stream.append(start);

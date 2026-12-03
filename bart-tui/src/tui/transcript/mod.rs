@@ -89,7 +89,6 @@ struct Call {
     activities: Option<crate::tool::Activities>,
 }
 
-// IDs keep increasing even when old details are removed. They aren't list indexes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DetailSequence(usize);
 

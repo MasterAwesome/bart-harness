@@ -471,7 +471,7 @@ async fn unconfirmed_mcp_cleanup_fails_headless_without_hiding_an_earlier_error(
         let mut method = [0; 5];
         socket.read_exact(&mut method).await.unwrap();
         assert_eq!(&method, b"POST ");
-        drop(child.stdin.take()); // normal JSON EOF, or an empty stdin prompt
+        drop(child.stdin.take());
         let output = child.wait_with_output().await.unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{error}");
