@@ -20,6 +20,7 @@ pub struct Route {
     pub provider: Provider,
     pub model: String,
     pub effort: Option<String>,
+    pub summaries: bool,
     pub(crate) diagnostics: Option<std::sync::Arc<crate::diagnostics::Log>>,
 }
 
@@ -99,7 +100,7 @@ async fn search_with(
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             reasoning_effort: route.effort.as_deref(),
-            summaries: true,
+            summaries: route.summaries,
             verbosity: None,
             max_output_tokens,
             cache: None,

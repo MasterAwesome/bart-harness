@@ -12,6 +12,33 @@ pub enum Ui {
     ToolsOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningText {
+    Details,
+    #[serde(untagged)]
+    Enabled(bool),
+}
+
+impl ReasoningText {
+    #[must_use]
+    pub fn enabled(self) -> bool {
+        self != Self::Enabled(false)
+    }
+}
+
+impl Default for ReasoningText {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+impl From<bool> for ReasoningText {
+    fn from(enabled: bool) -> Self {
+        Self::Enabled(enabled)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputMode {
@@ -40,7 +67,7 @@ pub struct Preferences {
     #[serde(skip)]
     pub service_tier: Option<String>,
     pub wait_for_reset: bool,
-    pub reasoning_summaries: bool,
+    pub reasoning_summaries: ReasoningText,
     pub diffs: bool,
     pub python: Python,
     pub ui: Ui,
@@ -100,7 +127,7 @@ impl Default for Preferences {
             permissions: Permissions::default(),
             service_tier: None,
             wait_for_reset: true,
-            reasoning_summaries: true,
+            reasoning_summaries: ReasoningText::Enabled(true),
             diffs: true,
             python: Python::System,
             ui: Ui::Cells,
@@ -239,7 +266,7 @@ pub enum Change {
         mode: InputMode,
     },
     WaitForReset(bool),
-    ReasoningSummaries(bool),
+    ReasoningSummaries(ReasoningText),
     Diffs(bool),
     Python(Python),
     Ui(Ui),
@@ -286,7 +313,7 @@ impl Change {
             },
             Self::ServiceTier(tier) => preferences.service_tier.clone_from(tier),
             Self::WaitForReset(enabled) => preferences.wait_for_reset = *enabled,
-            Self::ReasoningSummaries(enabled) => preferences.reasoning_summaries = *enabled,
+            Self::ReasoningSummaries(mode) => preferences.reasoning_summaries = *mode,
             Self::Python(runtime) => preferences.python.clone_from(runtime),
             Self::Diffs(enabled) => preferences.diffs = *enabled,
             Self::Ui(ui) => preferences.ui = *ui,

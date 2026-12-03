@@ -63,6 +63,7 @@ async fn search_on(
         provider,
         model: "m".into(),
         effort: None,
+        summaries: true,
         diagnostics: None,
     };
     let answer = search_one(&route, "q").await;
@@ -259,6 +260,7 @@ async fn batch_runs_concurrently_and_keeps_failures_with_their_queries() {
         provider,
         model: "m".into(),
         effort: None,
+        summaries: true,
         diagnostics: None,
     };
     let live = std::sync::Arc::new(crate::tool::Live::default());
@@ -311,6 +313,7 @@ async fn web_search_reports_missing_credentials_without_contacting_the_provider(
         provider,
         model: "m".into(),
         effort: None,
+        summaries: true,
         diagnostics: None,
     };
     let live = std::sync::Arc::new(crate::tool::Live::default());

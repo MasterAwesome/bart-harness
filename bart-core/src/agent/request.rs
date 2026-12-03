@@ -28,6 +28,11 @@ pub(super) async fn respond(
                 request,
                 ResponseReporter {
                     reporter: on_event,
+                    reasoning: routing
+                        .preferences()
+                        .effective
+                        .reasoning_summaries
+                        .enabled(),
                     streamed: &mut streamed,
                 },
                 attempts.as_mut(),
@@ -154,12 +159,16 @@ impl<R: Reporter> provider::Observer for StatusReporter<'_, R> {
 }
 
 struct ResponseReporter<'a, R> {
+    reasoning: bool,
     reporter: &'a mut R,
     streamed: &'a mut bool,
 }
 
 impl<R: Reporter> provider::Observer for ResponseReporter<'_, R> {
     fn delta(&mut self, delta: Delta<'_>) {
+        if !self.reasoning && matches!(delta, Delta::Reasoning(_)) {
+            return;
+        }
         *self.streamed |= matches!(delta, Delta::Text(_) | Delta::Reasoning(_));
         self.reporter.event(Event::Delta(delta));
     }

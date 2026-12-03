@@ -3053,6 +3053,7 @@ async fn web_search_batches_display_and_validate_queries() {
         provider,
         model: "m".into(),
         effort: None,
+        summaries: true,
         diagnostics: None,
     }));
     for code in [
@@ -3397,6 +3398,7 @@ async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
         provider,
         model: "m".into(),
         effort: None,
+        summaries: true,
         diagnostics: None,
     }));
 

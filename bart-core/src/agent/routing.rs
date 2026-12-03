@@ -131,6 +131,7 @@ impl Routing {
             provider,
             model: choice.model.clone(),
             effort: choice.effort.clone(),
+            summaries: self.preferences.effective.reasoning_summaries.enabled(),
             diagnostics,
         })
     }
@@ -162,7 +163,7 @@ impl Routing {
                 .reasoning_effort
                 .as_deref()
                 .or_else(|| entry.and_then(|model| model.default_effort.as_deref())),
-            summaries: self.preferences.effective.reasoning_summaries
+            summaries: self.preferences.effective.reasoning_summaries.enabled()
                 && entry.and_then(|model| model.summaries).unwrap_or_else(|| {
                     self.settings.provider.protocol() != provider::Protocol::Responses
                         || self.settings.reasoning_effort.is_some()

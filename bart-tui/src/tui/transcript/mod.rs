@@ -266,7 +266,7 @@ pub(super) struct Transcript {
     prose: u64,
     reasoning: markdown::Stream,
     reasoning_preview: ReasoningPreview,
-    hide_reasoning: bool,
+    reasoning_mode: crate::preferences::ReasoningText,
     reasoning_detail: Option<(DetailSequence, crate::terminal_text::Display)>,
     text: markdown::Stream,
     responded: bool,
@@ -295,9 +295,13 @@ impl Transcript {
     pub(super) fn answer(&self, index: usize) -> Result<&str, AnswerLookupError> {
         self.answers.get(index)
     }
-    pub(super) fn set_display(&mut self, ui: crate::preferences::Ui, reasoning: bool) {
+    pub(super) fn set_display(
+        &mut self,
+        ui: crate::preferences::Ui,
+        reasoning: impl Into<crate::preferences::ReasoningText>,
+    ) {
         self.ui = ui;
-        self.hide_reasoning = !reasoning;
+        self.reasoning_mode = reasoning.into();
     }
 
     pub(super) fn with_pastes(previews: super::paste::Previews) -> Self {
@@ -893,7 +897,7 @@ impl Transcript {
     }
 
     pub(super) fn stream_reasoning(&mut self, delta: &str, done: &mut Vec<Block>) {
-        if self.hide_reasoning {
+        if !self.reasoning_mode.enabled() {
             return;
         }
         self.start_response(done);
@@ -901,7 +905,9 @@ impl Transcript {
             self.flush_text(done);
         }
         self.project_reasoning(delta);
-        self.reasoning.append(delta);
+        if self.reasoning_mode == crate::preferences::ReasoningText::Enabled(true) {
+            self.reasoning.append(delta);
+        }
     }
 
     pub(super) fn stream_text(&mut self, delta: &str, done: &mut Vec<Block>) {

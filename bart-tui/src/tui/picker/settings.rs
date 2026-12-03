@@ -14,11 +14,12 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
     approval::Mode,
-    preferences::{Change, ContextWindow, InputMode, Preferences, Python},
+    preferences::{Change, ContextWindow, InputMode, Preferences, Python, ReasoningText},
     provider::{Model, Provider, ServiceTier},
     tool::Network,
 };
 
+const REASONING: &str = "Reasoning text";
 const PYTHON: &str = "Python interpreter";
 const CONTEXT: &str = "Context window";
 const TOOL_INPUT: &str = "Tool input";
@@ -259,10 +260,7 @@ impl SettingsPicker {
                 tools_rows(p, self.python_row(), self.setup, self.mcp_retry.as_ref()),
             ),
             section("Provider", self.provider_rows()),
-            section(
-                "Model",
-                vec![self.context_row(), Toggle::reasoning(p).row()],
-            ),
+            section("Model", vec![self.context_row()]),
             section("Permissions", permissions_rows(p, self.setup)),
         ]
     }
@@ -552,6 +550,16 @@ impl SettingsPicker {
                 }
                 Some(Change::Approval(next))
             }
+            REASONING => Some(Change::ReasoningSummaries(
+                match (self.preferences.reasoning_summaries, backwards) {
+                    (ReasoningText::Enabled(true), false)
+                    | (ReasoningText::Enabled(false), true) => ReasoningText::Details,
+                    (ReasoningText::Details, false) | (ReasoningText::Enabled(true), true) => {
+                        ReasoningText::Enabled(false)
+                    }
+                    _ => ReasoningText::Enabled(true),
+                },
+            )),
             "Tool view" => Some(Change::Ui(match self.preferences.ui {
                 crate::preferences::Ui::Cells => crate::preferences::Ui::ToolsOnly,
                 crate::preferences::Ui::ToolsOnly => crate::preferences::Ui::Cells,
@@ -898,7 +906,20 @@ fn ui_rows(preferences: &Preferences) -> Vec<Row> {
             preferences.ui == crate::preferences::Ui::ToolsOnly,
         ),
     ];
-    vec![ui, Toggle::diffs(preferences).row()]
+    let mut reasoning = row(REASONING, "", true);
+    reasoning.options = [
+        ("inline", ReasoningText::Enabled(true)),
+        ("details only", ReasoningText::Details),
+        ("off", ReasoningText::Enabled(false)),
+    ]
+    .map(|(name, mode)| {
+        (
+            Clean::literal(name),
+            mode == preferences.reasoning_summaries,
+        )
+    })
+    .into();
+    vec![ui, Toggle::diffs(preferences).row(), reasoning]
 }
 
 fn model_label(choice: &crate::choice::Choice) -> String {
@@ -1198,7 +1219,17 @@ mod tests {
         let mut picker = SettingsPicker::new(Preferences::default(), None);
         picker.menu.select_key("Tool view");
         assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
-        for setting in ["Reasoning text", "Wait for quota resets", "Diffs"] {
+        picker.menu.select_key(REASONING);
+        for mode in [
+            ReasoningText::Details,
+            ReasoningText::Enabled(false),
+            ReasoningText::Enabled(true),
+        ] {
+            let choice = picker.key(key(KeyCode::Right), None);
+            assert_eq!(choice, Choice::Prefer(Change::ReasoningSummaries(mode)));
+            picker.preferences.reasoning_summaries = mode;
+        }
+        for setting in ["Wait for quota resets", "Diffs"] {
             picker.menu.select_key(setting);
             assert!(matches!(
                 picker.key(key(KeyCode::Enter), None),

@@ -95,6 +95,7 @@ async fn a_jail_without_network_reaches_no_host_service_and_no_web_search() {
             provider: crate::provider::Provider::named("chatgpt", dir.path()).unwrap(),
             model: "m".into(),
             effort: None,
+            summaries: true,
             diagnostics: None,
         }));
         let result = cell(&context, &probe).await;

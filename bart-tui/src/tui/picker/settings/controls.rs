@@ -21,7 +21,7 @@ impl Toggle {
 
     pub(super) fn find(p: &Preferences, key: &str) -> Option<Self> {
         Self::permissions(p)
-            .chain([Self::diffs(p), Self::wait_for_reset(p), Self::reasoning(p)])
+            .chain([Self::diffs(p), Self::wait_for_reset(p)])
             .find(|t| t.name == key)
     }
 
@@ -60,14 +60,6 @@ impl Toggle {
             "Wait for quota resets",
             p.wait_for_reset,
             Change::WaitForReset(!p.wait_for_reset),
-        )
-    }
-
-    pub(super) fn reasoning(p: &Preferences) -> Self {
-        Self::new(
-            "Reasoning text",
-            p.reasoning_summaries,
-            Change::ReasoningSummaries(!p.reasoning_summaries),
         )
     }
 }
