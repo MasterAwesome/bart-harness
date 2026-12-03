@@ -22,28 +22,40 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, macos-latest]
+        python: ['3.10', managed]
     runs-on: ${{ matrix.os }}
+    env:
+      BART_TEST_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v7
-      - if: runner.os == 'Linux'
+      - if: matrix.python == '3.10'
         uses: actions/setup-python@v7
         with:
           python-version: '3.10'
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify the minimum or managed runtime
+        env:
+          XDG_STATE_HOME: ${{ runner.temp }}/bart-state
+          XDG_CONFIG_HOME: ${{ runner.temp }}/bart-config
+        run: |
+          echo "XDG_STATE_HOME=$XDG_STATE_HOME" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" >> "$GITHUB_ENV"
+          if [ "$BART_TEST_PYTHON" = managed ]; then
+            mkdir -p "$XDG_CONFIG_HOME/bart"
+            echo '{"python":"managed"}' > "$XDG_CONFIG_HOME/bart/settings.json"
+          fi
+          cargo test --locked -p bart-core --test unit tool::python::tests::selected_python_runtime -- --exact
       - run: cargo test --locked --workspace
+      - if: matrix.python == 'managed'
+        name: Test the pinned managed CPython and offline fallback
+        run: cargo test --locked -p bart-core --test unit managed_python_install_and_offline_fallback -- --ignored
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
       - if: runner.os == 'macOS'
         run: brew install tmux
       - run: cargo test --locked -p bart --test terminal -- --ignored
-      - if: runner.os == 'Linux'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - if: runner.os == 'Linux'
-        run: cargo test --locked -p bart-core --test unit traceback
 
   deny:
     runs-on: ubuntu-22.04

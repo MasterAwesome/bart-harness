@@ -394,7 +394,6 @@ impl Owner {
         self.reap().await?;
         Ok(Empty)
     }
-    #[cfg(test)]
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         let exit = self.target_exit().await?;
         self.empty().await?;

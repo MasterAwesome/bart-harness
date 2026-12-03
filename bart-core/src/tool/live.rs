@@ -255,6 +255,24 @@ pub(super) struct ActivityRun {
 }
 
 impl ActivityRun {
+    pub(super) fn rename(&self, title: String) {
+        if let Some(activity) = self
+            .progress
+            .live
+            .state()
+            .entries
+            .get_mut(&self.progress.id)
+            .and_then(|e| {
+                self.id
+                    .checked_sub(1)
+                    .and_then(|id| e.activities.get_mut(id as usize))
+            })
+        {
+            activity.title = title;
+            self.progress.live.1.notify_one();
+        }
+    }
+
     pub(super) fn finish(&self, succeeded: bool) {
         self.progress.finish_activity(
             self.id,

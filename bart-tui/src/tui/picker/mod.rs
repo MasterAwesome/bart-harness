@@ -105,6 +105,13 @@ impl Picker {
         Self::Settings(Box::new(SettingsPicker::new(preferences, mcp_retry)))
     }
 
+    pub(super) fn interpreter(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
+        Self::Settings(Box::new(SettingsPicker::interpreter(
+            preferences,
+            mcp_retry,
+        )))
+    }
+
     pub(super) fn window(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
         Self::Settings(Box::new(SettingsPicker::window(preferences, mcp_retry)))
     }

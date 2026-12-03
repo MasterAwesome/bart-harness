@@ -30,6 +30,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1"
 base64 = "0.23.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "0.4.3", default-features = false, features = ["std"] }
 http = "1.6.0"
@@ -50,6 +51,7 @@ sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 signal-hook = { version = "0.3.18", default-features = false }
 similar = "3.2"
+tar = { version = "0.4", default-features = false }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false }

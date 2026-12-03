@@ -2216,6 +2216,63 @@ fn finish_returns_only_undelivered_recording_notices_and_preserves_fault_status(
 }
 
 #[tokio::test]
+async fn interpreter_selection_validates_before_save_and_preserves_venv_identity() {
+    use crate::preferences::{Preferences, Python};
+    let dir = TempDir::new("python-choice");
+    let venv = dir.path().join("env with spaces");
+    assert!(
+        std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&venv)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut session = session(dir.path());
+    let pick = |path| Change::Python(Python::Custom(path));
+    let interpreter = venv.join("bin/python3");
+    session
+        .prefer(&pick(interpreter.clone()), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    for invalid in [
+        venv.clone(),
+        "env with spaces/bin/python3".into(),
+        "~/bin/python3".into(),
+    ] {
+        let error = session
+            .prefer(&pick(invalid), |_: Event<'_>| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("full path"), "{error}");
+    }
+    assert_eq!(
+        Preferences::load(dir.path()).unwrap().python,
+        Python::Custom(interpreter.clone())
+    );
+    let output = python(&session, "import sys; print(sys.executable); retained = 7").await;
+    let executable = std::path::Path::new(&output.text);
+    let resolve_parent = |path: &std::path::Path| {
+        path.parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(path.file_name().unwrap())
+    };
+    assert_eq!(resolve_parent(executable), resolve_parent(&interpreter));
+    let error = session
+        .prefer(&pick(dir.path().join("does-not-exist")), |_: Event<'_>| {})
+        .await
+        .unwrap_err();
+    assert!(error.contains("not found"), "{error}");
+    assert_eq!(
+        Preferences::load(dir.path()).unwrap().python,
+        Python::Custom(interpreter)
+    );
+    assert_eq!(python(&session, "retained").await.text, "7");
+}
+
+#[tokio::test]
 async fn diff_setting_skips_snapshots_and_preserves_state_effects_and_persistence() {
     let dir = TempDir::new("diff-preference");
     let mut session = session(dir.path());

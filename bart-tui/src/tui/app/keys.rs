@@ -238,6 +238,13 @@ impl App {
                     });
                     self.surface = None;
                 }
+                ConfirmOutcome::Configure => {
+                    self.interrupt(false);
+                    self.set_picker(Some(Picker::interpreter(
+                        self.info.preferences.effective.clone(),
+                        self.info.mcp_retry.clone(),
+                    )));
+                }
                 ConfirmOutcome::Stay => {}
             }
             return key.code != KeyCode::Char('c')

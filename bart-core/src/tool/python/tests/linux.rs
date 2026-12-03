@@ -1,6 +1,25 @@
 use super::*;
 use crate::tool::Network;
 
+#[test]
+#[ignore = "downloads managed Python and needs a systemd user session and bubblewrap"]
+fn managed_python_can_import_without_exposing_private_state() {
+    let dir = TempDir::new("managed-jail");
+    fs::create_dir(dir.path().join("bart")).unwrap();
+    fs::write(dir.path().join("bart/secret"), "hidden").unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "tool::python::tests::managed_python_install_and_offline_fallback",
+        ])
+        .env("BART_TEST_MANAGED_MODE", "jail")
+        .env("XDG_STATE_HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs a systemd user session and bubblewrap"]
 async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {

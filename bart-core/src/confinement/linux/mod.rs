@@ -10,7 +10,7 @@ use crate::child::Prepared as Command;
 use super::{Descendants, ENVIRONMENT, Network, Place};
 
 pub(super) struct Tools {
-    python3: PathBuf,
+    pub(super) python3: Option<PathBuf>,
     systemd_run: PathBuf,
     bwrap: PathBuf,
     git: PathBuf,
@@ -39,16 +39,16 @@ impl Tools {
                     .unwrap_or(bin),
             )
         };
-        let mut directories: Vec<&Path> =
-            [&self.python3, &self.systemd_run, &self.bwrap, &self.git]
-                .into_iter()
-                .filter_map(installation)
-                .filter(|directory| {
-                    [Path::new("/tmp"), Path::new("/run")]
-                        .iter()
-                        .any(|hidden| directory.starts_with(hidden))
-                })
-                .collect();
+        let mut directories: Vec<&Path> = [&self.systemd_run, &self.bwrap, &self.git]
+            .into_iter()
+            .chain(self.python3.iter())
+            .filter_map(installation)
+            .filter(|directory| {
+                [Path::new("/tmp"), Path::new("/run")]
+                    .iter()
+                    .any(|hidden| directory.starts_with(hidden))
+            })
+            .collect();
         directories.sort_unstable();
         directories.dedup();
         directories
@@ -84,7 +84,7 @@ fn resolve(path: &OsStr, project: &Path) -> Result<Tools, String> {
             })
     };
     Ok(Tools {
-        python3: find("python3")?,
+        python3: find("python3").ok(),
         systemd_run: find("systemd-run")?,
         bwrap: find("bwrap")?,
         git: find("git")?,
@@ -92,7 +92,7 @@ fn resolve(path: &OsStr, project: &Path) -> Result<Tools, String> {
 }
 
 pub(super) fn command(
-    program: &str,
+    program: super::Program<'_>,
     place: &Place,
     env: &std::collections::BTreeMap<String, String>,
     cwd: &Path,
@@ -129,6 +129,9 @@ pub(super) fn command(
         .args(jail_arguments(place, &tools)?)
         .arg("--chdir")
         .arg(cwd);
+    if let super::Program::ManagedPython(prefix) = program {
+        command.arg("--ro-bind").arg(prefix).arg("/run/bart-python");
+    }
     if let Some(file) = environment {
         command.args(["--args", "3"]);
         command.argument_file(file);
@@ -154,10 +157,14 @@ pub(super) fn command(
             },
         ])
         .args(["/run/bart-supervisor", crate::supervise::MODE])
-        .arg(if program == "python3" {
-            tools.python3.as_os_str()
-        } else {
-            OsStr::new(program)
+        .arg(match program {
+            super::Program::ManagedPython(_) => OsStr::new("/run/bart-python/bin/python3"),
+            super::Program::Named("python3") => tools
+                .python3
+                .as_deref()
+                .ok_or("no system python3")?
+                .as_os_str(),
+            super::Program::Named(name) => OsStr::new(name),
         });
     if descendants == Descendants::Retain {
         command.retain_descendants();

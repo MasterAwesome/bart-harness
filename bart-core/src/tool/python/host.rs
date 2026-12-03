@@ -16,7 +16,7 @@ use super::{
     protocol::HostMessage,
     transport::{CellOutput, Channel, Exchange, Transition, transition},
 };
-use crate::tool::{Context, process::confined};
+use crate::tool::Context;
 
 const HARNESS: &str = include_str!("harness.py");
 
@@ -37,8 +37,7 @@ pub(super) struct Slot {
 }
 
 pub(super) const LOST: &str = "interpreter had stopped; earlier Python state is gone";
-pub(super) const REWOUND: &str =
-    "interpreter restarted after a rewind; earlier Python state is gone";
+pub(super) const REWOUND: &str = "interpreter reset; earlier Python state is gone";
 
 impl Interpreter {
     pub(in crate::tool) fn inventory(&self) -> String {
@@ -63,14 +62,6 @@ impl Interpreter {
             ),
             None => "Python inventory unavailable: no settled cell.".into(),
         }
-    }
-
-    pub(in crate::tool) async fn restart(&self, context: &Context) -> Result<(), String> {
-        let mut slot = self.slot.lock().await;
-        self.apply_reset(&mut slot);
-        slot.cancelled.take();
-        slot.running = Some(start_cell(&mut slot, true, context).await?.0);
-        Ok(())
     }
 
     pub(in crate::tool) fn reset(&self) {
@@ -170,6 +161,7 @@ pub(super) struct Running {
     pub(super) emission: CellOutput,
     pub(super) busy: Option<Busy>,
     inventory_cell: Option<u64>,
+    _runtime: Option<std::fs::File>,
 }
 
 #[derive(Clone)]
@@ -203,6 +195,8 @@ pub(super) async fn start_cell(
     slot: &mut Slot,
     restart: bool,
     context: &Context,
+    progress: &crate::tool::live::Progress,
+    gate: Option<&mut crate::approval::Gate<'_>>,
 ) -> Result<(Running, Option<&'static str>), String> {
     let mut note = slot.notice.take();
     let mut running = slot.running.take();
@@ -211,13 +205,17 @@ pub(super) async fn start_cell(
     }
     let running = match running {
         Some(running) => running,
-        None => Running::start(context).await?,
+        None => Running::start(context, progress, gate).await?,
     };
     Ok((running, note))
 }
 
 impl Running {
-    pub(super) async fn start(context: &Context) -> Result<Self, String> {
+    pub(super) async fn start(
+        context: &Context,
+        progress: &crate::tool::live::Progress,
+        gate: Option<&mut crate::approval::Gate<'_>>,
+    ) -> Result<Self, String> {
         let failed = |error: std::io::Error| {
             format!(
                 "cannot start python3: {}",
@@ -226,7 +224,7 @@ impl Running {
         };
         let random = crate::random::bytes::<16>().map_err(failed)?;
         let marker = format!("bart-cell-end-{:032x}", u128::from_ne_bytes(random));
-        let mut command = confined("python3", context)?;
+        let (mut command, runtime) = super::runtime::command(context, progress, gate).await?;
         command
             .args([
                 "-B",
@@ -267,6 +265,7 @@ impl Running {
             },
             busy: None,
             inventory_cell: None,
+            _runtime: runtime,
         })
     }
 

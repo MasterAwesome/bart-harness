@@ -577,7 +577,14 @@ impl App {
         self.status.clear();
         let text = Clean::new(answer.prompt());
         self.cancel_picker_tasks();
-        let mut confirm = Confirm::new(&text, Actions::Approve);
+        let mut confirm = Confirm::new(
+            &text,
+            if answer.python_install() {
+                Actions::PythonInstall
+            } else {
+                Actions::Approve
+            },
+        );
         if let Some(code) = answer.code() {
             let prompt = &text;
             let mut lines: Vec<_> = prompt[..code.start]

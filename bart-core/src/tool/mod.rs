@@ -75,6 +75,7 @@ pub struct Context {
     output_budget: usize,
     cell_timeout: std::time::Duration,
     sees_images: std::sync::atomic::AtomicBool,
+    python_runtime: std::sync::Mutex<crate::preferences::Python>,
     pub diffs: std::sync::atomic::AtomicBool,
     turn_mode: std::sync::Mutex<TurnMode>,
     environment: std::sync::Mutex<Environment>,
@@ -166,6 +167,7 @@ impl Context {
             output_budget,
             cell_timeout: python::CELL_TIMEOUT,
             sees_images: std::sync::atomic::AtomicBool::new(true),
+            python_runtime: std::sync::Mutex::default(),
             diffs: std::sync::atomic::AtomicBool::new(true),
             turn_mode: std::sync::Mutex::default(),
             environment: std::sync::Mutex::new(Environment {
@@ -294,12 +296,24 @@ impl Context {
             return (Cleanup::Settled, closed);
         }
         let cleanup = self.jobs.settled().await;
-        let restart = self.interpreter.restart(self).await;
-        (cleanup, closed.and(restart))
+        (cleanup, closed)
     }
 
     pub fn python_inventory(&self) -> String {
         self.interpreter.inventory()
+    }
+
+    pub(crate) fn set_python(&self, python: &crate::preferences::Python) {
+        let mut current = self.python_runtime.lock().expect(crate::NOT_POISONED);
+        if *current != *python {
+            current.clone_from(python);
+            drop(current);
+            self.reset_python();
+        }
+    }
+
+    pub(crate) async fn validate_python(&self, path: &std::path::Path) -> Result<(), String> {
+        python::validate_interpreter(self, path).await
     }
 
     pub fn reset_python(&self) {

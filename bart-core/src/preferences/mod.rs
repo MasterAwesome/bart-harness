@@ -20,6 +20,15 @@ pub enum InputMode {
     Custom,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Python {
+    #[default]
+    System,
+    Managed,
+    Custom(std::path::PathBuf),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
@@ -33,6 +42,7 @@ pub struct Preferences {
     pub wait_for_reset: bool,
     pub reasoning_summaries: bool,
     pub diffs: bool,
+    pub python: Python,
     pub ui: Ui,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<crate::choice::Choice>,
@@ -92,6 +102,7 @@ impl Default for Preferences {
             wait_for_reset: true,
             reasoning_summaries: true,
             diffs: true,
+            python: Python::System,
             ui: Ui::Cells,
             search: None,
         }
@@ -230,6 +241,7 @@ pub enum Change {
     WaitForReset(bool),
     ReasoningSummaries(bool),
     Diffs(bool),
+    Python(Python),
     Ui(Ui),
     Search(Option<crate::choice::Choice>),
 }
@@ -275,6 +287,7 @@ impl Change {
             Self::ServiceTier(tier) => preferences.service_tier.clone_from(tier),
             Self::WaitForReset(enabled) => preferences.wait_for_reset = *enabled,
             Self::ReasoningSummaries(enabled) => preferences.reasoning_summaries = *enabled,
+            Self::Python(runtime) => preferences.python.clone_from(runtime),
             Self::Diffs(enabled) => preferences.diffs = *enabled,
             Self::Ui(ui) => preferences.ui = *ui,
             Self::Search(route) => preferences.search.clone_from(route),

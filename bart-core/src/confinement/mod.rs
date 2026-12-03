@@ -115,13 +115,30 @@ fn check_jail(_: &Path) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 fn jailed_command(
-    _: &str,
+    _: Program<'_>,
     _: &Place,
     _: &BTreeMap<String, String>,
     _: &Path,
     _: Descendants,
 ) -> Result<Command, String> {
     Err(UNSUPPORTED.into())
+}
+
+pub(crate) fn system_python(place: &Place) -> Result<Option<std::ffi::OsString>, String> {
+    #[cfg(target_os = "linux")]
+    if place.confinement.jailed() {
+        return Ok(linux::tools(&place.cwd)?
+            .python3
+            .map(PathBuf::into_os_string));
+    }
+    let _ = place;
+    Ok(Some("python3".into()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Program<'a> {
+    Named(&'a str),
+    ManagedPython(&'a Path),
 }
 
 pub(crate) fn launch(
@@ -131,34 +148,51 @@ pub(crate) fn launch(
     cwd: &Path,
     descendants: Descendants,
 ) -> Result<Command, String> {
-    match std::fs::metadata(cwd) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(format!(
-                "cannot enter working directory {}: Not a directory",
-                cwd.display()
-            ));
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot enter working directory {}: {}",
-                cwd.display(),
-                crate::terminal_text::io_reason(&error)
-            ));
-        }
-    }
-    let mut command = match place.confinement {
-        Confinement::Unrestricted => {
-            let mut command = Command::new(&place.executable, program)
-                .map_err(|error| crate::terminal_text::io_reason(&error))?;
-            command.envs(ENVIRONMENT).envs(env);
-            if descendants == Descendants::Retain {
-                command.retain_descendants();
+    Program::Named(program).launch(place, env, cwd, descendants)
+}
+
+impl Program<'_> {
+    pub(crate) fn launch(
+        self,
+        place: &Place,
+        env: &BTreeMap<String, String>,
+        cwd: &Path,
+        descendants: Descendants,
+    ) -> Result<Command, String> {
+        match std::fs::metadata(cwd) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "cannot enter working directory {}: Not a directory",
+                    cwd.display()
+                ));
             }
-            command
+            Err(error) => {
+                return Err(format!(
+                    "cannot enter working directory {}: {}",
+                    cwd.display(),
+                    crate::terminal_text::io_reason(&error)
+                ));
+            }
         }
-        Confinement::Jailed(..) => jailed_command(program, place, env, cwd, descendants)?,
-    };
-    command.current_dir(cwd);
-    Ok(command)
+        let mut command = match place.confinement {
+            Confinement::Unrestricted => {
+                let mut command = match self {
+                    Self::Named(name) => Command::new(&place.executable, name),
+                    Self::ManagedPython(prefix) => {
+                        Command::new(&place.executable, prefix.join("bin/python3"))
+                    }
+                }
+                .map_err(|error| crate::terminal_text::io_reason(&error))?;
+                command.envs(ENVIRONMENT).envs(env);
+                if descendants == Descendants::Retain {
+                    command.retain_descendants();
+                }
+                command
+            }
+            Confinement::Jailed(..) => jailed_command(self, place, env, cwd, descendants)?,
+        };
+        command.current_dir(cwd);
+        Ok(command)
+    }
 }

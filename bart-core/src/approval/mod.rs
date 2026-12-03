@@ -181,11 +181,13 @@ fn sanitize(text: &str) -> String {
 }
 
 #[derive(Clone)]
-pub struct Answer(
-    Arc<Mutex<Option<oneshot::Sender<bool>>>>,
-    String,
-    Option<std::ops::Range<usize>>,
-);
+pub struct Answer(Arc<Mutex<Option<oneshot::Sender<bool>>>>, String, Question);
+
+#[derive(Clone)]
+enum Question {
+    Approval(Option<std::ops::Range<usize>>),
+    PythonInstall,
+}
 impl Answer {
     pub fn send(&self, allow: bool) {
         if let Some(sender) = self.0.lock().expect(crate::NOT_POISONED).take() {
@@ -196,7 +198,14 @@ impl Answer {
         &self.1
     }
     pub fn code(&self) -> Option<std::ops::Range<usize>> {
-        self.2.clone()
+        match &self.2 {
+            Question::Approval(code) => code.clone(),
+            Question::PythonInstall => None,
+        }
+    }
+    #[must_use]
+    pub fn python_install(&self) -> bool {
+        matches!(self.2, Question::PythonInstall)
     }
     pub fn pending(&self) -> bool {
         self.0
@@ -314,6 +323,20 @@ pub(crate) struct Gate<'a> {
 pub(crate) struct Outside(());
 
 impl Gate<'_> {
+    async fn ask(&mut self, prompt: String, question: Question) -> bool {
+        let (sender, receiver) = oneshot::channel();
+        let answer = Answer(Arc::new(Mutex::new(Some(sender))), prompt, question);
+        self.report.notice(Notice::Ask(&answer));
+        self.report.flush().await;
+        receiver.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn confirm_python(&mut self, prompt: String) -> bool {
+        let accepted = self.ask(prompt, Question::PythonInstall).await;
+        self.stopped |= !accepted;
+        accepted
+    }
+
     pub(crate) async fn check_outside(
         &mut self,
         id: &str,
@@ -370,16 +393,12 @@ impl Gate<'_> {
                 "{reason}; a headless run cannot ask the user"
             ));
         }
-        let (sender, receiver) = oneshot::channel();
         let prompt = format!(
             "{}{line}",
             crate::terminal_text::safe_text(prompt, crate::terminal_text::TextMode::Consent)
         );
         let code = code.and_then(|code| prompt.find(code.as_str()).map(|at| at..at + code.len()));
-        let answer = Answer(Arc::new(Mutex::new(Some(sender))), prompt, code);
-        self.report.notice(Notice::Ask(&answer));
-        self.report.flush().await;
-        if receiver.await.unwrap_or(false) {
+        if self.ask(prompt, Question::Approval(code)).await {
             return Ok(());
         }
         self.stopped = true;

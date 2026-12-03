@@ -9,6 +9,72 @@ use crate::tool::{
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[tokio::test]
+#[ignore = "downloads the pinned Astral release"]
+async fn managed_python_install_and_offline_fallback() {
+    const MODE: &str = "BART_TEST_MANAGED_MODE";
+    let dir = TempDir::new("managed-python");
+    if let Some(mode) = std::env::var_os(MODE) {
+        if mode == "jail" {
+            let ctx = session(
+                dir.path(),
+                Confinement::Jailed(crate::tool::Network::Off, crate::tool::Escape::Withheld),
+                1000,
+            );
+            ctx.set_python(&crate::preferences::Python::Managed);
+            let private = std::env::var("XDG_STATE_HOME").unwrap() + "/bart/secret";
+            text(
+                &ctx,
+                &format!("import ssl, sys, os\nprint(sys.prefix, os.path.exists({private:?}))"),
+                "/run/bart-python False",
+            )
+            .await;
+            return;
+        }
+        let ctx = session(dir.path(), Confinement::Unrestricted, 1000);
+        ctx.set_python(&if mode == "forced" {
+            crate::preferences::Python::Managed
+        } else {
+            crate::preferences::Python::System
+        });
+        text(&ctx, "import ssl, sys, os\nprint(sys.version.split()[0], os.path.realpath(sys.prefix).startswith(os.path.realpath(os.environ['XDG_STATE_HOME'])))",
+             &format!("{} True", super::runtime::VERSION)).await;
+        return;
+    }
+    let state = dir.path().join("state");
+    let obsolete = state.join("bart/python/cpython-obsolete");
+    fs::create_dir_all(&obsolete).unwrap();
+    let empty = dir.path().join("bin");
+    fs::create_dir(&empty).unwrap();
+    for mode in ["forced", "missing", "old"] {
+        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+        test.args([
+            "--ignored",
+            "--exact",
+            "tool::python::tests::managed_python_install_and_offline_fallback",
+        ])
+        .env(MODE, mode)
+        .env("XDG_STATE_HOME", &state);
+        if mode != "forced" {
+            test.env("PATH", &empty)
+                .env("HTTPS_PROXY", "http://127.0.0.1:1");
+        }
+        if mode == "old" {
+            use std::os::unix::fs::PermissionsExt as _;
+            let python = empty.join("python3");
+            fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let concurrent = (mode == "forced").then(|| test.spawn().unwrap());
+        let output = test.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if let Some(mut other) = concurrent {
+            assert!(other.wait().unwrap().success());
+        }
+        assert!(!obsolete.exists());
+    }
+}
+
 #[test]
 fn freeform_restarts_only_on_a_first_line_directive() {
     for input in ["%restart", "%restart\n", "%restart\r\n"] {
@@ -32,8 +98,35 @@ fn freeform_restarts_only_on_a_first_line_directive() {
     }
 }
 
+fn test_session(context: Context) -> Arc<Context> {
+    if std::env::var_os("BART_TEST_PYTHON").is_some() {
+        let prefs =
+            crate::preferences::Preferences::load(&crate::auth::config_dir().unwrap()).unwrap();
+        context.set_python(&prefs.python);
+    }
+    Arc::new(context)
+}
+
+#[tokio::test]
+async fn selected_python_runtime() {
+    let dir = TempDir::new("selected-python");
+    let ctx = session(dir.path(), Confinement::Unrestricted, 1000);
+    let check = match std::env::var("BART_TEST_PYTHON").as_deref() {
+        Ok("managed") => format!("sys.version.split()[0] == {:?} and Path(sys.prefix).resolve().is_relative_to((Path(os.environ['XDG_STATE_HOME']) / 'bart/python').resolve())", super::runtime::VERSION),
+        Ok("3.10") => "sys.version_info[:2] == (3, 10) and not Path(sys.prefix).resolve().is_relative_to((Path(os.environ['XDG_STATE_HOME']) / 'bart/python').resolve())".into(),
+        Ok(other) => panic!("unknown test runtime: {other}"),
+        Err(_) => "sys.version_info >= (3, 10)".into(),
+    };
+    text(
+        &ctx,
+        &format!("import os, sys\nfrom pathlib import Path\nprint({check})"),
+        "True",
+    )
+    .await;
+}
+
 fn session(dir: &Path, confinement: Confinement, budget: usize) -> Arc<Context> {
-    Arc::new(context(dir, confinement, budget))
+    test_session(context(dir, confinement, budget))
 }
 
 fn session_with_timeout(
@@ -44,7 +137,7 @@ fn session_with_timeout(
 ) -> Arc<Context> {
     let mut context = context(dir, confinement, budget);
     context.cell_timeout = timeout;
-    Arc::new(context)
+    test_session(context)
 }
 
 fn mcp_session(dir: &Path, registry: Arc<crate::mcp::Registry>, timeout: Duration) -> Arc<Context> {
@@ -58,7 +151,7 @@ fn mcp_session(dir: &Path, registry: Arc<crate::mcp::Registry>, timeout: Duratio
     )
     .unwrap();
     context.cell_timeout = timeout;
-    Arc::new(context)
+    test_session(context)
 }
 
 async fn call(arguments: &Value, context: &Arc<Context>) -> Output {
@@ -83,13 +176,10 @@ async fn text(context: &Arc<Context>, code: &str, expected: &str) {
     assert_eq!(output.text, expected, "{code}");
 }
 
-fn python_has_expression_positions() -> bool {
-    let output = std::process::Command::new("python3")
-        .args(["-c", "import sys; print(sys.version_info >= (3, 11))"])
-        .output()
-        .expect("python3 must be available");
-    assert!(output.status.success());
-    output.stdout == b"True\n"
+async fn python_has_expression_positions(context: &Arc<Context>) -> bool {
+    let output = cell(context, "import sys; print(sys.version_info >= (3, 11))").await;
+    assert_eq!(output.status, Status::Succeeded, "{}", output.text);
+    output.text == "True"
 }
 
 async fn refused(context: &Arc<Context>, code: &str) {
@@ -2733,7 +2823,7 @@ async fn cell_traceback_source_uses_python_newlines_and_does_not_leak_cache() {
             );
         }
     }
-    let has_expression_positions = python_has_expression_positions();
+    let has_expression_positions = python_has_expression_positions(&context).await;
     for (code, excerpt, legacy_excerpt) in [
         (
             "x = 'é'; int('bad'); x = 'unrelated'",
@@ -2847,7 +2937,7 @@ async fn imported_project_and_chained_tracebacks_survive_without_harness_frames(
     ] {
         assert!(output.text.contains(location), "{}", output.text);
     }
-    let expected = if python_has_expression_positions() {
+    let expected = if python_has_expression_positions(&context).await {
         [
             "    scoring.score()\n",
             "    raise RuntimeError('wrapper') from error\n",
@@ -3344,7 +3434,7 @@ run(['cat', Path('lines.txt')], head=1, tail=2, check=True)"#,
 
     let combined = cell(
         &context,
-        r#"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1, check=True)
+        r"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1, check=True)
 assert r.stdout == 'out1\nout2\n'
 assert r.stderr == 'err1\n'
 assert sorted(r.output.splitlines()) == ['err1', 'out1', 'out2']
@@ -3358,7 +3448,7 @@ except BartError as error:
     assert 'not UTF-8' in str(error) and binary.output_file.path.read_bytes() == b'\xff'
 else:
     raise AssertionError('invalid combined UTF-8 was accepted')
-print('verified')"#,
+print('verified')",
     )
     .await;
     assert!(
@@ -3369,7 +3459,7 @@ print('verified')"#,
 
     let blank = cell(
         &context,
-        r#"run(['printf', 'first\n\nthird\n'], head=2, check=True)"#,
+        r"run(['printf', 'first\n\nthird\n'], head=2, check=True)",
     )
     .await;
     assert!(!blank.is_error(), "{}", blank.text);

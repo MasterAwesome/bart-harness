@@ -38,6 +38,64 @@ pub(in crate::tui) struct Painted {
     pub(super) spinner_visible: bool,
 }
 
+fn interpreter_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    path: &str,
+    pending: bool,
+    feedback: Option<(&str, ratatui::style::Color)>,
+    error: bool,
+) {
+    use ratatui::widgets::{Block, Clear, Padding, Wrap};
+
+    let panel = area.centered(Constraint::Max(66), Constraint::Length(7));
+    let block = Block::bordered()
+        .title(" Custom Python interpreter ")
+        .padding(Padding::horizontal(1));
+    let body = block.inner(panel);
+    frame.render_widget(Clear, panel);
+    frame.render_widget(block, panel);
+    let [label, field, message, actions] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    frame.render_widget(
+        Paragraph::new(if body.width < 42 {
+            "Executable path (Python 3.10+)"
+        } else {
+            "Absolute path to a Python 3.10+ executable"
+        }),
+        label,
+    );
+    let input = crate::tui::text::clip_start(
+        &format!("{path}▏"),
+        usize::from(field.width.saturating_sub(2)),
+    );
+    frame.render_widget(Paragraph::new(format!("› {input}")).bold(), field);
+    if let Some((text, color)) = feedback {
+        let prefix = if error { "Error: " } else { "" };
+        frame.render_widget(
+            Paragraph::new(format!("{prefix}{text}"))
+                .fg(color)
+                .wrap(Wrap { trim: true }),
+            message,
+        );
+    } else if path.is_empty() {
+        frame.render_widget(Paragraph::new("Example: /usr/bin/python3").dim(), message);
+    }
+    frame.render_widget(
+        Paragraph::new(if pending {
+            "Checking interpreter…"
+        } else {
+            "Enter save   Esc cancel"
+        }),
+        actions,
+    );
+}
+
 impl App {
     pub(super) fn render_frame<B: Backend>(
         &mut self,
@@ -88,6 +146,20 @@ impl App {
         });
         if let Some(Surface::Picker(picker)) = &self.surface {
             let area = crate::tui::picker::content_area(frame.area());
+            if let crate::tui::picker::Picker::Settings(settings) = picker
+                && let Some((path, pending)) = settings.interpreter_draft()
+            {
+                picker.menu().draw(frame, area, None);
+                interpreter_dialog(
+                    frame,
+                    frame.area(),
+                    path,
+                    pending,
+                    feedback,
+                    self.status.kind() == super::StatusKind::Error,
+                );
+                return false;
+            }
             if let Some(confirm) = picker.confirm() {
                 let area = if matches!(picker, crate::tui::picker::Picker::Settings(_))
                     && area.width >= 20

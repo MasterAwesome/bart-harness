@@ -19,6 +19,8 @@ mod helpers;
 mod host;
 mod jsonl;
 mod protocol;
+mod runtime;
+pub(super) use runtime::validate_interpreter;
 mod transport;
 
 pub(super) const NAME: &str = "python";
@@ -468,7 +470,15 @@ async fn run(
             notes: output.notes,
         }
     });
-    let (running, note) = match start_cell(&mut slot, arguments.restart, context).await {
+    let (running, note) = match start_cell(
+        &mut slot,
+        arguments.restart,
+        context,
+        live.progress(),
+        review.gate.as_deref_mut(),
+    )
+    .await
+    {
         Ok(started) => started,
         Err(error) => {
             capture.collector.discard();

@@ -15,7 +15,21 @@ A terminal coding harness built in Rust around a single persistent Python interp
 curl -fsSL https://github.com/MasterAwesome/bart-harness/releases/latest/download/install.sh | sh
 ```
 
-Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Python 3.10+** and **Bash**. Installs to `~/.local/bin` ([inspect install.sh](.github/install.sh)); upgrade in place with `bart update`. If the install directory is missing from `PATH`, the installer adds it to your Bash or Zsh startup files. Open a new terminal to pick up the change, or use `~/.local/bin/bart` immediately. For other shells, add `~/.local/bin` to `PATH` in your shell settings.
+Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Bash**. Installs to `~/.local/bin` ([inspect install.sh](.github/install.sh)); upgrade in place with `bart update`. If the install directory is missing from `PATH`, the installer adds it to your Bash or Zsh startup files. Open a new terminal to pick up the change, or use `~/.local/bin/bart` immediately. For other shells, add `~/.local/bin` to `PATH` in your shell settings.
+
+### Python interpreter
+
+Choose **/settings → Python interpreter**:
+
+| Mode | Which interpreter runs Bart’s Python cells? |
+| --- | --- |
+| **System** (default) | Bart tries the first `python3` on `PATH` (outside the project in jail mode). If it runs Python **3.10 or newer**, Bart uses it. If it is missing, unusable, or too old, Bart uses managed Python instead; it does not search for a second `python3`. Before the first fallback download, the TUI explains why and lets you download, choose a custom path, or cancel. Headless runs download without a prompt. |
+| **Managed** | Bart skips `PATH` and uses only its pinned [Astral `python-build-standalone`](https://github.com/astral-sh/python-build-standalone) distribution, the same distribution used by `uv`. You do not need to install `uv`. |
+| **Custom** | Enter the **absolute path to the Python executable**, e.g. `/usr/bin/python3` or `/home/me/project/.venv/bin/python3`. Bart checks that it runs Python **3.10+** before saving. An invalid entry leaves the previous setting unchanged. Bart then uses that exact executable: you manage it, and there is no automatic fallback if you change or remove it. |
+
+Managed Python downloads on first use. The TUI shows download progress, then installation. Bart verifies the archive before installing it under `$XDG_STATE_HOME/bart/python` (default `~/.local/state/bart/python`). The same pin works offline after installation; when the pin changes, Bart prunes unused older builds after installing the replacement.
+
+The choice persists in `settings.json` as `"python": "system"`, `"python": "managed"`, or `"python": {"custom": "/absolute/path/to/bin/python"}`. Switching modes resets the cell namespace, not your shell’s `PATH`.
 
 <details>
 <summary>Build from source and optional Linux dependencies</summary>

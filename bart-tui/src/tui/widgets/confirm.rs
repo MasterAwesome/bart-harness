@@ -22,11 +22,13 @@ pub(in crate::tui) struct FrameStamp {
 pub(in crate::tui) enum Actions {
     Accept(&'static str),
     Approve,
+    PythonInstall,
 }
 pub(in crate::tui) enum Outcome {
     Stay,
     Accept,
     Cancel,
+    Configure,
 }
 pub(in crate::tui) struct ReviewLayout {
     pub(in crate::tui) panel: Option<Rect>,
@@ -76,7 +78,13 @@ impl Confirm {
             (_, KeyCode::Esc) | (Actions::Approve, KeyCode::Char('n' | 'd') | KeyCode::Enter) => {
                 Outcome::Cancel
             }
-            (Actions::Accept(_), KeyCode::Enter) | (Actions::Approve, KeyCode::Char('a' | 'y'))
+            (Actions::PythonInstall, KeyCode::Char('p'))
+                if key.modifiers.is_empty() && self.painted.is_some() && self.painted == frame =>
+            {
+                Outcome::Configure
+            }
+            (Actions::Accept(_) | Actions::PythonInstall, KeyCode::Enter)
+            | (Actions::Approve, KeyCode::Char('a' | 'y'))
                 if key.modifiers.is_empty() && self.painted.is_some() && self.painted == frame =>
             {
                 Outcome::Accept
@@ -85,7 +93,7 @@ impl Confirm {
         }
     }
     pub(in crate::tui) fn layout(&self, area: Rect, feedback: bool) -> ReviewLayout {
-        let approval = matches!(self.actions, Actions::Approve);
+        let approval = !matches!(self.actions, Actions::Accept(_));
         let overhead = 4 + usize::from(feedback);
         let inner = area.width.saturating_sub(4);
         let bordered = approval
@@ -120,13 +128,20 @@ impl Confirm {
         feedback: Option<(&str, ratatui::style::Color)>,
         layout: ReviewLayout,
     ) -> bool {
-        let approval = matches!(self.actions, Actions::Approve);
+        let approval = !matches!(self.actions, Actions::Accept(_));
         let (body, footer) = if approval {
             if let Some(panel) = layout.panel {
                 let block = Block::bordered()
                     .border_type(BorderType::Rounded)
                     .border_style(Style::new().fg(brand()))
-                    .title(format!(" {} · approval required ", self.title).bold())
+                    .title(
+                        if matches!(self.actions, Actions::Approve) {
+                            format!(" {} · approval required ", self.title)
+                        } else {
+                            format!(" {} ", self.title)
+                        }
+                        .bold(),
+                    )
                     .padding(Padding::horizontal(1));
                 let inner = block.inner(panel);
                 frame.render_widget(Clear, panel);
@@ -221,13 +236,21 @@ impl Confirm {
                 full: match self.actions {
                     Actions::Accept(verb) => format!("Enter {verb}"),
                     Actions::Approve => "a approve".into(),
+                    Actions::PythonInstall => "Enter download".into(),
                 },
                 short: None,
                 priority: if approval { 1 } else { 2 },
             });
         }
+        if matches!(self.actions, Actions::PythonInstall) {
+            hints.push(Item {
+                full: "p choose interpreter".into(),
+                short: Some("p path".into()),
+                priority: 1,
+            });
+        }
         hints.push(Item {
-            full: if approval {
+            full: if matches!(self.actions, Actions::Approve) {
                 "n/Enter/Esc deny"
             } else {
                 "Esc cancel"

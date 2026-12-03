@@ -14,11 +14,12 @@ use crossterm::event::{KeyCode, KeyEvent};
 use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
     approval::Mode,
-    preferences::{Change, ContextWindow, InputMode, Preferences},
+    preferences::{Change, ContextWindow, InputMode, Preferences, Python},
     provider::{Model, Provider, ServiceTier},
     tool::Network,
 };
 
+const PYTHON: &str = "Python interpreter";
 const CONTEXT: &str = "Context window";
 const TOOL_INPUT: &str = "Tool input";
 const TIER: &str = "Service tier";
@@ -37,6 +38,7 @@ enum Interaction {
     Browsing,
     Confirming(Change, Confirm),
     Editing(Editor),
+    Interpreter(String, Option<Ticket>),
     Routing(Route, Box<ModelPicker>),
 }
 
@@ -96,6 +98,14 @@ impl SettingsPicker {
             picker.menu.select_key(RETRY_MCP);
             picker.refresh();
         }
+        picker
+    }
+
+    pub(super) fn interpreter(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
+        let mut picker = Self::new(preferences, mcp_retry);
+        picker.menu.filter = PYTHON.into();
+        picker.mode = Interaction::Interpreter(String::new(), None);
+        picker.refresh();
         picker
     }
 
@@ -159,6 +169,11 @@ impl SettingsPicker {
     }
 
     pub(super) fn preference_accepted(&mut self, change: &Change, ticket: Ticket) {
+        if matches!(change, Change::Python(Python::Custom(_)))
+            && let Interaction::Interpreter(_, pending) = &mut self.mode
+        {
+            *pending = Some(ticket);
+        }
         if matches!(change, Change::ContextWindow { .. })
             && let Interaction::Editing(editor) = &mut self.mode
         {
@@ -166,6 +181,9 @@ impl SettingsPicker {
         }
     }
     pub(super) fn preference_failed(&mut self) {
+        if let Interaction::Interpreter(_, pending) = &mut self.mode {
+            *pending = None;
+        }
         if let Interaction::Editing(editor) = &mut self.mode {
             editor.pending = None;
         }
@@ -186,8 +204,8 @@ impl SettingsPicker {
         self.preferences.clone_from(preferences);
         let retry_added = self.mcp_retry.is_none() && mcp_retry.is_some();
         self.mcp_retry = mcp_retry;
-        let owned =
-            matches!(&self.mode, Interaction::Editing(editor) if editor.pending == Some(ticket));
+        let owned = matches!(&self.mode, Interaction::Editing(editor) if editor.pending == Some(ticket))
+            || matches!(&self.mode, Interaction::Interpreter(_, Some(pending)) if *pending == ticket);
         if owned {
             self.mode = Interaction::Browsing;
         }
@@ -236,7 +254,10 @@ impl SettingsPicker {
         };
         vec![
             section("UI", ui_rows(p)),
-            section("Tools", tools_rows(p, self.setup, self.mcp_retry.as_ref())),
+            section(
+                "Tools",
+                tools_rows(p, self.python_row(), self.setup, self.mcp_retry.as_ref()),
+            ),
             section("Provider", self.provider_rows()),
             section(
                 "Model",
@@ -244,6 +265,35 @@ impl SettingsPicker {
             ),
             section("Permissions", permissions_rows(p, self.setup)),
         ]
+    }
+
+    pub(in crate::tui) fn interpreter_draft(&self) -> Option<(&str, bool)> {
+        match &self.mode {
+            Interaction::Interpreter(path, ticket) => Some((path, ticket.is_some())),
+            _ => None,
+        }
+    }
+
+    fn python_row(&self) -> Row {
+        let mut row = row(PYTHON, "", true);
+        row.options = vec![
+            (
+                Clean::literal("system"),
+                self.preferences.python == Python::System,
+            ),
+            (
+                Clean::literal("managed"),
+                self.preferences.python == Python::Managed,
+            ),
+            (
+                Clean::literal("custom"),
+                matches!(self.preferences.python, Python::Custom(_)),
+            ),
+        ];
+        if let Python::Custom(path) = &self.preferences.python {
+            row.detail = Clean::new(&path.display().to_string());
+        }
+        row
     }
 
     fn provider_rows(&self) -> Vec<Row> {
@@ -358,6 +408,25 @@ impl SettingsPicker {
                 step => step,
             };
         }
+        if let Interaction::Interpreter(input, pending) = &mut self.mode {
+            if pending.is_some() {
+                return Choice::Stay;
+            }
+            match key.code {
+                KeyCode::Esc => self.mode = Interaction::Browsing,
+                KeyCode::Enter => {
+                    return Choice::Prefer(Change::Python(Python::Custom(input.as_str().into())));
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) if !c.is_control() && input.len() + c.len_utf8() <= 4096 => {
+                    input.push(c);
+                }
+                _ => (),
+            }
+            return Choice::Stay;
+        }
         if matches!(self.mode, Interaction::Editing(_)) {
             return self.edit_context(key);
         }
@@ -399,6 +468,10 @@ impl SettingsPicker {
                 {
                     Choice::Route(Route::Search)
                 }
+                Some(PYTHON) if let Python::Custom(path) = &self.preferences.python => {
+                    self.mode = Interaction::Interpreter(path.display().to_string(), None);
+                    Choice::Stay
+                }
                 Some(RETRY_MCP) => self.mcp_retry.clone().map_or(Choice::Stay, Choice::Prefer),
                 Some(CONTEXT)
                     if self.context.is_some()
@@ -429,6 +502,21 @@ impl SettingsPicker {
             return Choice::Stay;
         };
         let change = match key {
+            PYTHON => {
+                let current = match self.preferences.python {
+                    Python::Custom(_) => 2,
+                    Python::Managed => 1,
+                    Python::System => 0,
+                };
+                match (current + if backwards { 2 } else { 1 }) % 3 {
+                    0 => Some(Change::Python(Python::System)),
+                    1 => Some(Change::Python(Python::Managed)),
+                    _ => {
+                        self.mode = Interaction::Interpreter(String::new(), None);
+                        return Choice::Stay;
+                    }
+                }
+            }
             TOOL_INPUT => self.context.as_ref().map(|target| Change::ToolInput {
                 provider: target.provider.clone(),
                 mode: match self.preferences.tool_input(&target.provider) {
@@ -558,6 +646,16 @@ impl SettingsPicker {
             }
             Interaction::Routing(_, picker) => picker.paste(text),
             Interaction::Confirming(..) => Err("paste refused during confirmation"),
+            Interaction::Interpreter(input, pending) => {
+                if pending.is_some()
+                    || text.chars().any(char::is_control)
+                    || input.len() + text.len() > 4096
+                {
+                    return Err("paste refused: enter one filesystem path");
+                }
+                input.push_str(text);
+                Ok(())
+            }
             Interaction::Editing(editor) => {
                 editor.field.paste(text)?;
                 editor.pending = None;
@@ -625,6 +723,7 @@ impl SettingsPicker {
                 .any(|r| r.key == key && r.state == RowState::Ready)
         });
         self.menu.hints = match self.menu.selected_key() {
+            _ if matches!(self.mode, Interaction::Interpreter(..)) => &[],
             _ if !ready => &[
                 Hint::Back("Esc back"),
                 Hint::Rows("↑↓ move"),
@@ -640,6 +739,9 @@ impl SettingsPicker {
                 Hint::Always("Type filter"),
                 Hint::Back("Esc back"),
             ],
+            Some(PYTHON) if matches!(self.preferences.python, Python::Custom(_)) => {
+                &[Hint::Rows("Enter edit path"), Hint::Rows("←→ switch")]
+            }
             Some(CONTEXT) if matches!(self.mode, Interaction::Editing(_)) => {
                 &[Hint::Rows("Enter save tokens"), Hint::Always("Esc cancel")]
             }
@@ -749,6 +851,7 @@ fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row>
 
 fn tools_rows(
     preferences: &Preferences,
+    python: Row,
     setup: Option<Setup>,
     mcp_retry: Option<&Change>,
 ) -> Vec<Row> {
@@ -770,7 +873,7 @@ fn tools_rows(
     if let Some(route) = &preferences.search {
         search.detail = Clean::new(&model_label(route));
     }
-    let mut rows = vec![search];
+    let mut rows = vec![search, python];
     if let Some(change) = mcp_retry {
         let mut retry = row(RETRY_MCP, "", true);
         retry.options.push((Clean::literal("retry"), true));
@@ -831,6 +934,26 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn python_picker_edits_a_path_without_changing_preferences_on_cancel_or_failure() {
+        let mut picker = SettingsPicker::new(Preferences::default(), None);
+        picker.menu.select_key(PYTHON);
+        assert_eq!(
+            picker.key(key(KeyCode::Right), None),
+            Choice::Prefer(Change::Python(Python::Managed))
+        );
+        assert_eq!(picker.key(key(KeyCode::Left), None), Choice::Stay);
+        picker.paste("/env with spaces/bin/python3").unwrap();
+        let choice = Choice::Prefer(Change::Python(Python::Custom(
+            "/env with spaces/bin/python3".into(),
+        )));
+        assert_eq!(picker.key(key(KeyCode::Enter), None), choice);
+        picker.preference_failed();
+        assert_eq!(picker.key(key(KeyCode::Enter), None), choice);
+        assert_eq!(picker.key(key(KeyCode::Esc), None), Choice::Stay);
+        assert_eq!(picker.preferences.python, Python::System);
     }
 
     #[test]

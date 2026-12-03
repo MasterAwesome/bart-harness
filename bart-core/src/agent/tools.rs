@@ -60,6 +60,7 @@ impl Session {
                         .mode()
                         != Mode::None
                         || self.context.confinement().jailed()
+                        || (self.interactive && call.name == "python")
                     {
                         let (output, stop) = self.reviewed_call(call, &live, on_event).await;
                         stopped = stop;

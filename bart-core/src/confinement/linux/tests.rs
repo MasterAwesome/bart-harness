@@ -12,7 +12,7 @@ async fn launch_child(root: &Path) {
     );
     let accepted = tools(&project).unwrap();
     let check = [
-        &accepted.python3,
+        accepted.python3.as_ref().unwrap(),
         &accepted.systemd_run,
         &accepted.bwrap,
         &accepted.git,
@@ -20,7 +20,7 @@ async fn launch_child(root: &Path) {
     .map(|path| format!("test -x '{}'", path.display()))
     .join(" && ");
     let output = command(
-        "bash",
+        super::super::Program::Named("bash"),
         &context.place(),
         &Default::default(),
         &context.cwd,
@@ -34,7 +34,7 @@ async fn launch_child(root: &Path) {
     print!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(output.status.success(), "{output:?}");
     let output = command(
-        "python3",
+        super::super::Program::Named("python3"),
         &context.place(),
         &Default::default(),
         &context.cwd,
@@ -47,7 +47,7 @@ async fn launch_child(root: &Path) {
     assert!(output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stdout)
-            .contains(&format!("selected {}", accepted.python3.display())),
+            .contains(&format!("selected {}", accepted.python3.unwrap().display())),
         "{output:?}"
     );
 }

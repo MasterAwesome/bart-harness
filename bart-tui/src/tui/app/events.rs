@@ -18,6 +18,10 @@ impl App {
             UiEvent::Accounting(accounting) => self.info.accounting = accounting,
             UiEvent::Limits(limits) => self.info.limits = Some(limits),
             UiEvent::Preferred(ticket, Ok((preferences, warning))) => {
+                let selected_python = matches!(
+                    applied_change,
+                    Some(Change::Python(crate::preferences::Python::Custom(_)))
+                );
                 let context = &self.session.as_ref().expect("active session").context;
                 self.info.confinement = context.confinement();
                 self.info.mcp_retry = if context.mcp_pending() {
@@ -64,6 +68,8 @@ impl App {
                         notice.push_str("current context edit is unsaved");
                     }
                     self.set_status(StatusKind::Warning, notice);
+                } else if selected_python {
+                    self.set_status(StatusKind::Info, "Custom Python interpreter selected.");
                 } else if prompted {
                     self.set_status(
                         StatusKind::Info,

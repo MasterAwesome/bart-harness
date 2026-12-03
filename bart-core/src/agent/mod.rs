@@ -265,6 +265,7 @@ impl Session {
             ));
         }
         let routing = Routing::new(client, store, settings, preferences, context.cwd.clone());
+        context.set_python(&routing.preferences().effective.python);
         context.diffs.store(
             routing.preferences().effective.diffs,
             std::sync::atomic::Ordering::Relaxed,
@@ -474,6 +475,9 @@ impl Session {
         mut on_event: impl Reporter,
     ) -> Result<(Current, Option<String>), String> {
         self.settle_recording_with(&mut on_event).await;
+        if let Change::Python(crate::preferences::Python::Custom(path)) = change {
+            self.context.validate_python(path).await?;
+        }
         let before = self.routing.context_budget().ok();
         let result = self
             .routing
@@ -499,6 +503,8 @@ impl Session {
                 .await;
         }
         self.sync_image_input();
+        self.context
+            .set_python(&self.routing.preferences().effective.python);
         self.context.diffs.store(
             self.routing.preferences().effective.diffs,
             std::sync::atomic::Ordering::Relaxed,
@@ -550,7 +556,7 @@ impl Session {
             return;
         }
         let interpreter = match restart {
-            Ok(()) => "interpreter restarted, Python state is gone".into(),
+            Ok(()) => "interpreter reset, Python state is gone".into(),
             Err(error) => format!("environment restart incomplete: {error}"),
         };
         self.push(
