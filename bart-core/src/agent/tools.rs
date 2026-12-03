@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use super::{Error, Event, MAX_RESPONSE_IMAGES, Reporter, ReviewReporter, Session};
+use super::{Error, Event, Reporter, ReviewReporter, Session};
 use crate::{
     approval::Mode,
     history::{Message, ToolCall, ToolResult},
@@ -79,12 +79,7 @@ impl Session {
                     execute.await
                 }
             };
-            let room = if sees_images {
-                MAX_RESPONSE_IMAGES.saturating_sub(images.len())
-            } else {
-                0
-            };
-            images.extend(tool::deliver(&mut output, &self.context, room, sees_images).await);
+            images.extend(tool::deliver(&mut output, &self.context, sees_images).await);
             live.result(&output.text);
             live.finish(output.status);
             output.activities = live.activities();

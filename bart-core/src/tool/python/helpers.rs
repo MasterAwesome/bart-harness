@@ -23,7 +23,6 @@ use crate::{
     },
 };
 
-pub(super) const MAX_CELL_IMAGES: usize = 8;
 const HELPER_WATCHDOG_GRACE: Duration = crate::supervise::CLEANUP
     .saturating_mul(2)
     .saturating_add(Duration::from_secs(5));
@@ -242,15 +241,17 @@ pub(super) async fn finish(
             effects.jobs.push(job.id);
             Ok(json!(job))
         }
-        Ok(Helped::Image(image)) => admit(&mut effects.images, image).map(|()| Value::Null),
+        Ok(Helped::Image(image)) => {
+            effects.images.push(image);
+            Ok(Value::Null)
+        }
         Ok(Helped::Mcp(mut outcome, label)) => {
             for (mime, data) in outcome.images {
-                let shown = decode(&data, Some(&mime), label.clone())
-                    .and_then(|image| admit(&mut effects.images, image));
-                if let Err(error) = shown {
-                    outcome
+                match decode(&data, Some(&mime), label.clone()) {
+                    Ok(image) => effects.images.push(image),
+                    Err(error) => outcome
                         .notes
-                        .push(bart!(Image, "{mime} not shown; {error}"));
+                        .push(bart!(Image, "{mime} not shown; {error}")),
                 }
             }
             Ok(json!({"value": outcome.value, "error": outcome.error, "notes": outcome.notes}))
@@ -270,14 +271,6 @@ fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineImage, 
         .decode(data)
         .map_err(|_| "invalid image base64".to_owned())?;
     InlineImage::new(bytes, mime, label)
-}
-
-fn admit(images: &mut Vec<InlineImage>, image: InlineImage) -> Result<(), String> {
-    if images.len() == MAX_CELL_IMAGES {
-        return Err(format!("at most {MAX_CELL_IMAGES} images per cell"));
-    }
-    images.push(image);
-    Ok(())
 }
 
 pub(super) enum Helped {
@@ -433,11 +426,7 @@ async fn job(arguments: Value, review: &mut CellReview<'_, '_>) -> Result<Helped
         .map(Helped::Job)
 }
 
-pub(super) async fn helper(
-    call: Helper,
-    context: &Arc<Context>,
-    live: &Progress,
-) -> Result<Helped, String> {
+async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result<Helped, String> {
     match call {
         Helper::Whoami {} => {
             let identity = context.identity.lock().expect(crate::NOT_POISONED);
@@ -523,14 +512,33 @@ pub(super) async fn helper(
             server,
             tool,
             arguments,
+            inline_images,
         } => {
+            let mut outcome = context.mcp().call(&server, &tool, arguments).await?;
             let label = bart!(Image, "from {server}/{tool}");
-            context
-                .mcp()
-                .call(&server, &tool, arguments)
-                .await
-                .map(|outcome| Helped::Mcp(outcome, label))
+            if !inline_images || !context.sees_images() {
+                save_mcp_images(context, &mut outcome, &label).await;
+            }
+            Ok(Helped::Mcp(outcome, label))
         }
+    }
+}
+
+async fn save_mcp_images(context: &Context, outcome: &mut crate::mcp::Outcome, label: &str) {
+    for (mime, data) in std::mem::take(&mut outcome.images) {
+        let image = match decode(&data, Some(&mime), label.to_owned()) {
+            Ok(image) => image,
+            Err(error) => {
+                outcome
+                    .notes
+                    .push(bart!(Image, "{mime} not saved; {error}"));
+                continue;
+            }
+        };
+        outcome.notes.push(match context.save_image(image).await {
+            Ok(artifact) => bart!(Image, "saved as image[{}]", artifact.number),
+            Err(error) => bart!(Image, "{mime} not saved; {error}"),
+        });
     }
 }
 

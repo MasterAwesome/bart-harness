@@ -1520,14 +1520,30 @@ class Mcp:
     result, or its text."""
 
     def __call__(self, server, tool, /, **arguments):
-        result = _call("mcp_call", server=server, tool=tool, arguments=arguments)
+        value, notes = self._invoke(server, tool, arguments, inline_images=False)
+        if notes:
+            _diagnostic(self._format_view(server, tool, notes))
+        return value
+
+    @staticmethod
+    def _format_view(server, tool, parts):
+        header = _bart("mcp", f"{server}/{tool}")
+        return Text("\n".join(filter(None, (header, *parts))))
+
+    def _invoke(self, server, tool, arguments, *, inline_images):
+        result = _call("mcp_call", server=server, tool=tool, arguments=arguments, inline_images=inline_images)
         _changed[f"called MCP tool {tool} on {server}"] = None
-        for note in result["notes"]:
-            _diagnostic(note)
+        notes = result["notes"]
         if result["error"] is not None:
+            if notes:
+                _diagnostic(self._format_view(server, tool, notes))
             raise BartError(result["error"])
         value = result["value"]
-        return Text(value) if isinstance(value, str) else value
+        return (Text(value) if isinstance(value, str) else value), notes
+
+    def _view(self, server, tool, /, **arguments):
+        value, notes = self._invoke(server, tool, arguments, inline_images=True)
+        return self._format_view(server, tool, (*notes, repr(value)))
 
     def servers(self):
         """Each server's current state as a dict."""
@@ -1637,6 +1653,12 @@ bart_builtins = dict(whoami=whoami, run=run, RunError=RunError, bg_run=bg_run, j
                      Text=Text, Result=Result, SavedStream=SavedStream, BartError=BartError, Job=Job, Cell=Cell, Edit=dict)
 # Trailing double underscores prevent class-name mangling of the injected hook.
 _DISPLAY_HOOK = "__bart_display__"
+_VIEW_CALLABLE_HOOK = "__bart_view_callable__"
+
+
+def _view_callable(function):
+    mcp = bart_builtins["mcp"]
+    return mcp._view if function is mcp else function
 
 
 def _displayable(value):
@@ -1653,27 +1675,36 @@ def _display_value(value):
 
 
 class _ExpressionDisplay(ast.NodeTransformer):
+    @staticmethod
+    def view_expression(value):
+        # Select the view before a bare call so MCP can return plain values elsewhere.
+        if isinstance(value, ast.Call):
+            value.func = ast.copy_location(ast.Call(
+                func=ast.Name(id=_VIEW_CALLABLE_HOOK, ctx=ast.Load()),
+                args=[value.func], keywords=[]), value.func)
+        return value
+
     def visit_Expr(self, node):
         if isinstance(node.value, ast.Constant):
             return node
         node = self.generic_visit(node)
         node.value = ast.copy_location(ast.Call(
             func=ast.Name(id=_DISPLAY_HOOK, ctx=ast.Load()),
-            args=[node.value], keywords=[]), node.value)
+            args=[self.view_expression(node.value)], keywords=[]), node.value)
         return node
 
 
 helpers = dict(vars(builtins), **bart_builtins)
 # Common words: a cell's own binding of one of these wins instead of being removed.
 helpers.update(cell=cell, image=image, paste=paste, history=history)
-helpers[_DISPLAY_HOOK] = _display_value
+helpers.update({_DISPLAY_HOOK: _display_value, _VIEW_CALLABLE_HOOK: _view_callable})
 namespace = {"__name__": "__main__", "__builtins__": helpers, "collections": collections, "json": json,
              "os": os, "pathlib": pathlib, "re": re, "sys": sys, "time": time}
 
 
 def restore():
     """Removes globals that shadow a helper, and says which."""
-    names = bart_builtins.keys() | {_DISPLAY_HOOK} | ({"display", "web_search"} & helpers.keys())
+    names = bart_builtins.keys() | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK} | ({"display", "web_search"} & helpers.keys())
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
             del namespace[name]
@@ -1737,7 +1768,8 @@ def execute_cell(code, diffs, cell_number):
         tree = ast.fix_missing_locations(_ExpressionDisplay().visit(tree))
         exec(compile(tree, filename, "exec"), namespace)
         if last is not None:
-            value = eval(compile(ast.Expression(last.value), filename, "eval"), namespace)
+            expression = ast.fix_missing_locations(ast.Expression(_ExpressionDisplay.view_expression(last.value)))
+            value = eval(compile(expression, filename, "eval"), namespace)
             if "display" in helpers and _is_image(value):
                 _show_image(value)
             elif _displayable(value):

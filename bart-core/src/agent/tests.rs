@@ -1831,7 +1831,7 @@ async fn an_overflow_compacts_and_retries_once_then_stops() {
 }
 
 #[tokio::test]
-async fn mixed_mcp_images_reach_the_next_provider_request_with_the_shared_cell_limit() {
+async fn mixed_mcp_images_reach_the_next_provider_request() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("agent-mcp-images");
     std::fs::write(
@@ -1878,7 +1878,10 @@ async fn mixed_mcp_images_reach_the_next_provider_request_with_the_shared_cell_l
         .flat_map(|message| message["content"].as_array().into_iter().flatten())
         .filter(|part| part["type"] == "image_url")
         .count();
-    assert_eq!(images, 8, "MCP and display share one admission limit");
+    assert_eq!(
+        images, 10,
+        "all display and bare MCP images reach the model"
+    );
     let result = sent
         .as_array()
         .unwrap()
@@ -1892,7 +1895,6 @@ async fn mixed_mcp_images_reach_the_next_provider_request_with_the_shared_cell_l
         "report.csv",
         "audio/wav",
         "file:///raw",
-        "at most 8 images",
         "render failed",
     ] {
         assert!(result.contains(kept), "{kept}: {result}");

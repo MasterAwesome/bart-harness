@@ -698,6 +698,38 @@ async fn cells_reach_mcp_servers() {
         "'st'",
     )
     .await;
+    text(
+        &context,
+        r#"
+invoke = mcp
+def batch():
+    for i in range(2): invoke("com.example / staging'$", "echo", i=i)
+batch()
+mcp("com.example / staging'$", "text", token="do not echo this")
+"#,
+        "[Bart mcp: com.example / staging'$/echo]\n{'i': 0}\n\
+         [Bart mcp: com.example / staging'$/echo]\n{'i': 1}\n\
+         [Bart mcp: com.example / staging'$/text]\nfirst\nsecond",
+    )
+    .await;
+    text(
+        &context,
+        r#"mcp("com.example / staging'$", "text", text="")"#,
+        "[Bart mcp: com.example / staging'$/text]",
+    )
+    .await;
+    text(
+        &context,
+        r#"
+structured = mcp("com.example / staging'$", "echo", a=[1, 2])
+plain = mcp("com.example / staging'$", "text")
+assert type(structured) is dict and structured == {"a": [1, 2]}
+assert plain == "first\nsecond"
+assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
+"#,
+        "",
+    )
+    .await;
     let started = std::time::Instant::now();
     let hung = call(
         &json!({ "code": "mcp(\"com.example / staging'$\", 'hang')" }),
@@ -711,32 +743,63 @@ async fn cells_reach_mcp_servers() {
     assert!(hung.is_error(), "{}", hung.text);
     assert!(!hung.text.contains("is still running"), "{}", hung.text);
     text(&context, "6*7", "42").await;
-    let failed = cell(&context, "mcp(\"com.example / staging'$\", 'fail')").await;
+    let failed = cell(&context, "r = mcp(\"com.example / staging'$\", 'fail')").await;
     assert!(
         failed.is_error() && failed.text.contains("it failed"),
         "{}",
         failed.text
     );
-    let mixed = cell(
+    let assigned = cell(
         &context,
-        "r = mcp(\"com.example / staging'$\", 'mixed')\nr['rows']",
+        "r = mcp(\"com.example / staging'$\", 'mixed')\nassert r == {'rows': 2}",
     )
     .await;
     assert!(
-        mixed.text.contains("note: rows are capped")
+        !assigned.is_error()
+            && assigned
+                .text
+                .starts_with("[Bart mcp: com.example / staging'$/mixed]\nnote: rows are capped\n")
+            && assigned.text.contains("file:///report.csv")
+            && assigned.text.contains("[Bart image: saved as image[1]]")
+            && !assigned.text.contains("{'rows': 2}"),
+        "{}",
+        assigned.text
+    );
+    assert!(assigned.images.is_empty());
+    let viewed = cell(&context, "display(image[1])").await;
+    assert!(!viewed.is_error(), "{}", viewed.text);
+    assert_eq!(viewed.images.len(), 1);
+    let mixed = cell(&context, "mcp(\"com.example / staging'$\", 'mixed')").await;
+    assert!(
+        mixed
+            .text
+            .starts_with("[Bart mcp: com.example / staging'$/mixed]\nnote: rows are capped\n")
             && mixed.text.contains("file:///report.csv")
-            && mixed.text.ends_with('2'),
+            && mixed.text.ends_with("\n{'rows': 2}"),
         "{}",
         mixed.text
     );
     assert_eq!(mixed.images.len(), 1, "the image reaches the model");
-    let broken = cell(&context, "mcp(\"com.example / staging'$\", 'broken')").await;
-    assert!(
-        broken.is_error() && broken.text.contains("render failed"),
-        "{}",
-        broken.text
-    );
-    assert_eq!(broken.images.len(), 1);
+    for prefix in ["", "r = "] {
+        let broken = cell(
+            &context,
+            &format!("{prefix}mcp(\"com.example / staging'$\", 'broken')"),
+        )
+        .await;
+        let bare = prefix.is_empty();
+        assert!(
+            broken.is_error()
+                && broken
+                    .text
+                    .starts_with("[Bart mcp: com.example / staging'$/broken]\n")
+                && broken.text.contains("render failed")
+                && broken.text.contains("file:///render.log")
+                && (bare || broken.text.contains("[Bart image: saved as image[2]]")),
+            "{}",
+            broken.text
+        );
+        assert_eq!(broken.images.len(), usize::from(bare));
+    }
 }
 
 #[tokio::test]
@@ -1901,7 +1964,7 @@ async fn showing_a_saved_image_again_names_it_without_its_path() {
     assert_eq!(shown.images.len(), 1);
     assert_eq!(shown.images[0].label, "[Bart image: image[3]]");
     assert!(shown.text.is_empty(), "{}", shown.text);
-    let images = crate::tool::deliver(&mut shown, &context, 8, true).await;
+    let images = crate::tool::deliver(&mut shown, &context, true).await;
     assert_eq!(
         fs::read(&images[0].path).unwrap(),
         crate::history::test_support::PNG
@@ -3000,7 +3063,7 @@ async fn late_process_failures_survive_match_pressure_and_status_overflow_is_rec
     let mut live = context.live.start("python", "statuses", None);
     let mut output = super::super::run(&call, &context, &live, None).await;
     live.finish(output.status);
-    super::super::deliver(&mut output, &context, 0, true).await;
+    super::super::deliver(&mut output, &context, true).await;
     assert!(!output.is_error(), "{}", output.text);
     assert!(output.text.contains(".run[64] exit 1"), "{}", output.text);
     assert!(

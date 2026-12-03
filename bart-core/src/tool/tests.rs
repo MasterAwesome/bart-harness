@@ -16,7 +16,7 @@ async fn delivered_text_fits_the_budget_whatever_is_added_late() {
         bytes: output.text.len(),
     });
     output.cell = Some(4);
-    let images = deliver(&mut output, &context, 0, false).await;
+    let images = deliver(&mut output, &context, false).await;
     assert_eq!(images.len(), 0);
     assert!(
         output.text.len()
@@ -46,7 +46,7 @@ async fn metadata_is_bounded_separate_and_delivery_is_idempotent() {
     let source = format!("{}TAIL", "α".repeat(20_000));
     let mut result = Output::success(source.clone());
     result.notes = (0..5000).map(|n| format!("record {n}\n")).collect();
-    deliver(&mut result, &context, 0, true).await;
+    deliver(&mut result, &context, true).await;
     assert_eq!(&result.text[..32768], &source[..32768]);
     assert!(!result.text.contains("TAIL"));
     assert!(result.text.contains("Bart output: further notes omitted"));
@@ -55,6 +55,6 @@ async fn metadata_is_bounded_separate_and_delivery_is_idempotent() {
             <= 32768 + output::HOST_METADATA_BOUNDARY.len() + output::HOST_METADATA_BYTES
     );
     let rendered = result.text.clone();
-    deliver(&mut result, &context, 0, true).await;
+    deliver(&mut result, &context, true).await;
     assert_eq!(result.text, rendered);
 }

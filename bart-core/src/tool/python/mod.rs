@@ -267,10 +267,9 @@ fn types(one_turn: bool, display: bool) -> String {
             r#"def display(*images: str | PathLike[str] | Image) -> None:
     """Show image files (PNG, JPEG, GIF, WebP) or PIL images: display("plot.png"); display(image[1])
     A PIL image as the final expression is shown too; print(path) shows only text.
-    At most {images} per cell, {image_mib} MiB each."""
+    At most {image_mib} MiB each."""
 
 "#,
-            images = helpers::MAX_CELL_IMAGES,
             image_mib = crate::history::MAX_IMAGE_BYTES / (1024 * 1024),
         )
     } else {
@@ -344,10 +343,11 @@ def web_search(*queries: str) -> Text:
 "#;
 
 fn mcp(display: bool) -> String {
-    let returns = if display {
-        "Returns JSON or Text and shows any\n        returned images. A tool error raises BartError;"
+    let bare_images = if display { " and returned images" } else { "" };
+    let assigned_images = if display {
+        "saved as image[N] instead of shown (use display(image[N]) to view one)"
     } else {
-        "Returns JSON or Text.\n        A tool error raises BartError;"
+        "saved as image[N]"
     };
     format!(
         r#"
@@ -361,9 +361,14 @@ class _Mcp:
     def describe(self, server: str, tool: str) -> Text:
         """The tool's full description, input and output schemas and server guidance. Read
         it before a first call instead of guessing argument names."""
+    @auto_display
     def __call__(self, server: str, tool: str, /, **arguments: Any) -> Any:
-        """Call a tool: mcp(server, tool, **arguments). {returns} if a call that changes something
-        fails midway, check the remote state before repeating it."""
+        """Call bare — mcp(server, tool, **arguments) — to inspect the result under
+        [Bart mcp: server/tool] (with any notes{bare_images}).
+        Assign — r = mcp(...) — to process JSON/Text without printing the value.
+        Notes still appear under that header, and images are {assigned_images}.
+        A tool error raises BartError. If a call that changes something fails midway,
+        check the remote state before repeating it."""
     def servers(self) -> list[dict[str, Any]]:
         """Each server's name and status (starting, ready, failed or disabled), with
         tool_count, about, error or reason. Calls wait while a server starts."""

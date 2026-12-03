@@ -117,5 +117,6 @@ pub(super) enum Helper {
         server: String,
         tool: String,
         arguments: serde_json::Map<String, Value>,
+        inline_images: bool,
     },
 }

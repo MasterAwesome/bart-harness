@@ -32,7 +32,6 @@ use crate::{
     tool::{self, Confinement, Context, Output},
 };
 
-const MAX_RESPONSE_IMAGES: usize = 8;
 const INTERRUPTED: &str = "interrupted before a result was recorded; any effects are unknown. Python state is kept unless the next result reports a restart.";
 const WAKE_COALESCING: Duration = Duration::from_millis(500);
 

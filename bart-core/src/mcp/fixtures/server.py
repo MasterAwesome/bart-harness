@@ -43,6 +43,7 @@ PAGES = [
      {"name": "hang", "description": "Never answers.", "inputSchema": {"type": "object"}},
      {"name": "mixed", "description": "Structured data with extra content.", "inputSchema": {"type": "object"}},
      {"name": "broken", "description": "Fails with a picture.", "inputSchema": {"type": "object"}},
+     {"name": "text", "description": "Returns plain text.", "inputSchema": {"type": "object"}},
      {"name": "env", "description": "Reports its environment.", "inputSchema": {"type": "object"}}],
 ]
 PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
@@ -52,6 +53,8 @@ def call(name, arguments):
     if os.environ.get("FIXTURE_CALL_FILE"):
         with open(os.environ["FIXTURE_CALL_FILE"], "a") as calls:
             calls.write(name + "\n")
+    if name == "text":
+        return {"content": [{"type": "text", "text": arguments.get("text", "first\nsecond")}]}
     if name == "echo":
         return {"content": [{"type": "text", "text": json.dumps(arguments)}], "structuredContent": arguments}
     if name == "mixed":
@@ -66,7 +69,8 @@ def call(name, arguments):
             {"type": "resource_link", "uri": "file:///odd\nname" + "x" * 5000, "name": "odd"}]}
     if name == "broken":
         return {"isError": True, "content": [{"type": "text", "text": "render failed"},
-                                             {"type": "image", "data": PIXEL, "mimeType": "image/png"}]}
+                                             {"type": "image", "data": PIXEL, "mimeType": "image/png"},
+                                             {"type": "resource_link", "uri": "file:///render.log", "name": "log"}]}
     if name == "env":
         import socket
         network = False

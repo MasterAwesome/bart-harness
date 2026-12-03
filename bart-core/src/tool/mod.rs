@@ -398,7 +398,6 @@ pub struct Output {
 pub async fn deliver(
     output: &mut Output,
     context: &Context,
-    image_room: usize,
     sees_images: bool,
 ) -> Vec<crate::history::Image> {
     use std::fmt::Write as _;
@@ -406,16 +405,14 @@ pub async fn deliver(
         Some(end) => output.text[..end].to_owned(),
         None => std::mem::take(&mut output.text),
     };
-    if output.images.len() > image_room {
-        output.images.truncate(image_room);
+    if !sees_images && !output.images.is_empty() {
+        output.images.clear();
         if !output.notes.is_empty() && !output.notes.ends_with('\n') {
             output.notes.push('\n');
         }
-        output.notes.push_str(if sees_images {
-            bart!(const Image, "limit of 8 per response reached; the rest were not shown")
-        } else {
-            bart!(const Image, "not shown; this model cannot see images")
-        });
+        output
+            .notes
+            .push_str(bart!(const Image, "not shown; this model cannot see images"));
     }
     let mut images = Vec::new();
     for image in std::mem::take(&mut output.images) {
