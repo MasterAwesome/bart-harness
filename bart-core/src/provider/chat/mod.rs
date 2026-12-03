@@ -90,9 +90,6 @@ pub(super) fn body(request: &Request, endpoint: &reqwest::Url) -> std::io::Resul
     if let Some(effort) = request.reasoning_effort {
         body["reasoning_effort"] = effort.into();
     }
-    if let super::Tools::WebSearch = request.tools {
-        body["plugins"] = json!([{ "id": "web" }]);
-    }
     Ok(body)
 }
 

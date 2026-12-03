@@ -257,7 +257,7 @@ impl Provider {
         let web_search = http.codex()
             || match http.protocol() {
                 HttpProtocol::Responses => responses::openai_api(http.url),
-                HttpProtocol::Chat => at(http.url, "openrouter.ai", "/api/v1"),
+                HttpProtocol::Chat => false,
                 HttpProtocol::Messages => at(http.url, "api.anthropic.com", "/v1"),
                 HttpProtocol::Gemini => {
                     at(http.url, "generativelanguage.googleapis.com", "/v1beta")
