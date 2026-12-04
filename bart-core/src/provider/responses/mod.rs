@@ -347,12 +347,14 @@ struct ResponsesUsage {
     output_tokens: u64,
     input_tokens_details: Option<Details>,
     output_tokens_details: Option<Details>,
-    cost: Option<f64>,
+    #[serde(flatten)]
+    money: super::cost::Money,
 }
 
 #[derive(Deserialize)]
 struct Details {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     reasoning_tokens: Option<u64>,
 }
 
@@ -364,14 +366,16 @@ impl ResponsesUsage {
                 .input_tokens_details
                 .as_ref()
                 .and_then(|d| d.cached_tokens),
-            cache_write_tokens: None,
+            cache_write_tokens: self
+                .input_tokens_details
+                .as_ref()
+                .and_then(|d| d.cache_write_tokens),
             output_tokens: self.output_tokens,
             reasoning_tokens: self
                 .output_tokens_details
                 .as_ref()
                 .and_then(|d| d.reasoning_tokens),
-            cost: self.cost,
-            cost_is_estimate: false,
+            cost: self.money.charge(),
         }
     }
 }

@@ -370,7 +370,6 @@ impl UsageMetadata {
                 .saturating_add(self.thoughts_token_count.unwrap_or(0)),
             reasoning_tokens: self.thoughts_token_count,
             cost: None,
-            cost_is_estimate: false,
         }
     }
 }

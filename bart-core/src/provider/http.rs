@@ -189,7 +189,12 @@ pub(super) async fn send(
         }
         HttpProtocol::Gemini => Events::Gemini(gemini::Stream::new(endpoint.name(), request.model)),
     };
-    read_stream(response, Decoder::new(events), on_delta, trace).await
+    let header_cost = super::cost::from_headers(response.headers());
+    let mut assistant = read_stream(response, Decoder::new(events), on_delta, trace).await?;
+    if let Some(usage) = &mut assistant.usage {
+        usage.cost = usage.cost.or(header_cost);
+    }
+    Ok(assistant)
 }
 
 async fn read_stream(

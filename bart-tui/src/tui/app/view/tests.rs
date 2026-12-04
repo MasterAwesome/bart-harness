@@ -81,7 +81,7 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
             crate::preferences::CompactionThreshold::DEFAULT,
         )),
         usage: UsageSummary {
-            cost: Some(0.082),
+            cost: Some(crate::history::Cost::Reported(0.082)),
             last: Some(Usage {
                 input_tokens: 100,
                 cache_read_tokens: Some(85),
@@ -89,10 +89,8 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
                 output_tokens: 0,
                 reasoning_tokens: None,
                 cost: None,
-                cost_is_estimate: false,
             }),
             output_tokens: Some(1_200),
-            ..UsageSummary::default()
         },
     };
     app.agent_event(
@@ -204,8 +202,11 @@ async fn status_handles_unknown_budget_and_cost_without_output_tokens() {
                 context_tokens: tokens,
                 context_budget: None,
                 usage: UsageSummary {
-                    cost,
-                    cost_is_estimate: estimate,
+                    cost: cost.map(if estimate {
+                        crate::history::Cost::Estimated
+                    } else {
+                        crate::history::Cost::Reported
+                    }),
                     ..UsageSummary::default()
                 },
             }),
@@ -235,7 +236,7 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
                 crate::preferences::CompactionThreshold::DEFAULT,
             )),
             usage: UsageSummary {
-                cost: Some(0.08),
+                cost: Some(crate::history::Cost::Reported(0.08)),
                 ..UsageSummary::default()
             },
         }),

@@ -291,6 +291,8 @@ pub(super) struct Tokens {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    #[serde(flatten)]
+    money: super::cost::Money,
     output_tokens_details: Option<OutputDetails>,
 }
 
@@ -301,6 +303,7 @@ struct OutputDetails {
 
 impl Tokens {
     fn update(&mut self, later: Self) {
+        self.money = self.money.updated(later.money);
         self.input_tokens = later.input_tokens.or(self.input_tokens);
         self.output_tokens = later.output_tokens.or(self.output_tokens);
         self.output_tokens_details = later.output_tokens_details.or(self.output_tokens_details);
@@ -328,8 +331,7 @@ impl Tokens {
             reasoning_tokens: self
                 .output_tokens_details
                 .and_then(|details| details.thinking_tokens),
-            cost: None,
-            cost_is_estimate: false,
+            cost: self.money.charge(),
         })
     }
 }

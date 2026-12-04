@@ -5,14 +5,13 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{Message, Review, Usage, checkpoint_summary};
+use crate::history::{Cost, Message, Review, Usage, checkpoint_summary};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UsageSummary {
     pub last: Option<Usage>,
     pub output_tokens: Option<u64>,
-    pub cost: Option<f64>,
-    pub cost_is_estimate: bool,
+    pub cost: Option<Cost>,
 }
 
 impl UsageSummary {
@@ -28,8 +27,7 @@ impl UsageSummary {
                     .saturating_add(usage.output_tokens),
             );
             if let Some(cost) = usage.cost {
-                *self.cost.get_or_insert(0.0) += cost;
-                self.cost_is_estimate |= usage.cost_is_estimate;
+                self.cost = Some(self.cost.map_or(cost, |sum| sum + cost));
             }
         }
     }

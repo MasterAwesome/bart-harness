@@ -266,12 +266,14 @@ struct ChatUsage {
     completion_tokens: u64,
     prompt_tokens_details: Option<CachedTokens>,
     completion_tokens_details: Option<ReasoningTokens>,
-    cost: Option<f64>,
+    #[serde(flatten)]
+    money: super::cost::Money,
 }
 
 #[derive(Deserialize)]
 struct CachedTokens {
     cached_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -287,14 +289,16 @@ impl ChatUsage {
                 .prompt_tokens_details
                 .as_ref()
                 .and_then(|details| details.cached_tokens),
-            cache_write_tokens: None,
+            cache_write_tokens: self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cache_write_tokens),
             output_tokens: self.completion_tokens,
             reasoning_tokens: self
                 .completion_tokens_details
                 .as_ref()
                 .and_then(|details| details.reasoning_tokens),
-            cost: self.cost,
-            cost_is_estimate: false,
+            cost: self.money.charge(),
         }
     }
 }
@@ -312,7 +316,7 @@ pub(super) struct Stream {
     details: Vec<Value>,
     calls: Vec<Call>,
     finish: Option<FinishReason>,
-    usage: Option<Usage>,
+    usage: Option<ChatUsage>,
     annotations: Vec<Value>,
     refused: bool,
 }
@@ -365,12 +369,16 @@ impl Stream {
                 message: error.message.unwrap_or_else(|| "no message".into()),
             });
         }
-        if let Some(usage) = &chunk.usage {
-            self.usage = Some(usage.usage());
+        let has_usage = chunk.usage.is_some();
+        if let Some(mut usage) = chunk.usage {
+            if let Some(previous) = self.usage.take() {
+                usage.money = previous.money.updated(usage.money);
+            }
+            self.usage = Some(usage);
         }
         let mut choices = match chunk.choices {
             Some(choices) => choices,
-            None if chunk.usage.is_some() => return Ok(None),
+            None if has_usage => return Ok(None),
             None => return Err(Error::Invalid("chat chunk without choices array".into())),
         };
         let Some(choice) = choices.pop() else {
@@ -382,7 +390,7 @@ impl Stream {
             ));
         }
         if let Some(finish) = self.finish {
-            if chunk.usage.is_some()
+            if has_usage
                 && choice.finish_reason.is_none_or(|reason| reason == finish)
                 && choice.delta.is_empty()
             {
@@ -685,7 +693,7 @@ impl Stream {
             provider: self.provider.clone(),
             model: self.model.clone(),
             parts,
-            usage: self.usage,
+            usage: self.usage.as_ref().map(ChatUsage::usage),
             continues: false,
             refused: self.refused,
             served_model: None,

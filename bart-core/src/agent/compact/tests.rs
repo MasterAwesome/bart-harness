@@ -26,7 +26,6 @@ fn usage(input_tokens: u64, reasoning_tokens: Option<u64>) -> Usage {
         cache_read_tokens: None,
         cache_write_tokens: None,
         cost: None,
-        cost_is_estimate: false,
     }
 }
 

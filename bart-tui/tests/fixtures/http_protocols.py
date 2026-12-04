@@ -50,7 +50,7 @@ def responses(called, text, custom):
             {"type": "response.output_item.done", "output_index": 0, "item": item},
         ]
     done = {**response, "status": "completed", "output": [item],
-            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7}}
+            "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7, "cost_in_usd_ticks": "2500000000"}}
     events = [{"type": "response.created", "response": response}, *events,
               {"type": "response.completed", "response": done}]
     return sse([{**event, "sequence_number": number} for number, event in enumerate(events)])
@@ -64,6 +64,10 @@ def chat(called, text):
     else:
         call = {"index": 0, "id": "call", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": CODE})}}
         events = [chunk({"role": "assistant", "tool_calls": [call]}), chunk({}, finish_reason="tool_calls")]
+    for fields in ({"cost": 0.001, "is_byok": True},
+                   {"cost_details": {"upstream_inference_prompt_cost": 0.010}},
+                   {"cost_details": {"upstream_inference_completions_cost": 0.003}}):
+        events.append({"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2, **fields}})
     return sse(events) + b"data: [DONE]\n\n"
 
 
@@ -127,12 +131,14 @@ def check(binary):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_port}"
         paths = {"responses": "/v1", "chat": "/v1", "messages": "/v1", "gemini": "/v1beta"}
+        names = {protocol: f"fixture-{i}" for i, protocol in enumerate(paths)}
         config = root / "config/bart"
         config.mkdir(parents=True)
         (config / "providers.json").write_text(json.dumps(
-            {name: {"protocol": name, "url": f"{base}/{name}{path}", "key": False} for name, path in paths.items()}))
+            {names[protocol]: {"protocol": protocol, "url": f"{base}/{protocol}{path}", "key": False}
+             for protocol, path in paths.items()}))
         (config / "settings.json").write_text(json.dumps(
-            {"models": {name: {"fixture": {"context_window": 100000}} for name in paths}}))
+            {"models": {name: {"fixture": {"context_window": 100000}} for name in names.values()}}))
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"), XDG_STATE_HOME=str(root / "state"))
         try:
             for i, protocol in enumerate([*PROTOCOLS, "responses"]):
@@ -140,18 +146,23 @@ def check(binary):
                 if functions:
                     path = config / "settings.json"
                     settings = json.loads(path.read_text())
-                    settings["tool_input"] = {"responses": "function"}
+                    settings["tool_input"] = {names[protocol]: "function"}
                     path.write_text(json.dumps(settings))
                 requests.clear()
-                run = subprocess.run([binary, "--temporary", "--approval", "none", "--provider", protocol,
+                run = subprocess.run([binary, "--temporary", "--approval", "none", "--provider", names[protocol],
                                       "--model", "fixture", "--prompt", "go"],
                                      cwd=root, env=env, capture_output=True, timeout=60)
                 assert run.returncode == 0 and run.stdout.split() == [f"{protocol}-done".encode()], (protocol, run)
                 assert [called for _, called, _ in requests] == [False, True], (protocol, requests)
-                if protocol == "responses":
+                if protocol == "chat":
+                    assert b"cost: ~$0.014000]" in run.stderr, run.stderr
+                elif protocol == "responses":
+                    assert b"cost: $0.250000" in run.stderr, run.stderr
                     kind = "function_call" if functions else "custom_tool_call"
                     types = [item["type"] for item in requests[-1][2]["input"]]
                     assert kind in types and f"{kind}_output" in types, types
+                else:
+                    assert b"cost:" not in run.stderr, run.stderr
         finally:
             server.shutdown()
 

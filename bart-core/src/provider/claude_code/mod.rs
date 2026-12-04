@@ -262,6 +262,19 @@ impl Route {
     }
 }
 
+fn result_cost(frame: &serde_json::Value) -> Option<f64> {
+    use super::cost::amount;
+    amount(&frame["total_cost_usd"]).or_else(|| {
+        let models = frame["modelUsage"].as_object()?;
+        if models.is_empty() {
+            return None;
+        }
+        models
+            .values()
+            .try_fold(0.0, |sum, model| Some(sum + amount(&model["costUSD"])?))
+    })
+}
+
 impl Connection {
     async fn settle(&mut self) -> bool {
         match self.state {
@@ -444,13 +457,12 @@ impl Connection {
                     self.peer.finish_turn()?;
                     let (max_tokens, saw_tool_use) = self.output.take_stop_flags();
                     let mut assistant = self.output.take(request, true);
-                    if let Some(total) = frame["total_cost_usd"]
-                        .as_f64()
+                    if let Some(total) = result_cost(&frame)
                         .filter(|total| total.is_finite() && *total >= self.reported_cost)
                     {
                         if let Some(usage) = &mut assistant.usage {
-                            usage.cost = Some(total - self.reported_cost);
-                            usage.cost_is_estimate = true;
+                            usage.cost =
+                                Some(crate::history::Cost::Estimated(total - self.reported_cost));
                         }
                         self.reported_cost = total;
                     }

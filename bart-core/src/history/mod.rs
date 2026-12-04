@@ -550,6 +550,9 @@ impl SavedArtifact {
     }
 }
 
+mod cost;
+pub use cost::Cost;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -558,9 +561,8 @@ pub struct Usage {
     pub cache_write_tokens: Option<u64>,
     pub output_tokens: u64,
     pub reasoning_tokens: Option<u64>,
-    pub cost: Option<f64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cost_is_estimate: bool,
+    #[serde(flatten, with = "cost::fields")]
+    pub cost: Option<Cost>,
 }
 
 pub fn message_len(message: &Message) -> usize {

@@ -749,11 +749,11 @@ impl App {
             };
             Span::styled(label, style)
         });
-        let usage = &accounting.usage;
-        let cost = usage
+        let cost = accounting
+            .usage
             .cost
-            .filter(|cost| cost.is_finite() && *cost >= 0.0)
-            .map(|cost| Span::raw(format_cost(cost.abs(), usage.cost_is_estimate)));
+            .filter(|cost| cost.usd().is_finite() && cost.usd() >= 0.0)
+            .map(|cost| Span::raw(format_cost(cost)));
         [
             Some(Span::raw(self.info.confinement.label()).bold()),
             context,
@@ -843,8 +843,9 @@ fn compact_tokens(tokens: u64) -> String {
     }
 }
 
-fn format_cost(cost: f64, estimate: bool) -> String {
-    let prefix = if estimate { "~" } else { "" };
+fn format_cost(amount: crate::history::Cost) -> String {
+    let prefix = if amount.is_estimated() { "~" } else { "" };
+    let cost = amount.usd().abs();
     if cost > 0.0 && cost < 0.0005 {
         format!("{prefix}<$0.001")
     } else {

@@ -472,8 +472,7 @@ async fn retained_usage_survives_compaction_and_replay_but_rewinds_with_history(
     let usage = Usage {
         input_tokens: 911_348,
         output_tokens: 42,
-        cost: Some(1.5),
-        cost_is_estimate: false,
+        cost: Some(crate::history::Cost::Reported(1.5)),
         cache_read_tokens: Some(900_000),
         cache_write_tokens: None,
         reasoning_tokens: None,
@@ -484,7 +483,7 @@ async fn retained_usage_survives_compaction_and_replay_but_rewinds_with_history(
     }
     let original = conversation.usage();
     assert_eq!(original.output_tokens, Some(42));
-    assert_eq!(original.cost, Some(1.5));
+    assert_eq!(original.cost, Some(crate::history::Cost::Reported(1.5)));
     let masked = vec![Message::Instruction("masked history".into())];
     let checkpoint = Estimate {
         messages: 1,

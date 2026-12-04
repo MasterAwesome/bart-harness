@@ -190,7 +190,6 @@ fn provider_reported_usage_prevents_false_two_stage_split_and_tail_retains_recen
             cache_read_tokens: None,
             cache_write_tokens: None,
             cost: None,
-            cost_is_estimate: false,
         });
     }
     let history = [

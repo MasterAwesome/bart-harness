@@ -14,6 +14,7 @@ mod chat;
 mod chatgpt;
 mod claude_code;
 mod config;
+mod cost;
 mod error;
 mod gemini;
 mod http;

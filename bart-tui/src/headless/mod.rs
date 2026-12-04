@@ -398,21 +398,16 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             Event::Responded(Some(usage)) => {
                 let unknown = || "?".to_owned();
                 self.stderr_line(format_args!(
-                    "[tokens: {} in ({} cached), {} out; cost: {}]",
+                    "[tokens: {} in ({} cached), {} out{}]",
                     usage.input_tokens,
                     usage
                         .cache_read_tokens
                         .map_or_else(unknown, |n| n.to_string()),
                     usage.output_tokens,
-                    usage.cost.map_or_else(unknown, |cost| format!(
-                        "{}${cost:.6}{}",
-                        if usage.cost_is_estimate { "~" } else { "" },
-                        if usage.cost_is_estimate {
-                            " reported"
-                        } else {
-                            ""
-                        }
-                    ))
+                    usage.cost.map_or_else(String::new, |cost| match cost {
+                        bart_core::history::Cost::Reported(usd) => format!("; cost: ${usd:.6}"),
+                        bart_core::history::Cost::Estimated(usd) => format!("; cost: ~${usd:.6}"),
+                    })
                 ));
             }
         }
