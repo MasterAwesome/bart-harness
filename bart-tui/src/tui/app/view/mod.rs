@@ -21,6 +21,7 @@ const WIDE_STATUS_WIDTH: usize = 100;
 enum HintContext {
     Mention,
     SlashMention,
+    Skill,
     Slash,
     Command,
     Normal,
@@ -497,6 +498,10 @@ impl App {
         };
         let units: &[&str] = match context {
             HintContext::Mention => &["Esc dismiss", "Enter/Tab complete"],
+            HintContext::Skill if self.turn.is_some() => {
+                &[interrupt, "Tab complete", "Enter steer", "↑/↓ select"]
+            }
+            HintContext::Skill => &["Tab complete", "Enter send", "↑/↓ select"],
             HintContext::SlashMention => &["Esc dismiss", "Enter command", "Tab complete"],
             HintContext::Slash if self.turn.is_some() && width < 40 => {
                 &[interrupt, "Tab run", "Enter run", "↑/↓ select"]
@@ -593,12 +598,16 @@ impl App {
 
     fn draw_live(&mut self, frame: &mut Frame, area: Rect) -> HintContext {
         let find_mode = self.surface.is_none() && self.scrollback.search().in_mode();
+        let block = ratatui::widgets::Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().dim())
+            .padding(ratatui::widgets::Padding::horizontal(1));
         let (menu, context) = if find_mode
             || matches!(&self.surface, Some(Surface::Approval(answer)) if answer.answer.pending())
         {
             (Vec::new(), HintContext::Normal)
         } else {
-            self.menu_rows()
+            self.menu_rows(usize::from(block.inner(area).width.saturating_sub(2)))
         };
         let transcript_rows = u16::from(find_mode);
         let menu_height = u16::try_from(menu.len() + 2)
@@ -637,10 +646,6 @@ impl App {
         let Some(menu_area) = menu_area else {
             return context;
         };
-        let block = ratatui::widgets::Block::bordered()
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::new().dim())
-            .padding(ratatui::widgets::Padding::horizontal(1));
         let area = block.inner(menu_area);
         frame.render_widget(block, menu_area);
         let selected = self.drafts.menu.min(menu.len().saturating_sub(1));
@@ -668,7 +673,7 @@ impl App {
         context
     }
 
-    fn menu_rows(&self) -> (Vec<Vec<Span<'static>>>, HintContext) {
+    fn menu_rows(&self, width: usize) -> (Vec<Vec<Span<'static>>>, HintContext) {
         let found = self.mentions();
         if !found.is_empty() {
             return (
@@ -703,16 +708,35 @@ impl App {
         }
         let menu = self.menu();
         let context = if !menu.is_empty() {
-            HintContext::Slash
+            match menu[self.drafts.menu.min(menu.len() - 1)] {
+                super::keys::Suggestion::Skill(_) => HintContext::Skill,
+                super::keys::Suggestion::Command(_) => HintContext::Slash,
+            }
         } else if parse_slash(self.drafts.composer.text()).is_some() {
             HintContext::Command
         } else {
             HintContext::Normal
         };
+        let name_width = menu
+            .iter()
+            .map(|item| text_width(item.label().0))
+            .max()
+            .unwrap_or(0)
+            .clamp(8, 24);
         (
             menu.into_iter()
-                .map(|(_, name, about)| {
-                    vec![Span::raw(format!("/{name:<8} ")).bold(), Span::raw(about)]
+                .map(|item| {
+                    let (name, about) = item.label();
+                    let label = clip_end(&format!("/{name}"), width);
+                    let label_width = text_width(&label);
+                    let gap = name_width
+                        .saturating_add(2)
+                        .saturating_sub(label_width)
+                        .max(1)
+                        .min(width.saturating_sub(label_width));
+                    let name = Span::raw(format!("{label}{}", " ".repeat(gap))).bold();
+                    let about = clip_end(about, width.saturating_sub(name.width()));
+                    vec![name, Span::raw(about)]
                 })
                 .collect(),
             context,

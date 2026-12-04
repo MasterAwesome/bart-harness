@@ -371,4 +371,17 @@ impl App {
             self.drafts.files = Some(files);
         }
     }
+
+    pub(in crate::tui) fn load_skills(&mut self) {
+        self.start_task(Task::Skills);
+    }
+
+    pub(super) fn skills_loaded(&mut self, mut skills: Vec<crate::agent::SkillSummary>) {
+        skills.retain(|skill| {
+            !keys::COMMANDS
+                .iter()
+                .any(|(_, known, _)| *known == skill.name)
+        });
+        self.drafts.skills = skills;
+    }
 }

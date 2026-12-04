@@ -210,6 +210,7 @@ async fn launched(
         screen.size().map_err(failed)?,
         first_run,
     );
+    app.load_skills();
     let effects = match initial {
         Some(opened) => app.update(Msg::Attached(tasks::opened(opened).await)),
         None => app.update(Msg::Begin),

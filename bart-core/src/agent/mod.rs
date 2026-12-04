@@ -9,6 +9,7 @@ mod prompt;
 mod request;
 mod routing;
 mod skills;
+pub use skills::{SkillSummary, skill_summaries};
 mod tools;
 pub use input::{FULL as INPUT_FULL, Inbox, Input, InputSize, fits as inputs_fit};
 pub use journal::Journal;

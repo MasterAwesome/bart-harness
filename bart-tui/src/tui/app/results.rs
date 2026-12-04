@@ -92,6 +92,7 @@ impl App {
                 Ok(index) => self.files_indexed(index),
                 Err(error) => self.set_status(StatusKind::Error, error),
             },
+            TaskResult::SkillsLoaded(skills) => self.skills_loaded(skills),
             TaskResult::McpToggled(name, result) => self.mcp_done(&name, result),
             TaskResult::Deleted(id, result) => self.deleted(&id, result),
         }
@@ -118,6 +119,7 @@ impl App {
             ] {
                 self.cancel_task(kind);
             }
+            let skills = std::mem::take(&mut self.drafts.skills);
             let mut work = std::mem::take(&mut self.work);
             work.preferences = None;
             let effects = std::mem::take(&mut self.effects);
@@ -128,6 +130,7 @@ impl App {
                 self.geometry.size,
                 self.first_run,
             );
+            self.drafts.skills = skills;
             self.work = work;
             self.effects = effects;
         }

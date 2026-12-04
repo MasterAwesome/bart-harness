@@ -149,6 +149,7 @@ struct Drafts {
     pastes: Option<crate::tool::Artifacts>,
     next_paste: usize,
     menu: usize,
+    skills: Vec<crate::agent::SkillSummary>,
     files: Option<super::mention::Index>,
     mention_closed: bool,
 }
@@ -193,6 +194,7 @@ impl Default for Drafts {
             pastes: None,
             next_paste: 1,
             menu: 0,
+            skills: Vec::new(),
             files: None,
             mention_closed: false,
         }

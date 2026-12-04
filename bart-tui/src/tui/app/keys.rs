@@ -49,6 +49,21 @@ pub(super) const COMMANDS: [(Slash, &str, &str); 13] = [
     (Slash::Quit, "quit", "leave bart"),
 ];
 
+#[derive(Clone, Copy)]
+pub(super) enum Suggestion<'a> {
+    Command(&'static (Slash, &'static str, &'static str)),
+    Skill(&'a crate::agent::SkillSummary),
+}
+
+impl<'a> Suggestion<'a> {
+    pub(super) fn label(self) -> (&'a str, &'a str) {
+        match self {
+            Self::Command((_, name, about)) => (name, about),
+            Self::Skill(skill) => (&skill.name, skill.description.as_deref().unwrap_or("skill")),
+        }
+    }
+}
+
 pub(super) fn parse_slash(text: &str) -> Option<(Slash, Option<String>)> {
     let text = text.strip_prefix('/')?;
     let (name, argument) = text
@@ -140,12 +155,7 @@ impl App {
                     self.scrollback.clear_selection();
                 }
                 self.composer_key(key);
-                if self.wants_files()
-                    && !self.active_task(Kind::Files)
-                    && let Some(session) = &self.session
-                {
-                    self.start_task(Task::Files(session.context.cwd.clone()));
-                }
+                self.sync_file_completions();
             }
             Event::Paste(text) => {
                 if let Some(Surface::Viewer(viewer, _)) = &mut self.surface {
@@ -161,12 +171,22 @@ impl App {
                     }
                 } else {
                     self.paste_visible(&text);
+                    self.sync_file_completions();
                 }
             }
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::FocusGained => self.effects.push(Effect::Clear),
             Event::Resize(..) => self.resize_pending(),
             _ => {}
+        }
+    }
+
+    fn sync_file_completions(&mut self) {
+        if self.wants_files()
+            && !self.active_task(Kind::Files)
+            && let Some(session) = &self.session
+        {
+            self.start_task(Task::Files(session.context.cwd.clone()));
         }
     }
 
@@ -309,6 +329,55 @@ impl App {
             };
             return true;
         }
+        let menu = self.menu();
+        if !menu.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    self.drafts.menu = self.drafts.menu.min(menu.len() - 1).saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Down => {
+                    self.drafts.menu = (self.drafts.menu + 1).min(menu.len() - 1);
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::Tab
+                    if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+                {
+                    let command = match menu[self.drafts.menu.min(menu.len() - 1)] {
+                        Suggestion::Command((command, name, _)) => {
+                            if self.active_task(Kind::Skills) && self.slash_query() != Some(*name) {
+                                return true;
+                            }
+                            *command
+                        }
+                        Suggestion::Skill(skill) => {
+                            let name = &skill.name;
+                            let submit = key.code == KeyCode::Enter;
+                            let text = format!("/{name}{}", if submit { "" } else { " " });
+                            self.drafts.composer.set(text);
+                            self.drafts.menu = 0;
+                            return !submit;
+                        }
+                    };
+                    self.cancel_task(Kind::Image);
+                    self.drafts.composer.clear();
+                    self.drafts.images.clear();
+                    self.drafts.browsing = None;
+                    self.drafts.menu = 0;
+                    self.command(command, None);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.active_task(Kind::Skills)
+            && self.slash_query().is_some()
+            && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            && !alt
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            return true;
+        }
         if key.code == KeyCode::Enter
             && !alt
             && !key.modifiers.contains(KeyModifiers::SHIFT)
@@ -325,7 +394,7 @@ impl App {
         if !found.is_empty() {
             match key.code {
                 KeyCode::Up => {
-                    self.drafts.menu = self.drafts.menu.saturating_sub(1);
+                    self.drafts.menu = self.drafts.menu.min(found.len() - 1).saturating_sub(1);
                     return true;
                 }
                 KeyCode::Down => {
@@ -347,32 +416,6 @@ impl App {
                 }
                 KeyCode::Esc => {
                     self.drafts.mention_closed = true;
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        let menu = self.menu();
-        if !menu.is_empty() {
-            match key.code {
-                KeyCode::Up => {
-                    self.drafts.menu = self.drafts.menu.saturating_sub(1);
-                    return true;
-                }
-                KeyCode::Down => {
-                    self.drafts.menu = (self.drafts.menu + 1).min(menu.len() - 1);
-                    return true;
-                }
-                KeyCode::Enter | KeyCode::Tab
-                    if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) =>
-                {
-                    let (command, _, _) = menu[self.drafts.menu.min(menu.len() - 1)];
-                    self.cancel_task(Kind::Image);
-                    self.drafts.composer.clear();
-                    self.drafts.images.clear();
-                    self.drafts.browsing = None;
-                    self.drafts.menu = 0;
-                    self.command(command, None);
                     return true;
                 }
                 _ => {}
@@ -671,16 +714,24 @@ impl App {
         }
     }
 
-    pub(super) fn menu(&self) -> Vec<(Slash, &'static str, &'static str)> {
-        let Some(typed) = self.drafts.composer.text().strip_prefix('/') else {
+    pub(super) fn slash_query(&self) -> Option<&str> {
+        let typed = self.drafts.composer.text().strip_prefix('/')?;
+        (!typed.contains(char::is_whitespace)).then_some(typed)
+    }
+
+    pub(super) fn menu(&self) -> Vec<Suggestion<'_>> {
+        let Some(typed) = self.slash_query() else {
             return Vec::new();
         };
-        if typed.contains(char::is_whitespace) {
-            return Vec::new();
+        let mut matches: Vec<_> = COMMANDS
+            .iter()
+            .map(Suggestion::Command)
+            .chain(self.drafts.skills.iter().map(Suggestion::Skill))
+            .filter(|item| item.label().0.starts_with(typed))
+            .collect();
+        if let Some(exact) = matches.iter().position(|item| item.label().0 == typed) {
+            matches[..=exact].rotate_right(1);
         }
-        COMMANDS
-            .into_iter()
-            .filter(|(_, name, _)| name.starts_with(typed))
-            .collect()
+        matches
     }
 }

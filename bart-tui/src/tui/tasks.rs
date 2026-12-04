@@ -68,6 +68,7 @@ pub(super) enum Kind {
     Open,
     Image,
     Files,
+    Skills,
     Mcp,
     Prepare,
     Delete,
@@ -85,6 +86,7 @@ impl Kind {
             | Self::Sessions
             | Self::Image
             | Self::Files
+            | Self::Skills
             | Self::Prepare
             | Self::Copy => true,
             Self::Open
@@ -128,6 +130,7 @@ pub(super) enum TaskResult {
     Providers(Option<picker::Route>, Result<Vec<picker::Entry>, String>),
     ImageRead(Result<Option<InlineImage>, String>),
     FilesIndexed(Result<super::mention::Index, String>),
+    SkillsLoaded(Vec<crate::agent::SkillSummary>),
     McpToggled(String, Result<(bool, Option<String>), String>),
     Deleted(String, Result<(), String>),
 }
@@ -246,6 +249,7 @@ pub(super) enum Task {
     Open(Box<Opening>),
     Image,
     Files(PathBuf),
+    Skills,
     Mcp {
         name: String,
         config: PathBuf,
@@ -293,6 +297,7 @@ impl Task {
             Self::Open(..) => Kind::Open,
             Self::Image => Kind::Image,
             Self::Files(..) => Kind::Files,
+            Self::Skills => Kind::Skills,
             Self::Mcp { .. } => Kind::Mcp,
             Self::Prepare { .. } => Kind::Prepare,
             Self::Delete(..) => Kind::Delete,
@@ -441,6 +446,11 @@ impl Task {
                 tokio::task::spawn_blocking(move || super::mention::index(&root))
                     .await
                     .map_err(|e| format!("cannot index files: {e}")),
+            ),
+            Self::Skills => TaskResult::SkillsLoaded(
+                tokio::task::spawn_blocking(crate::agent::skill_summaries)
+                    .await
+                    .unwrap_or_default(),
             ),
             Self::Mcp {
                 name,
