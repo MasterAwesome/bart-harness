@@ -2595,7 +2595,7 @@ assert json.loads(r.stdout) == list(range(20000))
 try:
     r.stderr
 except BartError as error:
-    assert 'not UTF-8' in str(error)
+    assert 'cell[1].stderr[1].read_bytes()' in str(error)
 else:
     raise AssertionError('binary stderr was silently decoded')
 assert r.stdout_file.incomplete is None and r.stderr_file.incomplete is None

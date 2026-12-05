@@ -351,7 +351,7 @@ class Result:
                 raise BartError(f"{name} capture exceeds 64 MiB; inspect {name}_file.path")
             return data.decode("utf-8")
         except UnicodeDecodeError:
-            raise BartError(f"{name} is not UTF-8; use {name}_file.path.read_bytes() for exact bytes") from None
+            raise BartError(f"{name} is not UTF-8; use {stream._reference}.read_bytes() for exact bytes") from None
         except OSError as error:
             raise BartError(f"cannot read {name} capture: {_reason(error)}; inspect its saved reference") from None
 
