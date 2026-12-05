@@ -114,7 +114,14 @@ fn header(surface: &Surface<'_>) -> String {
     format!(
         "Cells run in one persistent interpreter that starts in the working directory; \
          variables and imports last until it restarts. The standard library and user-installed \
-         packages are importable. Already imported: collections, json, os, pathlib, re, sys, time.\n\n\
+         packages are importable (importlib.reload(m) after editing an imported module). \
+         Already imported: collections, json, os, pathlib, re, sys, time.\n\n\
+         Batch steps when the next action is already known; split when an observation determines \
+         what to do next. Use write()/edit() for files. Import and compute here, not via python -c; use run for CLI or interpreter-specific tests.\n\n\
+         A cell is not transactional: writes, edits, commands and MCP calls that finished before \
+         an exception stay in effect. Do not call os.chdir(): read, write, edit and open follow \
+         it, but run and bg_run keep resolving from the session directory; pass paths or cwd=. \
+         Do not rebind cell, image, paste or history; they stay hidden until you del the name.\n\n\
          The stub below documents the built-in helpers. Call them; do not redeclare them.\n\n\
          To look at something, call read or run bare, one call per line. Each prints a labeled \
          view: the path with numbered lines, or the exit code with the output.\n\n\
@@ -304,6 +311,7 @@ class Job(Result):
 {wait}    def kill(self) -> None: ...
 
 class Cell:
+    @auto_display
     def remaining(self) -> Text:
         """Call with no arguments when this cell's notice names it and you need the rest.
         Each call shows the next part. To re-read, use read(cell[N].output); do not compute offsets."""
