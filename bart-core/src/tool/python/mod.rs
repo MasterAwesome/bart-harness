@@ -272,7 +272,7 @@ fn types(one_turn: bool, display: bool) -> String {
     let display = if display {
         format!(
             r#"def display(*images: str | PathLike[str] | Image) -> None:
-    """Show image files (PNG, JPEG, GIF, WebP) or PIL images: display("plot.png"); display(image[1])
+    """Show image files (PNG, JPEG, GIF, WebP, or plain-header 8-bit P6 PPM) or PIL images: display("plot.png"); display(image[1])
     A PIL image as the final expression is shown too; print(path) shows only text.
     At most {image_mib} MiB each."""
 

@@ -1950,6 +1950,22 @@ async fn an_adopted_foreground_job_is_reachable_and_numbered_as_a_job() {
 }
 
 #[tokio::test]
+async fn display_accepts_a_binary_ppm_and_rejects_a_truncated_raster() {
+    let dir = TempDir::new("python-display-ppm");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let path = dir.path().join("frame.ppm");
+    fs::write(&path, b"P6\n2 1\n255\n #\n\xff\x80\0").unwrap();
+    let output = cell(&context, "display('frame.ppm')").await;
+    assert!(!output.is_error(), "{}", output.text);
+    assert_eq!(output.images.len(), 1);
+    assert_eq!(output.images[0].media_type(), "image/png");
+    fs::write(path, b"P6\n2 1\n255\nabc").unwrap();
+    let output = cell(&context, "display('frame.ppm')").await;
+    assert!(output.is_error() && output.images.is_empty());
+    assert!(output.text.contains("raster size"), "{}", output.text);
+}
+
+#[tokio::test]
 async fn showing_a_saved_image_again_names_it_without_its_path() {
     let dir = TempDir::new("python-image-again");
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);

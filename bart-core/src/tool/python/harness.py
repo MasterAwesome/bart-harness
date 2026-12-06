@@ -1493,8 +1493,34 @@ def _is_image(value):
     return isinstance(value, getattr(sys.modules.get("PIL.Image"), "Image", ()))
 
 
+def _ppm_png(data):
+    if len(data) > MAX_IMAGE_BYTES:
+        raise BartError("the image is larger than 10 MiB")
+    # Stop at the separator after 255. The next pixel can itself start with whitespace or '#'.
+    header = re.match(rb"P6\s+([0-9]{1,5})\s+([0-9]{1,5})\s+255(?:\r\n|[ \t\r\n])", data)
+    if header is None:
+        raise BartError("expected a binary P6 PPM with a plain header and max value 255")
+    width, height = map(int, header.groups())
+    if not (0 < width <= 16384 and 0 < height <= 16384):
+        raise BartError("PPM dimensions must be between 1 and 16384")
+    pixels = memoryview(data)[header.end():]
+    stride = width * 3
+    if len(pixels) != stride * height:
+        raise BartError("PPM raster size does not match its dimensions")
+    import struct
+    import zlib
+    def chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind)))
+    scanlines = b"".join(b"\0" + pixels[i:i + stride] for i in range(0, len(pixels), stride))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(scanlines, 1)) + chunk(b"IEND", b""))
+    if len(png) > MAX_IMAGE_BYTES:
+        raise BartError("the converted image is larger than 10 MiB")
+    return png
+
+
 def display(*images):
-    """Shows you images after this cell's result: image file paths (PNG, JPEG, GIF or WebP) or
+    """Shows you images after this cell's result: image file paths (PNG, JPEG, GIF, WebP or plain-header 8-bit binary PPM) or
     PIL images."""
     if "display" not in helpers:
         raise BartError("the current model does not accept image input")
@@ -1508,6 +1534,8 @@ def display(*images):
         file, _ = _open_regular(path)
         with file:
             data = file.read(MAX_IMAGE_BYTES + 1)
+        if data.startswith(b"P6"):
+            data = _ppm_png(data)
         saved = pathlib.Path(path)
         stem = saved.name.split(".", 1)[0]
         label = (_bart("image", f"image[{stem[6:]}]") if saved.parent == _SAVED and stem.startswith("image-")
