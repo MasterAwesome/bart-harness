@@ -177,20 +177,20 @@ def _call(name, **arguments):
             raise BartError(reply["error"])
         return reply["result"]
     # Search and image delivery are reported by Rust. Job snapshots are internal accessors.
-    if name in ("web_search", "image", "job", "remaining", "run_numbers", "run_read", "run_export"):
+    if name in ("web_search", "mcp_batch", "image", "job", "remaining", "run_numbers", "run_read", "run_export"):
         return invoke()
     if name in ("run", "background"):
         argv = arguments["argv"]
         command = shlex.join(argv) if all(type(arg) is str for arg in argv) else "invalid argv"
         title = f"{'run' if name == 'run' else 'bg_run'}({command})"
-    elif name.startswith("mcp"):
-        public = "mcp" if name == "mcp_call" else name.replace("mcp_", "mcp.", 1)
-        target = arguments.get("server") or ""
-        if "tool" in arguments:
-            target += "/" + arguments["tool"]
-        elif arguments.get("query") is not None:
-            target += f", query={arguments['query']!r}" if target else f"query={arguments['query']!r}"
-        title = f"{public}({target})"
+    elif name == "mcp_call":
+        title = f"mcp({arguments['server']}/{arguments['tool']})"
+    elif name == "mcp_find":
+        scope, query = arguments["scope"], arguments["query"]
+        parts = [] if scope is None else [repr(scope)]
+        if query is not None:
+            parts.append(f"query={query!r}")
+        title = f"mcp.find({', '.join(parts)})"
     elif name == "kill":
         title = f"job[{arguments['job']}].kill()"
     elif name == "job_wait":
@@ -1544,47 +1544,92 @@ def display(*images):
 
 
 class Mcp:
-    """The MCP servers' tools. `mcp(server, tool, **arguments)` calls one and returns its structured
-    result, or its text."""
-
-    def __call__(self, server, tool, /, **arguments):
-        value, notes = self._invoke(server, tool, arguments, inline_images=False)
-        if notes:
-            _diagnostic(self._format_view(server, tool, notes))
-        return value
+    """Call a configured MCP tool and return its structured result, or its text."""
 
     @staticmethod
-    def _format_view(server, tool, parts):
-        header = _bart("mcp", f"{server}/{tool}")
+    def _target(target, arguments):
+        if not isinstance(target, str):
+            raise BartError("expected an MCP target string: server/tool")
+        server, _, tool = str.partition(target, "/")
+        if not server or not tool:
+            raise BartError("expected an MCP target: server/tool")
+        if not isinstance(arguments, dict):
+            raise BartError("MCP arguments must be a dictionary; call not sent")
+        return server, tool, arguments
+
+    def __call__(self, target, arguments, /):
+        server, tool, arguments = self._target(target, arguments)
+        return self._invoke(server, tool, arguments, inline_images=False)
+
+    @staticmethod
+    def _format_view(target, parts):
+        header = _bart("mcp", target)
         return Text("\n".join(filter(None, (header, *parts))))
+
+    @staticmethod
+    def _json_view(value):
+        return Text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
     def _invoke(self, server, tool, arguments, *, inline_images):
         result = _call("mcp_call", server=server, tool=tool, arguments=arguments, inline_images=inline_images)
-        _changed[f"called MCP tool {tool} on {server}"] = None
+        _changed[f"called MCP tool {server}/{tool}"] = None
         notes = result["notes"]
-        if result["error"] is not None:
-            if notes:
-                _diagnostic(self._format_view(server, tool, notes))
+        if notes:
+            _diagnostic(self._format_view(f"{server}/{tool}", notes))
+        if "error" in result:
             raise BartError(result["error"])
-        value = result["value"]
-        return (Text(value) if isinstance(value, str) else value), notes
+        return result["value"]
 
-    def _view(self, server, tool, /, **arguments):
-        value, notes = self._invoke(server, tool, arguments, inline_images=True)
-        return self._format_view(server, tool, (*notes, repr(value)))
+    def _view(self, target, arguments, /):
+        server, tool, arguments = self._target(target, arguments)
+        return self._json_view(self._invoke(server, tool, arguments, inline_images=True))
 
-    def servers(self):
-        """Each server's current state as a dict."""
-        return _call("mcp_servers")
+    def batch(self, entries, /):
+        return self._batch(entries, inline_images=False)
 
-    def tools(self, server=None, query=None):
-        """Tool names with their first description line: one server's, or all servers' matching
-        `query` (case-insensitive)."""
-        return Text(_call("mcp_tools", server=server, query=query))
+    def _batch_view(self, entries, /):
+        return self._json_view(self._batch(entries, inline_images=True))
 
-    def describe(self, server, tool):
-        """A tool's full description and input schema."""
-        return Text(_call("mcp_describe", server=server, tool=tool))
+    def _batch(self, entries, *, inline_images):
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, (list, tuple)) or len(entry) != 2 or not isinstance(entry[0], str)
+            for entry in entries
+        ):
+            raise BartError("MCP batch expects a list of (target, arguments) pairs; no calls sent")
+        rows = [None] * len(entries)
+        pending = []
+        for index, (target, arguments) in enumerate(entries):
+            try:
+                server, tool, arguments = self._target(target, arguments)
+                target.encode()
+                json.dumps(arguments, allow_nan=False, ensure_ascii=False).encode()
+            except (BartError, TypeError, ValueError, OverflowError, RecursionError) as error:
+                rows[index] = {"target": target, "status": "not_sent", "error": str(error)}
+                continue
+            pending.append({"index": index, "server": server, "tool": tool, "arguments": arguments})
+        if pending:
+            reply = _call("mcp_batch", calls=pending, inline_images=inline_images)
+            for request, row in zip(pending, reply, strict=True):
+                index = request["index"]
+                if notes := row.pop("notes", None):
+                    _diagnostic(self._format_view(f"[{index}] {row['target']}", notes))
+                if row["status"] != "not_sent":
+                    _changed[f"called MCP tool {row['target']}"] = None
+                rows[index] = row
+        return rows
+
+    def find(self, scope=None, *, query=None):
+        for name, value in (("scope", scope), ("query", query)):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise BartError(f"mcp.find {name} must be a string or None")
+            try:
+                str.encode(value)
+            except UnicodeEncodeError:
+                raise BartError(f"mcp.find {name} must be valid UTF-8") from None
+        result = _call("mcp_find", scope=scope, query=query)
+        print(f"{_bart('mcp', 'find')}\n{result}")
 
 
 _inventory_json_dumps = json.dumps
@@ -1686,7 +1731,11 @@ _VIEW_CALLABLE_HOOK = "__bart_view_callable__"
 
 def _view_callable(function):
     mcp = bart_builtins["mcp"]
-    return mcp._view if function is mcp else function
+    if function is mcp:
+        return mcp._view
+    if isinstance(function, types.MethodType) and function.__self__ is mcp and function.__func__ is Mcp.batch:
+        return mcp._batch_view
+    return function
 
 
 def _displayable(value):

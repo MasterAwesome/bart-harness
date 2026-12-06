@@ -756,6 +756,7 @@ impl Session {
         self.report_jobs(on_event).await;
         on_event.flush().await;
         self.refresh_model(on_event).await;
+        self.refresh_instructions();
         let budget = self.routing.context_budget()?;
         let full_window = budget.window();
         let context = self.route_context();

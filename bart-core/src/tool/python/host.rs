@@ -419,7 +419,7 @@ impl Running {
             let rest = std::mem::take(&mut self.emission.output);
             capture
                 .stream
-                .render(&rest, |line| capture.collector.line(line));
+                .render(&rest, |line, end| capture.collector.part(line, end));
         }
         capture.stream.finish(|line| capture.collector.line(line));
         end

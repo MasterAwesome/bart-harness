@@ -1,7 +1,6 @@
 """A stdio MCP server for Bart's tests: FIXTURE_MODERN selects 2026-07-28
 (`server/discover`), otherwise 2025-11-25 (`initialize`). Each mode rejects
- the other's handshake. Tools come in two pages. `spawn` starts a grandchild that should die with
-the server tree, even in a new session."""
+the other handshake. Tools come in two pages. `spawn` starts a grandchild in a new session."""
 import json
 import os
 import subprocess
@@ -36,14 +35,42 @@ if os.environ.get("FIXTURE_START_GATE"):
 
 PAGES = [
     [{"name": "echo", "description": "Echoes its arguments.\nMore detail.",
-      "inputSchema": {"type": "object", "properties": {"payload": {"description": "A zebra-striped value.",
-                                                        "properties": {"inner": {"description": "A kiwi-shaped part."}}}}}}],
-    [{"name": "fail", "description": "Always fails.", "inputSchema": {"type": "object"}},
+      "inputSchema": {
+          "type": "object",
+          "dependentRequired": {"payload": ["choice"]},
+          "$defs": {"Payload": {"type": "object", "properties": {
+              "inner": {"description": "A kiwi-shaped part.\r\n", "anyOf": [
+                  {"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+              "mode": {"type": "string", "enum": ["exact", "prefix"]},
+          }}},
+          "properties": {
+              "payload": {"$ref": "#/$defs/Payload", "default": None, "description": "A zebra-striped value.\u202e\u0085"},
+              "choice": {"oneOf": [{"const": 42}, {"type": "array", "items": {"type": "string"}}]},
+              "attributes": {"type": "object", "additionalProperties": {"type": "integer"}},
+              "direction": {"type": ["string", "null"], "enum": ["asc", "desc", None], "default": None},
+              "samples": {"type": ["array", "null"], "items": {"type": "string"}},
+              "point": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+                        "minItems": 2, "items": False},
+              "bounds": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                         "minItems": 2, "maxItems": 2},
+              "strict": {"type": "object", "properties": {"key": {"type": "string"}},
+                         "unevaluatedProperties": False},
+              "ratio": {"anyOf": [{"type": "integer"}, {"type": "number"}]},
+              "profile": {"type": ["object", "null"], "properties": {"id": {"type": "string"}}},
+              "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                       "default": None},
+              "metric": {"type": "number", "minimum": 0, "default": 0, "description": "Metric.\n"},
+              "labels": {"type": "object", "patternProperties": {"^tag": {"type": "string"}},
+                         "additionalProperties": False, "description": "Tags."},
+          },
+      },
+      "outputSchema": {"type": "object", "description": "Echoed arguments.\u007f"}}],
+    [{"name": "fail", "description": "Always fails.", "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {}, "additionalProperties": False}},
      {"name": "spawn", "description": "Starts a sleeping grandchild; returns its pid.", "inputSchema": {"type": "object"}},
      {"name": "hang", "description": "Never answers.", "inputSchema": {"type": "object"}},
      {"name": "mixed", "description": "Structured data with extra content.", "inputSchema": {"type": "object"}},
      {"name": "broken", "description": "Fails with a picture.", "inputSchema": {"type": "object"}},
-     {"name": "text", "description": "Returns plain text.", "inputSchema": {"type": "object"}},
+     {"name": "text", "description": "Returns plain text.", "inputSchema": {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"text": {"type": "string"}}}},
      {"name": "env", "description": "Reports its environment.", "inputSchema": {"type": "object"}}],
 ]
 PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="

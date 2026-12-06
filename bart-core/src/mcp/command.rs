@@ -216,7 +216,7 @@ pub async fn command(command: Command, config_dir: &Path, store: &Store) -> Resu
 }
 
 pub(super) async fn get_tools(registry: &Registry, name: &str) -> Result<String, String> {
-    let result = registry.tools(Some(name), None).await;
+    let result = registry.browse(name).await;
     let closed = registry.close().await;
     match (result, closed) {
         (Ok(tools), Ok(())) => Ok(tools),

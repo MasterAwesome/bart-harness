@@ -836,24 +836,31 @@ impl Collector {
 
     pub(in crate::tool) fn line(&mut self, text: &str) {
         for line in text.split('\n') {
-            self.physical_line(line);
+            self.part(line, true);
         }
     }
 
-    fn physical_line(&mut self, line: &str) {
-        self.lines = self.lines.saturating_add(1);
-        self.bytes = self.bytes.saturating_add(line.len()).saturating_add(1);
+    pub(in crate::tool) fn part(&mut self, line: &str, terminated: bool) {
+        let newline = usize::from(terminated);
+        self.lines = self.lines.saturating_add(newline);
+        self.bytes = self
+            .bytes
+            .saturating_add(line.len())
+            .saturating_add(newline);
         self.chars = self
             .chars
             .saturating_add(line.chars().count())
-            .saturating_add(1);
-        self.output.write(line.as_bytes(), b"\n");
+            .saturating_add(newline);
+        self.output
+            .write(line.as_bytes(), if terminated { b"\n" } else { b"" });
         if !self.overflowed {
             let room = self.budget.saturating_sub(self.head.len());
             let end = line.floor_char_boundary(room.min(line.len()));
             self.head.push_str(&line[..end]);
-            if end == line.len() && self.head.len() < self.budget {
-                self.head.push('\n');
+            if end == line.len() && (!terminated || self.head.len() < self.budget) {
+                if terminated {
+                    self.head.push('\n');
+                }
             } else {
                 self.overflowed = true;
                 truncate_prefix(&mut self.head, self.budget);

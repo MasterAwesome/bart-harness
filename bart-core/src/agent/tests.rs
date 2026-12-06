@@ -1041,7 +1041,8 @@ async fn ending_a_session_stops_jobs_python_and_mcp_even_with_a_shared_context()
         .call("fx", "spawn", serde_json::Map::new())
         .await
         .unwrap()
-        .value;
+        .result
+        .unwrap();
     turn(&mut session, "start").await;
     let python = session
         .journal()
@@ -1848,7 +1849,7 @@ async fn mixed_mcp_images_reach_the_next_provider_request() {
         crate::history::test_support::PNG,
     )
     .unwrap();
-    let code = "display('pixel.png')\nfor _ in range(8): mcp('fx', 'mixed')\nmcp('fx', 'broken')";
+    let code = "display('pixel.png')\nfor _ in range(8): mcp('fx/mixed', {})\nmcp('fx/broken', {})";
     let (provider, requests) = serve(
         dir.path(),
         vec![
@@ -2938,6 +2939,23 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
     added.push(Message::User("Continue the second task".into()));
     original.extend(added.clone());
     session.journal.append(added.clone()).await;
+    let config = crate::mcp::Config::parse(
+        r#"{"mcpServers":{"just-enabled":{"command":"/missing-bart-test-server"}}}"#,
+    )
+    .unwrap();
+    let (_, settled) = session
+        .context
+        .reconfine(Confinement::Unrestricted, || {
+            crate::mcp::Registry::start(
+                &config,
+                crate::tool::test_support::place(dir.path(), Confinement::Unrestricted),
+                &crate::http_client::new(),
+                &crate::auth::Store::new(dir.path().join("auth.json")),
+            )
+        })
+        .await;
+    settled.unwrap();
+    assert!(!session.instructions.as_str().contains("just-enabled"));
     session.compact(|_: Event<'_>| {}).await.unwrap();
     let final_window = session.journal.model_context().messages().to_vec();
     assert_eq!(session.journal.compactions(), 2);
@@ -2950,6 +2968,11 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
             "no re-summarization of the lifetime transcript"
         );
         assert!(bodies[1].to_string().contains("FIRST_HANDOFF"));
+        assert!(!bodies[0].to_string().contains("just-enabled"));
+        let summary_request = bodies[1].to_string();
+        assert!(summary_request.contains("[Bart mcp: server list]"));
+        assert!(summary_request.contains("just-enabled"));
+        assert!(summary_request.contains("class _Mcp"));
         assert!(
             !bodies[1]
                 .to_string()
@@ -3723,7 +3746,7 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
         session.tool_context().confinement(),
         Confinement::Unrestricted
     );
-    let tools = tokio::time::timeout(Duration::from_secs(10), recovered.tools(Some("fx"), None))
+    let tools = tokio::time::timeout(Duration::from_secs(10), recovered.find(Some("fx"), None))
         .await
         .unwrap()
         .unwrap();

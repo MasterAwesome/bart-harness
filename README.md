@@ -51,7 +51,7 @@ The choice persists in `settings.json` as `"python": "system"`, `"python": "mana
 - **One persistent Python session instead of isolated tool calls.** Imports, parsed ASTs and JSON, helper functions and open handles persist across cells, letting one turn inspect, transform, edit and test without a separate model round-trip per action.
 - **Data stays out of prompt context until needed.** Assigning `text = read(path)` or capturing command output in Python variables lets the agent filter, parse and slice in interpreter memory instead of bloating conversation history with full files or long logs.
 - **Non-blocking background jobs with `bg_run`.** Servers, watchers and slow builds run asynchronously via `bg_run(..., notify=regex)` and wake the session on output matches or process exit instead of burning turns polling.
-- **Lazy MCP discovery without schema bloat.** Configured MCP tools are queried inside Python via `mcp.tools(...)` rather than injecting every server schema into every request.
+- **Lazy MCP discovery without schema bloat.** Configured MCP tools are queried inside Python via `mcp.find(...)` rather than injecting every server schema into every request.
 - **Step-level inspection and reversible turns.** Press **Ctrl+O** to inspect full Python code, stdout/stderr and diffs behind every cell, or use `/rewind` to roll conversation state back to an earlier message.
 
 ## Benchmarks

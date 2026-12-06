@@ -76,6 +76,12 @@ impl Entry {
     }
 }
 
+fn usable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.chars().any(crate::terminal_text::unsafe_character)
+}
+
 pub fn path(config_dir: &Path) -> PathBuf {
     config_dir.join("mcp.json")
 }
@@ -107,11 +113,10 @@ impl Config {
                 Err(format!("more than {MAX_SERVERS} servers"))
             }
             Value::Object(servers) => {
-                if servers.keys().any(|name| {
-                    name.is_empty() || name.chars().any(crate::terminal_text::unsafe_character)
-                }) {
+                if servers.keys().any(|name| !usable_name(name)) {
                     return Err(
-                        "server names must be nonempty, printable single-line strings".into(),
+                        "server names must be nonempty, printable single-line strings without '/'"
+                            .into(),
                     );
                 }
                 Ok(Self {
@@ -140,7 +145,7 @@ impl Config {
     }
 
     pub(super) fn add(&mut self, name: &str, entry: Entry) -> Result<(), String> {
-        if name.is_empty() || name.chars().any(crate::terminal_text::unsafe_character) {
+        if !usable_name(name) {
             return Err(format!("`{name}` is not a usable server name"));
         }
         if self.servers.contains_key(name) {

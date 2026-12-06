@@ -66,7 +66,7 @@ impl CellOutput {
         collector: &mut Collector,
         stream: &mut crate::tool::live::Stream,
     ) {
-        self.take_output(|bytes| stream.render(bytes, |line| collector.line(line)));
+        self.take_output(|bytes| stream.render(bytes, |line, end| collector.part(line, end)));
     }
     pub(super) fn take_output(&mut self, mut sink: impl FnMut(&[u8])) {
         if self.ended {

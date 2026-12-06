@@ -575,6 +575,23 @@ async fn timeout_gracefully_interrupts_and_preserves_state() {
 }
 
 #[tokio::test]
+async fn json_stdout_survives_long_lines_in_tool_results_and_saved_output() {
+    let dir = TempDir::new("python-json");
+    let context = session(dir.path(), Confinement::Unrestricted, 64 * 1024);
+    let result = cell(&context, r#"print(json.dumps("x " * 16385))"#).await;
+    assert_eq!(
+        serde_json::from_str::<String>(&result.text).unwrap(),
+        "x ".repeat(16385)
+    );
+    text(
+        &context,
+        "json.loads(cell[1].output.read_text()) == 'x ' * 16385",
+        "True",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn long_output_is_bounded_and_saved() {
     let dir = TempDir::new("python-shape");
     let context = session(dir.path(), Confinement::Unrestricted, 2000);
@@ -662,7 +679,7 @@ async fn cells_reach_mcp_servers() {
     let dir = TempDir::new("python-mcp");
     let fixture = include_str!("../../../mcp/fixtures/server.py");
     let config = crate::mcp::Config::parse(
-        &json!({ "mcpServers": { "com.example / staging'$": { "command": "python3", "args": ["-c", fixture] } } })
+        &json!({ "mcpServers": { "com.example staging'$": { "command": "python3", "args": ["-c", fixture] } } })
             .to_string())
     .unwrap();
     let client = reqwest::Client::new();
@@ -674,65 +691,90 @@ async fn cells_reach_mcp_servers() {
         &store,
     );
     let context = mcp_session(dir.path(), registry, Duration::from_secs(1));
-    assert!(
-        cell(&context, "mcp.servers()")
-            .await
-            .text
-            .contains("com.example / staging'$")
-    );
-    assert!(
-        cell(&context, "mcp.tools(query='echo')")
-            .await
-            .text
-            .contains("echo")
-    );
-    text(
+    let inventory = Box::pin(cell(&context, "find_state = 42\nmcp.find()")).await;
+    assert!(inventory.text.starts_with("[Bart mcp: find]\n"));
+    assert!(inventory.text.contains("com.example staging'$"));
+    let code = r#"mcp.find("com.example staging'$", query='echo')"#;
+    let mut live = context.live.start("python", code, None);
+    let scoped = super::call(&json!({"code": code}), "scope", &context, &live, None).await;
+    live.finish(scoped.status);
+    assert!(!scoped.is_error(), "{}", scoped.text);
+    assert!(live.activities().rows.iter().any(|a| a.title == code));
+    let found = cell(
         &context,
-        "r = mcp(\"com.example / staging'$\", 'echo', a=[1, 2])\nr['a'][1]",
-        "2",
+        r#"
+for kwargs in ({"scope": 123}, {"query": 123}, {"scope": "\ud800"}, {"query": "\udfff"}):
+    try:
+        mcp.find(**kwargs)
+    except BartError as error:
+        assert next(iter(kwargs)) in str(error)
+    else:
+        raise AssertionError("find accepted invalid input")
+assert find_state == 42
+assert mcp.find("com.example staging'$/echo") is None
+mcp.find("com.example staging'$/text")
+mcp.find("com.example staging'$/fail")
+"#,
     )
     .await;
-    text(
-        &context,
-        "r = mcp(\"com.example / staging'$\", 'echo', server='s', tool='t')\nr['server'] + r['tool']",
-        "'st'",
-    )
-    .await;
+    assert!(!found.is_error(), "{}", found.text);
+    assert!(
+        found
+            .text
+            .contains("mcp(\"com.example staging'$/echo\", args)")
+    );
+    assert!(found.text.contains(
+        "mcp(\"com.example staging'$/text\", args)\nReturns plain text.\n\nargs:\n  text?: str"
+    ));
+    assert!(found.text.contains(
+        "mcp(\"com.example staging'$/fail\", {})\nAlways fails.\n\nargs: {} (extra keys: forbidden)"
+    ));
+    assert!(
+        cell(&context, r#"mcp("com.example staging'$/echo", None)"#)
+            .await
+            .is_error()
+    );
     text(
         &context,
         r#"
 invoke = mcp
 def batch():
-    for i in range(2): invoke("com.example / staging'$", "echo", i=i)
+    for i in range(2): invoke("com.example staging'$/echo", {"i": i})
 batch()
-mcp("com.example / staging'$", "text", token="do not echo this")
+mcp("com.example staging'$/text", {"token": "do not echo this"})
 "#,
-        "[Bart mcp: com.example / staging'$/echo]\n{'i': 0}\n\
-         [Bart mcp: com.example / staging'$/echo]\n{'i': 1}\n\
-         [Bart mcp: com.example / staging'$/text]\nfirst\nsecond",
+        "{\"i\":0}\n{\"i\":1}\n\"first\\nsecond\"",
     )
     .await;
     text(
         &context,
-        r#"mcp("com.example / staging'$", "text", text="")"#,
-        "[Bart mcp: com.example / staging'$/text]",
+        r#"mcp("com.example staging'$/text", {"text": ""})"#,
+        r#""""#,
     )
     .await;
     text(
         &context,
         r#"
-structured = mcp("com.example / staging'$", "echo", a=[1, 2])
-plain = mcp("com.example / staging'$", "text")
+structured = mcp("com.example staging'$/echo", {"a": [1, 2]})
+plain = mcp("com.example staging'$/text", {})
 assert type(structured) is dict and structured == {"a": [1, 2]}
 assert plain == "first\nsecond"
-assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
+rows = mcp.batch([("com.example staging'$/fail", {}), ["com.example staging'$/echo", {"a": [1, 2]}]])
+assert len(rows) == 2 and rows[0]["status"] == "tool_error"
+assert rows[1] == {"target": "com.example staging'$/echo", "status": "ok", "value": structured}
+try:
+    mcp.batch(["com.example staging'$/echo"])
+except BartError as error:
+    assert "no calls sent" in str(error)
+else:
+    raise AssertionError("batch accepted a bare target")
 "#,
         "",
     )
     .await;
     let started = std::time::Instant::now();
     let hung = call(
-        &json!({ "code": "mcp(\"com.example / staging'$\", 'hang')" }),
+        &json!({ "code": "mcp(\"com.example staging'$/hang\", {})" }),
         &context,
     )
     .await;
@@ -743,7 +785,7 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
     assert!(hung.is_error(), "{}", hung.text);
     assert!(!hung.text.contains("is still running"), "{}", hung.text);
     text(&context, "6*7", "42").await;
-    let failed = cell(&context, "r = mcp(\"com.example / staging'$\", 'fail')").await;
+    let failed = cell(&context, "r = mcp(\"com.example staging'$/fail\", {})").await;
     assert!(
         failed.is_error() && failed.text.contains("it failed"),
         "{}",
@@ -751,17 +793,17 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
     );
     let assigned = cell(
         &context,
-        "r = mcp(\"com.example / staging'$\", 'mixed')\nassert r == {'rows': 2}",
+        "r = mcp(\"com.example staging'$/mixed\", {})\nassert r == {'rows': 2}",
     )
     .await;
     assert!(
         !assigned.is_error()
             && assigned
                 .text
-                .starts_with("[Bart mcp: com.example / staging'$/mixed]\nnote: rows are capped\n")
+                .starts_with("[Bart mcp: com.example staging'$/mixed]\nnote: rows are capped\n")
             && assigned.text.contains("file:///report.csv")
             && assigned.text.contains("[Bart image: saved as image[1]]")
-            && !assigned.text.contains("{'rows': 2}"),
+            && !assigned.text.contains(r#""rows":"#),
         "{}",
         assigned.text
     );
@@ -769,13 +811,13 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
     let viewed = cell(&context, "display(image[1])").await;
     assert!(!viewed.is_error(), "{}", viewed.text);
     assert_eq!(viewed.images.len(), 1);
-    let mixed = cell(&context, "mcp(\"com.example / staging'$\", 'mixed')").await;
+    let mixed = cell(&context, "mcp(\"com.example staging'$/mixed\", {})").await;
     assert!(
         mixed
             .text
-            .starts_with("[Bart mcp: com.example / staging'$/mixed]\nnote: rows are capped\n")
+            .starts_with("[Bart mcp: com.example staging'$/mixed]\nnote: rows are capped\n")
             && mixed.text.contains("file:///report.csv")
-            && mixed.text.ends_with("\n{'rows': 2}"),
+            && mixed.text.ends_with("\n{\"rows\":2}"),
         "{}",
         mixed.text
     );
@@ -783,7 +825,7 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
     for prefix in ["", "r = "] {
         let broken = cell(
             &context,
-            &format!("{prefix}mcp(\"com.example / staging'$\", 'broken')"),
+            &format!("{prefix}mcp(\"com.example staging'$/broken\", {{}})"),
         )
         .await;
         let bare = prefix.is_empty();
@@ -791,7 +833,7 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
             broken.is_error()
                 && broken
                     .text
-                    .starts_with("[Bart mcp: com.example / staging'$/broken]\n")
+                    .starts_with("[Bart mcp: com.example staging'$/broken]\n")
                 && broken.text.contains("render failed")
                 && broken.text.contains("file:///render.log")
                 && (bare || broken.text.contains("[Bart image: saved as image[2]]")),
@@ -800,6 +842,70 @@ assert json.dumps(mcp("com.example / staging'$", "echo", a=1)) == '{"a": 1}'
         );
         assert_eq!(broken.images.len(), usize::from(bare));
     }
+    let batch_assigned = cell(
+        &context,
+        r#"
+rows = mcp.batch([("com.example staging'$/text", {}), ("com.example staging'$/mixed", {})])
+assert type(rows[0]["value"]) is str and rows[0]["value"] == "first\nsecond"
+rows[0]["value"]
+"#,
+    )
+    .await;
+    assert!(
+        !batch_assigned.is_error()
+            && batch_assigned.text.starts_with(
+                "[Bart mcp: [1] com.example staging'$/mixed]\nnote: rows are capped\n"
+            )
+            && batch_assigned
+                .text
+                .contains("[Bart image: saved as image[3]]")
+            && batch_assigned.text.ends_with("\n'first\\nsecond'"),
+        "{}",
+        batch_assigned.text
+    );
+    assert!(batch_assigned.images.is_empty());
+    let batch_view = cell(
+        &context,
+        r#"mcp.batch([
+            ("com.example staging'$/echo", {"a": 1}),
+            ("com.example staging'$/text", {}),
+            ("com.example staging'$/text", {"text": ""}),
+            ("bad\ntarget", {}),
+            ("com.example staging'$/mixed", {}),
+            ("com.example staging'$/broken", {}),
+        ])"#,
+    )
+    .await;
+    assert!(!batch_view.is_error(), "{}", batch_view.text);
+    let (notes, value) = batch_view.text.rsplit_once('\n').unwrap();
+    assert!(
+        notes.contains("[4] com.example staging'$/mixed")
+            && notes.contains("note: rows are capped")
+    );
+    assert!(
+        notes.contains("[5] com.example staging'$/broken") && notes.contains("file:///render.log")
+    );
+    let rows: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 6);
+    assert_eq!(rows[0]["value"], json!({"a":1}));
+    assert_eq!(rows[1]["value"], "first\nsecond");
+    assert_eq!(rows[2]["value"], "");
+    assert_eq!(rows[3]["status"], "not_sent");
+    assert_eq!(rows[3]["target"], "bad\ntarget");
+    assert_eq!(rows[4]["value"], json!({"rows":2}));
+    assert_eq!(rows[5]["status"], "tool_error");
+    let labels: Vec<_> = batch_view
+        .images
+        .iter()
+        .map(|img| img.label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "[Bart image: from [4] com.example staging'$/mixed]",
+            "[Bart image: from [5] com.example staging'$/broken]",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1545,14 +1651,14 @@ async fn compile_invalid_cells_never_execute_the_prefix() {
 
 #[test]
 fn the_description_names_only_what_the_session_has_and_its_interface_is_python() {
-    let servers = ["tracker".to_owned(), "docs".to_owned()];
     for escape in [false, true] {
         for web_search in [false, true] {
             for display in [false, true] {
-                for mcp_servers in [&[][..], &servers[..]] {
+                for mcp in [false, true] {
                     let one_turn = escape != web_search;
                     let text = super::definition(&super::Surface {
                         display,
+                        mcp,
                         escape,
                         web_search,
                         mode: if one_turn {
@@ -1560,13 +1666,9 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         } else {
                             crate::tool::TurnMode::Session
                         },
-                        mcp_servers,
                     })
                     .description;
-                    let case = format!(
-                        "escape={escape} web_search={web_search} display={display} mcp={}",
-                        mcp_servers.len()
-                    );
+                    let case = format!("escape={escape} web_search={web_search} display={display}");
                     assert_eq!(text.contains("sandbox: bool"), escape, "{case}");
                     assert_eq!(text.contains("build.wait() instead"), one_turn, "{case}");
                     assert_eq!(text.contains("def wait(self"), one_turn, "{case}");
@@ -1576,13 +1678,10 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         "{case}"
                     );
                     assert_eq!(text.contains("def display("), display, "{case}");
-                    assert_eq!(
-                        text.contains("returned images"),
-                        display && !mcp_servers.is_empty(),
-                        "{case}"
-                    );
+                    assert_eq!(text.contains("returned images"), display && mcp, "{case}");
                     assert_eq!(text.contains("web_search"), web_search, "{case}");
-                    assert_eq!(text.contains("mcp"), !mcp_servers.is_empty(), "{case}");
+                    assert_eq!(text.contains("def find("), mcp, "{case}");
+                    assert_eq!(text.contains("def batch("), mcp, "{case}");
                     let stub = text
                         .split_once("```python\n")
                         .and_then(|(_, rest)| rest.split_once("```"))
@@ -2088,11 +2187,11 @@ async fn every_name_the_stub_defines_exists_in_cells_with_its_parameters() {
     let dir = TempDir::new("python-stub-drift");
     let context = session(dir.path(), Confinement::Unrestricted, 1_000_000);
     let description = super::definition(&super::Surface {
+        mcp: true,
         display: true,
         escape: false,
         web_search: false,
         mode: crate::tool::TurnMode::Session,
-        mcp_servers: &["fx".to_owned()],
     })
     .description;
     let stub = description
@@ -2178,23 +2277,29 @@ async fn interrupted_mcp_startup_waits_dispatch_nothing_and_leave_startup_runnin
         &crate::auth::Store::new(dir.path().join("auth.json")),
     );
     let context = mcp_session(dir.path(), Arc::clone(&registry), Duration::from_secs(1));
-    let interrupted = call(&json!({"code":"mcp('fx','echo')"}), &context).await;
+    let interrupted = call(&json!({"code":"mcp('fx/echo', {})"}), &context).await;
     assert!(interrupted.is_error());
     assert!(
         !calls.exists(),
         "a cancelled readiness wait dispatches no tool"
     );
-    assert_eq!(registry.servers()[0]["status"], "starting");
+    assert!(matches!(
+        registry.states()[0].1,
+        crate::mcp::State::Starting
+    ));
     fs::write(gate, "release").unwrap();
-    for args in ["image='not-base64'", "mime='image/jpeg'"] {
-        let shown = cell(&context, &format!("mcp('fx','mixed', {args})")).await;
+    for args in [r#"{"image":"not-base64"}"#, r#"{"mime":"image/jpeg"}"#] {
+        let shown = cell(&context, &format!("mcp('fx/mixed', {args})")).await;
         assert!(
             !shown.is_error() && shown.images.is_empty() && shown.text.contains("not shown"),
             "{}",
             shown.text
         );
     }
-    assert_eq!(registry.servers()[0]["status"], "ready");
+    assert!(matches!(
+        registry.states()[0].1,
+        crate::mcp::State::Ready { .. }
+    ));
     assert_eq!(
         fs::read_to_string(calls).unwrap().lines().count(),
         2,
@@ -3301,11 +3406,11 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
     use crate::tool::{BackgroundJobs, TurnMode};
     for jobs in [BackgroundJobs::Stop, BackgroundJobs::Keep] {
         let text = super::definition(&super::Surface {
+            mcp: false,
             display: true,
             escape: false,
             web_search: false,
             mode: TurnMode::Prompt(jobs),
-            mcp_servers: &[],
         })
         .description;
         assert_eq!(

@@ -157,10 +157,14 @@ impl TerminalText {
     }
 
     pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str)) {
+        self.push_parts(bytes, |part, _| emit(part));
+    }
+
+    pub(crate) fn push_parts(&mut self, bytes: &[u8], mut emit: impl FnMut(&str, bool)) {
         self.feed(bytes, &mut emit);
     }
 
-    fn feed<F: FnMut(&str)>(&mut self, mut bytes: &[u8], emit: &mut F) {
+    fn feed<F: FnMut(&str, bool)>(&mut self, mut bytes: &[u8], emit: &mut F) {
         while !self.utf8.is_empty()
             && let Some((&byte, rest)) = bytes.split_first()
         {
@@ -199,15 +203,16 @@ impl TerminalText {
     }
 
     pub fn finish(mut self, mut emit: impl FnMut(&str)) {
+        let mut line = |text: &str, _| emit(text);
         if !self.utf8.is_empty() {
-            self.input(char::REPLACEMENT_CHARACTER, &mut emit);
+            self.input(char::REPLACEMENT_CHARACTER, &mut line);
         }
         if self.line.iter().any(|c| !c.is_whitespace()) {
-            self.commit(&mut emit);
+            self.commit(true, &mut line);
         }
     }
 
-    fn input(&mut self, c: char, emit: &mut impl FnMut(&str)) {
+    fn input(&mut self, c: char, emit: &mut impl FnMut(&str, bool)) {
         if unsafe_character(c) && !c.is_control() {
             return;
         }
@@ -300,15 +305,15 @@ impl TerminalText {
         }
     }
 
-    fn execute(&mut self, c: char, emit: &mut impl FnMut(&str)) {
+    fn execute(&mut self, c: char, emit: &mut impl FnMut(&str, bool)) {
         if matches!(self.rendering, Rendering::Display) {
             if matches!(self.state, State::Ground) && matches!(c, '\n' | '\t') {
-                emit(c.encode_utf8(&mut [0; 4]));
+                emit(c.encode_utf8(&mut [0; 4]), false);
             }
             return;
         }
         match c {
-            '\n' => self.commit(emit),
+            '\n' => self.commit(true, emit),
             '\r' => self.column = 0,
             '\x08' => self.column = self.column.saturating_sub(1),
             '\t' => self.print('\t', emit),
@@ -343,13 +348,13 @@ impl TerminalText {
         }
     }
 
-    fn print(&mut self, c: char, emit: &mut impl FnMut(&str)) {
+    fn print(&mut self, c: char, emit: &mut impl FnMut(&str, bool)) {
         if matches!(self.rendering, Rendering::Display) {
-            emit(c.encode_utf8(&mut [0; 4]));
+            emit(c.encode_utf8(&mut [0; 4]), false);
             return;
         }
         if self.column == WRAP_COLUMNS {
-            self.commit(emit);
+            self.commit(false, emit);
         }
         if let Some(cell) = self.line.get_mut(self.column) {
             *cell = c;
@@ -360,15 +365,18 @@ impl TerminalText {
         self.column += 1;
     }
 
-    fn commit(&mut self, emit: &mut impl FnMut(&str)) {
-        let end = self
-            .line
-            .iter()
-            .rposition(|c| !c.is_whitespace())
-            .map_or(0, |i| i + 1);
+    fn commit(&mut self, terminated: bool, emit: &mut impl FnMut(&str, bool)) {
+        let end = if terminated {
+            self.line
+                .iter()
+                .rposition(|c| !c.is_whitespace())
+                .map_or(0, |i| i + 1)
+        } else {
+            self.line.len()
+        };
         self.text.clear();
         self.text.extend(&self.line[..end]);
-        emit(&self.text);
+        emit(&self.text, terminated);
         self.line.clear();
         self.column = 0;
     }

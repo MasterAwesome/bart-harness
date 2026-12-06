@@ -1,8 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt::Write as _,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -16,13 +15,15 @@ use rmcp::{
         CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
         PaginatedRequestParams, ProtocolVersion, ResourceContents, Tool,
     },
-    service::{ClientInitializeError, Peer, RunningService, RunningServiceCancellationToken},
+    service::{
+        ClientInitializeError, Peer, RunningService, RunningServiceCancellationToken, ServiceError,
+    },
     transport::{
         StreamableHttpClientTransport, Transport,
         streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError},
     },
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, ReadBuf},
     process::{ChildStdin, ChildStdout},
@@ -37,9 +38,11 @@ use crate::{
 
 mod command;
 mod config;
+mod discover;
 #[cfg(test)]
 mod http;
 pub(crate) mod oauth;
+mod schema;
 
 pub use command::{Add, Command, command, toggle};
 pub use config::{Config, path};
@@ -101,6 +104,7 @@ pub struct Catalog(Arc<CatalogData>);
 
 struct CatalogData {
     tools: Vec<Tool>,
+    search: OnceLock<Vec<discover::Terms>>,
     bytes: usize,
     budget: Arc<Mutex<usize>>,
 }
@@ -596,121 +600,29 @@ impl Registry {
         .await;
     }
 
-    pub fn servers(&self) -> Value {
-        let records = self.states().into_iter().map(|(name, state)| match state {
-            State::Starting => json!({"name": name, "status": "starting"}),
-            State::Ready { about, tool_count } => {
-                json!({"name": name, "status": "ready", "tool_count": tool_count, "about": about})
-            }
-            State::Failed(error) => json!({
-                "name": name,
-                "status": "failed",
-                "error": crate::terminal_text::printable(first_line(&error).unwrap_or_default(), &[]),
-            }),
-            State::Disabled(reason) => {
-                json!({"name": name, "status": "disabled", "reason": reason})
-            }
-        });
-        Value::Array(records.collect())
-    }
-
-    pub async fn tools(&self, server: Option<&str>, query: Option<&str>) -> Result<String, String> {
-        let words: Vec<String> = query
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        let mut ready = Vec::new();
-        let (mut starting, mut unavailable) = (Vec::new(), Vec::new());
-        if let Some(name) = server {
-            ready.push((name.to_owned(), self.connection(name).await?));
-        } else {
-            let deadline = self.discovery.unwrap_or_else(time::Instant::now);
-            for (_, status) in self.statuses() {
-                let _ = time::timeout_at(deadline, self::ready(status)).await;
-            }
-            for (name, status) in self.statuses() {
-                match &*status.borrow() {
-                    Status::Ready(connection) => ready.push((name, Arc::clone(connection))),
-                    Status::Starting => starting.push(name),
-                    Status::Failed(_) | Status::Disabled(_) => unavailable.push(name),
-                }
-            }
-        }
-        let mut lines = Vec::new();
-        for (name, connection) in &ready {
-            for tool in &connection.catalog.tools {
-                let tool_name = tool.name.to_lowercase();
-                let searched = searchable(tool);
-                if words.iter().all(|word| {
-                    tool_name.contains(word.as_str()) || searched.contains(word.as_str())
-                }) {
-                    let rank = words
-                        .iter()
-                        .filter(|word| tool_name.contains(word.as_str()))
-                        .count();
-                    let about = tool
-                        .description
-                        .as_deref()
-                        .and_then(first_line)
-                        .map_or_else(String::new, |about| format!(" — {about}"));
-                    lines.push((
-                        rank,
-                        format!("server {name:?}, tool {:?}{about}", tool.name),
-                    ));
-                }
-            }
-        }
-        lines.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
-        let mut text: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
-        if text.is_empty() {
-            text.push("no matching tools".to_owned());
-        }
-        if !starting.is_empty() {
-            text.push(format!(
-                "still starting, not searched: {}",
-                starting.join(", ")
-            ));
-        }
-        if !unavailable.is_empty() {
-            text.push(format!(
-                "unavailable, not searched (mcp.servers() says why): {}",
-                unavailable.join(", ")
-            ));
-        }
-        Ok(text.join("\n"))
-    }
-
-    pub async fn describe(&self, server: &str, tool: &str) -> Result<String, String> {
-        let connection = self.connection(server).await?;
-        let tool = find(&connection, server, tool)?;
-        let schema = serde_json::to_string_pretty(&*tool.input_schema).unwrap_or_default();
-        let mut text = format!("server {server:?}, tool {:?}", tool.name);
-        if let Some(description) = &tool.description {
-            let _ = write!(text, "\n{description}");
-        }
-        let _ = write!(text, "\ninput schema: {schema}");
-        if let Some(output) = &tool.output_schema {
-            let _ = write!(
-                text,
-                "\noutput schema: {}",
-                serde_json::to_string_pretty(&**output).unwrap_or_default()
-            );
-        }
-        if let Some(guidance) = &connection.guidance {
-            let _ = write!(text, "\nserver-provided guidance:\n{guidance}");
-        }
-        Ok(text)
-    }
-
     pub async fn call(
         &self,
         server: &str,
         tool: &str,
         arguments: Map<String, Value>,
     ) -> Result<Outcome, String> {
-        let connection = self.connection(server).await?;
-        find(&connection, server, tool)?;
+        self.dispatch(server, tool, arguments, None)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Map<String, Value>,
+        limit: Option<&tokio::sync::Semaphore>,
+    ) -> Result<Outcome, CallFailure> {
+        let connection = self
+            .connection(server)
+            .await
+            .map_err(CallFailure::not_sent)?;
+        find(&connection, server, tool).map_err(CallFailure::not_sent)?;
         let secrets = || {
             let mut secrets = connection.secrets.clone();
             if let Some(starter) = &self.starter {
@@ -718,18 +630,30 @@ impl Registry {
             }
             secrets
         };
+        let _permit = match limit {
+            Some(limit) => Some(limit.acquire().await.expect("batch permits stay open")),
+            None => None,
+        };
         let result = connection
             .peer
             .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments))
             .await
             .map_err(|error| {
-                clean(
-                    &format!("server {server:?}, tool {tool:?} failed: {error}"),
-                    &secrets(),
-                )
+                let status = if matches!(error, ServiceError::McpError(_)) {
+                    CallStatus::ToolError
+                } else {
+                    CallStatus::Unknown
+                };
+                CallFailure {
+                    status,
+                    message: clean(
+                        &format!("server {server:?}, tool {tool:?} failed: {error}"),
+                        &secrets(),
+                    ),
+                }
             })?;
         let mut outcome = outcome(result);
-        outcome.error = outcome.error.map(|text| {
+        outcome.result = outcome.result.map_err(|text| {
             clean(
                 &format!("server {server:?}, tool {tool:?}: {text}"),
                 &secrets(),
@@ -743,7 +667,7 @@ impl Registry {
             .statuses()
             .into_iter()
             .find(|(server, _)| server == name)
-            .ok_or_else(|| format!("no MCP server named {name}; mcp.servers() lists them"))?;
+            .ok_or_else(|| format!("no MCP server named {name}; mcp.find() lists them"))?;
         ready(status).await
     }
 }
@@ -767,46 +691,37 @@ fn find<'a>(connection: &'a Connection, server: &str, tool: &str) -> Result<&'a 
         .tools
         .iter()
         .find(|candidate| candidate.name == tool)
-        .ok_or_else(|| format!("{server} has no tool {tool}; mcp.tools({server:?}) lists them"))
-}
-
-fn searchable(tool: &Tool) -> String {
-    fn object(object: &Map<String, Value>, text: &mut String) {
-        if let Some(Value::Object(found)) = object.get("properties") {
-            for (name, property) in found {
-                text.push('\n');
-                text.push_str(&name.to_lowercase());
-                if let Some(description) = property.get("description").and_then(Value::as_str) {
-                    text.push('\n');
-                    text.push_str(&description.to_lowercase());
-                }
-            }
-        }
-        object.values().for_each(|value| walk(value, text));
-    }
-    fn walk(value: &Value, text: &mut String) {
-        match value {
-            Value::Object(found) => object(found, text),
-            Value::Array(items) => items.iter().for_each(|item| walk(item, text)),
-            _ => {}
-        }
-    }
-    let mut text = tool
-        .description
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase();
-    object(&tool.input_schema, &mut text);
-    text
+        .ok_or_else(|| format!("{server} has no tool {tool}; mcp.find({server:?}) lists them"))
 }
 
 fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CallStatus {
+    NotSent,
+    ToolError,
+    Unknown,
+}
+
+pub(crate) struct CallFailure {
+    pub(crate) status: CallStatus,
+    pub(crate) message: String,
+}
+
+impl CallFailure {
+    fn not_sent(message: String) -> Self {
+        Self {
+            status: CallStatus::NotSent,
+            message,
+        }
+    }
+}
+
 pub struct Outcome {
-    pub value: Value,
-    pub error: Option<String>,
+    pub result: Result<Value, String>,
     pub notes: Vec<String>,
     pub images: Vec<(String, String)>,
 }
@@ -836,8 +751,7 @@ fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
     let text = texts.join("\n");
     if result.is_error == Some(true) {
         return Outcome {
-            value: Value::Null,
-            error: Some(if text.is_empty() {
+            result: Err(if text.is_empty() {
                 structured.map_or_else(
                     || "tool reported an error".to_owned(),
                     |value| value.to_string(),
@@ -859,8 +773,7 @@ fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
         None => Value::String(text),
     };
     Outcome {
-        value,
-        error: None,
+        result: Ok(value),
         notes,
         images,
     }
@@ -969,13 +882,10 @@ async fn connect(
         }
         let tools = list_tools(service.peer(), budget).await?;
         let guidance = info.as_ref().and_then(|info| info.instructions.clone());
-        let about = guidance
-            .clone()
-            .or_else(|| {
-                info.as_ref()
-                    .and_then(|info| info.server_info.as_ref())
-                    .and_then(|server| server.title.clone().or_else(|| server.description.clone()))
-            })
+        let about = info
+            .as_ref()
+            .and_then(|info| info.server_info.as_ref())
+            .and_then(|server| server.description.clone().or_else(|| server.title.clone()))
             .unwrap_or_default();
         let connection = Connection {
             peer: service.peer().clone(),
@@ -1260,6 +1170,7 @@ async fn list_tools(
 ) -> Result<CatalogData, String> {
     let mut tools = CatalogData {
         tools: Vec::new(),
+        search: OnceLock::new(),
         bytes: 0,
         budget,
     };

@@ -366,9 +366,9 @@ impl Process {
                     Ok(n) => {
                         let buffer = if source == 0 { &buffer } else { &err_buffer };
                         collector.stream_bytes(source, &buffer[..n]);
-                        stream.render(&buffer[..n], |line| {
+                        stream.render(&buffer[..n], |line, end| {
                             if timeout.is_none() { lines.push(line.to_owned()); }
-                            collector.line(line);
+                            collector.part(line, end);
                         });
                         let flush_deadline = if timed_out || cancelled {
                             drain.deadline()
@@ -456,11 +456,11 @@ impl Process {
                         }
                         Ok(n) => {
                             collector.stream_bytes(source, &buffer[..n]);
-                            stream.render(&buffer[..n], |line| {
+                            stream.render(&buffer[..n], |line, end| {
                                 if timeout.is_none() {
                                     lines.push(line.to_owned());
                                 }
-                                collector.line(line);
+                                collector.part(line, end);
                             });
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,

@@ -126,7 +126,7 @@ async fn replace_after_completed_http_failure() {
         &Store::new(dir.path().join("auth.json")),
     );
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        let error = registry.tools(Some("fx"), None).await.unwrap_err();
+        let error = registry.find(Some("fx"), None).await.unwrap_err();
         assert!(error.contains("403"), "{error}");
         registry
             .apply("fx", &Entry::new(json!({"url":healthy.as_ref()})))
@@ -134,7 +134,7 @@ async fn replace_after_completed_http_failure() {
             .unwrap();
         assert!(
             registry
-                .tools(Some("fx"), None)
+                .find(Some("fx"), None)
                 .await
                 .unwrap()
                 .contains("echo")
@@ -204,7 +204,7 @@ async fn held_handshake(close: bool) {
         if !close {
             assert!(
                 registry
-                    .tools(Some("fx"), None)
+                    .find(Some("fx"), None)
                     .await
                     .unwrap()
                     .contains("echo")

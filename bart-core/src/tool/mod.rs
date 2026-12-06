@@ -353,13 +353,12 @@ impl Context {
 
 #[must_use]
 pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
-    let mcp_servers = context.mcp().names();
     vec![python::definition(&python::Surface {
         escape: context.confinement().escape() == Escape::Offered,
+        mcp: !context.mcp().names().is_empty(),
         web_search: context.searches(),
         display: context.sees_images(),
         mode: context.turn_mode(),
-        mcp_servers: &mcp_servers,
     })]
 }
 

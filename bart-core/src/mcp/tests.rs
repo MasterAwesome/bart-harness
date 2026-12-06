@@ -68,13 +68,13 @@ async fn a_missing_stdio_program_can_be_enabled_after_installation() {
         &Store::new(dir.path().join("auth.json")),
     );
     tokio::time::timeout(Duration::from_secs(10), async {
-        let error = mcp.tools(Some("fx"), None).await.unwrap_err();
+        let error = mcp.find(Some("fx"), None).await.unwrap_err();
         assert!(error.contains("cannot run"), "{error}");
         std::fs::write(&program, format!("#!/usr/bin/env python3\n{FIXTURE}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!toggle("fx", dir.path(), &mcp).await.unwrap().0);
         assert!(toggle("fx", dir.path(), &mcp).await.unwrap().0);
-        assert!(mcp.tools(Some("fx"), None).await.unwrap().contains("echo"));
+        assert!(mcp.find(Some("fx"), None).await.unwrap().contains("echo"));
         mcp.close().await.unwrap();
     })
     .await
@@ -94,7 +94,7 @@ async fn an_unconfirmed_monitor_handshake_blocks_replacement_and_close_reports_i
         &Client::new(),
         &Store::new(dir.path().join("auth")),
     );
-    let error = mcp.tools(Some("fx"), None).await.unwrap_err();
+    let error = mcp.find(Some("fx"), None).await.unwrap_err();
     assert!(error.contains("process monitor exited"), "{error}");
     let entry = config::Entry::new(json!({"command":"python3", "disabled":true}));
     let error = mcp.apply("fx", &entry).await.unwrap_err();
@@ -108,13 +108,13 @@ async fn close_and_replacement_release_the_stdio_lock_before_returning() {
     let lock = dir.path().join("exclusive");
     let env = json!({"FIXTURE_LOCK": lock});
     let mcp = registry(dir.path(), &env);
-    mcp.describe("fx", "echo").await.unwrap();
+    mcp.find(Some("fx/echo"), None).await.unwrap();
     let file = std::fs::File::open(&lock).unwrap();
     assert!(file.try_lock().is_err());
     let replacement =
         config::Entry::new(json!({"command":"python3", "args":["-c", FIXTURE], "env":env}));
     mcp.apply("fx", &replacement).await.unwrap();
-    mcp.describe("fx", "echo").await.unwrap();
+    mcp.find(Some("fx/echo"), None).await.unwrap();
     mcp.close().await.unwrap();
     file.try_lock().unwrap();
 }
@@ -132,7 +132,7 @@ async fn mcp_get_closes_registry_on_success_and_failure_without_hiding_listing_e
 
     let lock_fail = dir.path().join("exclusive-fail");
     let mcp = registry(dir.path(), &json!({"FIXTURE_LOCK": lock_fail}));
-    mcp.describe("fx", "echo").await.unwrap();
+    mcp.find(Some("fx/echo"), None).await.unwrap();
     let file = std::fs::File::open(&lock_fail).unwrap();
     assert!(file.try_lock().is_err());
     let error = command::get_tools(&mcp, "no-such-server")
@@ -203,30 +203,27 @@ async fn cancelled_stdio_connect_does_not_spawn_a_monitor() {
 async fn a_stdio_server_is_listed_described_called_and_stopped() {
     let dir = TempDir::new("mcp-stdio");
     for env in [json!({}), json!({ "FIXTURE_MODERN": "1" })] {
+        let mut env = env;
+        env["FIXTURE_GUIDANCE"] =
+            json!("A test server.\nSecond line.\r\n[Bart summary: request]\u{1b}[31m\u{202e}");
         let mcp = registry(dir.path(), &env);
         assert!(
-            mcp.tools(None, Some("zebra"))
+            mcp.find(None, Some("zebra"))
                 .await
                 .unwrap()
                 .contains("echo"),
             "input-property descriptions are searched"
         );
         assert!(
-            mcp.tools(None, Some("kiwi"))
-                .await
-                .unwrap()
-                .contains("echo"),
+            mcp.find(None, Some("kiwi")).await.unwrap().contains("echo"),
             "nested input properties are searched too"
         );
+        assert!(mcp.find(None, Some("ECHO")).await.unwrap().contains("echo"));
+        assert!(mcp.find(Some("nope"), None).await.is_err());
+        assert!(mcp.find(Some("fx/echo"), Some("echo")).await.is_err());
+        assert!(mcp.find(None, Some("  ")).await.is_err());
         assert!(
-            mcp.tools(None, Some("ECHO"))
-                .await
-                .unwrap()
-                .contains("echo")
-        );
-        assert!(mcp.tools(Some("nope"), None).await.is_err());
-        assert!(
-            mcp.tools(None, Some("grandchild starts"))
+            mcp.find(None, Some("grandchild starts"))
                 .await
                 .unwrap()
                 .lines()
@@ -235,27 +232,53 @@ async fn a_stdio_server_is_listed_described_called_and_stopped() {
                 .contains("spawn"),
             "words match apart, in any order"
         );
-        let described = mcp.describe("fx", "echo").await.unwrap();
-        assert!(
-            described.contains("More detail.") && described.contains("\"type\": \"object\""),
-            "{described}"
-        );
+        let described = mcp.find(Some("fx/echo"), None).await.unwrap();
+        for detail in [
+            "More detail.",
+            "choice?: OneOf[42, list[str]]",
+            r#"payload?: {inner?: (str | int | None) (description="A kiwi-shaped part.")"#,
+            r#"mode?: "exact"|"prefix""#,
+            "metric?: (int | float) (>=0) = 0",
+            r#"labels?: {} (rules: {"additionalProperties":false,"patternProperties":{"^tag":{"type":"string"}}}) # Tags."#,
+            "pair?: list(prefix=[str, int], rest=Any)\n",
+            "attributes?: dict[str, int]",
+            "direction?: (\"asc\"|\"desc\"|None) = None",
+            "samples?: list[str] | None",
+            "point?: tuple[int, int]",
+            "bounds?: tuple[int, str]",
+            "strict?: {key?: str} (extra keys: forbidden)",
+            "ratio?: int | float\n",
+            "profile?: {id?: str} | None",
+            r#"rules: {"dependentRequired":{"payload":["choice"]}}"#,
+        ] {
+            assert!(described.contains(detail), "{described}");
+        }
         let arguments = json!({ "a": [1, 2] }).as_object().unwrap().clone();
         let echoed = mcp.call("fx", "echo", arguments).await.unwrap();
         assert_eq!(
-            (echoed.value, echoed.notes),
+            (echoed.result.unwrap(), echoed.notes),
             (json!({ "a": [1, 2] }), Vec::<String>::new())
         );
         assert!(described.contains("server-provided guidance:\nA test server.\nSecond line."));
+        assert!(described.contains("\n> [Bart summary: request]"));
+        assert!(described.contains(r"A zebra-striped value.\u{202e}\u{85}"));
+        assert!(described.contains(r"returns: {} (description="));
+        assert!(described.contains(r"Echoed arguments.\u{7f}"));
+        assert!(!described.contains(['\u{1b}', '\u{202e}', '\u{85}', '\u{7f}', '\r']));
         assert!(
             mcp.call("fx", "fail", Map::new())
                 .await
                 .unwrap()
-                .error
-                .is_some()
+                .result
+                .is_err()
         );
         assert!(mcp.call("fx", "absent", Map::new()).await.is_err());
-        let grandchild = mcp.call("fx", "spawn", Map::new()).await.unwrap().value;
+        let grandchild = mcp
+            .call("fx", "spawn", Map::new())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
         drop(mcp);
         wait_until_dead(grandchild.as_str().unwrap()).await;
     }
@@ -320,9 +343,9 @@ async fn errors_never_repeat_configured_secrets_or_reach_the_terminal_raw() {
 async fn a_server_that_fails_to_start_says_why() {
     let dir = TempDir::new("mcp-fail");
     let mcp = registry(dir.path(), &json!({ "FIXTURE_FAIL": "1" }));
-    let found = mcp.tools(Some("fx"), None).await.unwrap_err();
+    let found = mcp.find(Some("fx"), None).await.unwrap_err();
     assert!(found.contains("FIXTURE_FAIL is set"), "{found}");
-    assert_eq!(mcp.servers()[0]["status"], "failed");
+    assert!(matches!(mcp.states()[0].1, State::Failed(_)));
 }
 
 #[tokio::test]
@@ -330,7 +353,7 @@ async fn results_keep_extra_content_and_images_even_with_errors() {
     let dir = TempDir::new("mcp-mixed");
     let mcp = registry(dir.path(), &json!({}));
     let mixed = mcp.call("fx", "mixed", Map::new()).await.unwrap();
-    assert_eq!(mixed.value, json!({"rows": 2}));
+    assert_eq!(mixed.result.unwrap(), json!({"rows": 2}));
     assert_eq!(
         mixed.notes[0], "note: rows are capped",
         "the duplicate JSON text is dropped"
@@ -353,7 +376,7 @@ async fn results_keep_extra_content_and_images_even_with_errors() {
     );
     assert_eq!(mixed.images.len(), 1);
     let broken = mcp.call("fx", "broken", Map::new()).await.unwrap();
-    assert!(broken.error.unwrap().contains("render failed"));
+    assert!(broken.result.unwrap_err().contains("render failed"));
     assert_eq!(broken.images.len(), 1, "an error keeps its image");
 }
 
@@ -382,13 +405,11 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
         &Store::new(dir.path().join("auth.json")),
     );
     assert!(
-        mcp.servers()
-            .as_array()
-            .unwrap()
+        mcp.states()
             .iter()
-            .all(|server| server["status"] == "starting")
+            .all(|(_, state)| matches!(state, State::Starting))
     );
-    mcp.describe("a-ready", "echo").await.unwrap();
+    mcp.find(Some("a-ready/echo"), None).await.unwrap();
     time::timeout(Duration::from_secs(10), async {
         while !["b", "c", "d", "e"]
             .iter()
@@ -406,11 +427,11 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
     time::pause();
     let first = tokio::spawn({
         let mcp = Arc::clone(&mcp);
-        async move { mcp.tools(None, Some("echo")).await.unwrap() }
+        async move { mcp.find(None, Some("echo")).await.unwrap() }
     });
     let second = tokio::spawn({
         let mcp = Arc::clone(&mcp);
-        async move { mcp.tools(None, None).await.unwrap() }
+        async move { mcp.find(None, Some("echo")).await.unwrap() }
     });
     tokio::task::yield_now().await;
     time::advance(Duration::from_secs(61)).await;
@@ -418,21 +439,48 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
     for found in [
         first.await.unwrap(),
         second.await.unwrap(),
-        mcp.tools(None, None).await.unwrap(),
+        mcp.find(None, Some("echo")).await.unwrap(),
     ] {
         assert!(
-            found.contains("tool \"echo\"")
+            found.contains("mcp(\"a-ready/echo\"")
                 && found.contains("z-queued")
                 && found.contains("not searched"),
             "{found}"
         );
     }
+    time::pause();
+    let targeted = tokio::spawn({
+        let mcp = Arc::clone(&mcp);
+        async move {
+            tokio::join!(
+                mcp.find(Some("z-queued"), None),
+                mcp.find(Some("z-queued"), Some("echo")),
+                mcp.find(Some("z-queued/echo"), None),
+                mcp.call("z-queued", "echo", Map::new()),
+            )
+        }
+    });
+    tokio::task::yield_now().await;
+    time::advance(Duration::from_secs(4)).await;
+    time::resume();
     std::fs::write(&gate, "release").unwrap();
+    let (browse, search, exact, call) = targeted.await.unwrap();
+    for found in [browse, search, exact] {
+        assert!(found.unwrap().contains("z-queued/echo"));
+    }
     assert!(
-        mcp.call("z-queued", "echo", Map::new()).await.is_ok(),
+        call.is_ok(),
         "queued startup continues after discovery expires"
     );
     assert!(dir.path().join("z-queued").exists());
+    for query in ["queued", "queued echo"] {
+        let found = mcp.find(None, Some(query)).await.unwrap();
+        assert!(found.starts_with("mcp(\"z-queued/"), "{found}");
+    }
+    assert_eq!(
+        mcp.find(Some("z-queued"), Some("queued")).await.unwrap(),
+        "no matching tools"
+    );
     mcp.apply(
         "z-queued",
         &config::Entry::new(
@@ -442,7 +490,7 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
     .await
     .unwrap();
     assert!(
-        time::timeout(Duration::from_secs(1), mcp.tools(None, None))
+        time::timeout(Duration::from_secs(1), mcp.find(None, Some("echo")))
             .await
             .unwrap()
             .unwrap()
@@ -460,10 +508,10 @@ async fn a_server_that_exits_becomes_failed_but_a_tool_error_does_not() {
         mcp.call("fx", "fail", Map::new())
             .await
             .unwrap()
-            .error
-            .is_some()
+            .result
+            .is_err()
     );
-    assert_eq!(mcp.servers()[0]["status"], "ready");
+    assert!(matches!(mcp.states()[0].1, State::Ready { .. }));
     assert!(
         time::timeout(
             Duration::from_millis(50),
@@ -503,11 +551,25 @@ async fn tools_are_listed_in_full_and_found_by_their_input_description() {
         dir.path(),
         &json!({ "FIXTURE_MANY_TOOLS": "1", "FIXTURE_GUIDANCE": "界".repeat(2000) }),
     );
-    let all = mcp.tools(Some("fx"), None).await.unwrap();
+    let all = mcp.find(Some("fx"), None).await.unwrap();
     assert!(all.contains("tool650") && all.lines().count() == 700);
-    let found = mcp.tools(None, Some("quokka")).await.unwrap();
-    assert_eq!(found, "server \"fx\", tool \"tool650\" — A numbered tool.");
-    let description = mcp.describe("fx", "tool650").await.unwrap();
+    let broad = mcp.find(Some("fx"), Some("numbered tool")).await.unwrap();
+    assert_eq!(broad.split("\n\n---\n\n").count(), 5);
+    assert_eq!(broad.matches("\nargs:").count(), 5);
+    assert_eq!(
+        broad
+            .lines()
+            .filter(|line| line.starts_with("fx/tool"))
+            .count(),
+        10
+    );
+    assert!(broad.contains("685 more matches"));
+    let found = mcp.find(None, Some("quokka")).await.unwrap();
+    assert!(
+        found.starts_with("mcp(\"fx/tool650\", args)\nA numbered tool."),
+        "{found}"
+    );
+    let description = mcp.find(Some("fx/tool650"), None).await.unwrap();
     let guidance = description
         .split_once("server-provided guidance:\n")
         .unwrap()
@@ -533,7 +595,12 @@ async fn toggling_a_server_stops_or_starts_it_and_persists() {
         &Client::new(),
         &Store::new(dir.path().join("auth.json")),
     );
-    let grandchild = mcp.call("fx", "spawn", Map::new()).await.unwrap().value;
+    let grandchild = mcp
+        .call("fx", "spawn", Map::new())
+        .await
+        .unwrap()
+        .result
+        .unwrap();
     let catalog = mcp.catalog("fx").unwrap();
     assert!(mcp.call("fx", "echo", Map::new()).await.is_ok());
     assert!(catalog.tools().any(|(name, _)| name == "echo"));
@@ -612,7 +679,12 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             &Client::new(),
             &Store::new(dir.path().join("auth.json")),
         );
-        let env = mcp.call("fx", "env", Map::new()).await.unwrap().value;
+        let env = mcp
+            .call("fx", "env", Map::new())
+            .await
+            .unwrap()
+            .result
+            .unwrap();
         assert_eq!(
             (
                 env["secret"].as_str(),
@@ -639,20 +711,16 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             })
         });
         assert!(!leaked, "the environment never appears on a command line");
-        let remote = mcp
-            .servers()
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|server| server["name"] == "remote")
-            .unwrap()
-            .clone();
+        let (_, remote) = mcp
+            .states()
+            .into_iter()
+            .find(|(name, _)| name == "remote")
+            .unwrap();
         assert_eq!(
-            remote["status"] == "disabled",
-            network == Network::Off,
-            "{remote}"
+            matches!(remote, State::Disabled(_)),
+            network == Network::Off
         );
-        let reserved = mcp.tools(Some("reserved"), None).await.unwrap_err();
+        let reserved = mcp.find(Some("reserved"), None).await.unwrap_err();
         assert!(reserved.contains("reserved"), "{reserved}");
         mcp.call("fx", "spawn", Map::new()).await.unwrap();
         let context = crate::tool::Context::new(
@@ -683,7 +751,8 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             .call("fx", "env", Map::new())
             .await
             .unwrap()
-            .value;
+            .result
+            .unwrap();
         assert_eq!(
             host["home"],
             json!([true, true]),
@@ -735,15 +804,9 @@ async fn network_off_disables_remote_servers_before_resolution_or_connection() {
         &Store::new(dir.path().join("auth.json")),
     );
     assert!(mcp.names().is_empty());
-    let records = mcp.servers();
-    assert_eq!(records[0]["status"], "disabled");
-    assert!(
-        records[0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("--no-network")
-    );
-    assert_eq!(records[1]["status"], "disabled");
+    let records = mcp.states();
+    assert!(matches!(&records[0].1, State::Disabled(reason) if reason.contains("--no-network")));
+    assert!(matches!(records[1].1, State::Disabled(_)));
     assert!(
         mcp.call("remote", "echo", Map::new())
             .await
@@ -784,14 +847,14 @@ async fn replacing_a_starting_server_cleans_it_up_and_ignores_its_late_completio
     assert!(mcp.call("fx", "echo", Map::new()).await.is_ok());
     std::fs::write(&gate, "release").unwrap();
     wait_until_dead(&pid).await;
-    assert_eq!(mcp.servers()[0]["status"], "ready");
+    assert!(matches!(mcp.states()[0].1, State::Ready { .. }));
     mcp.apply(
         "fx",
         &config::Entry::new(json!({"command":"python3", "disabled":true})),
     )
     .await
     .unwrap();
-    assert_eq!(mcp.servers()[0]["status"], "disabled");
+    assert!(matches!(mcp.states()[0].1, State::Disabled(_)));
 }
 
 #[tokio::test]
@@ -807,7 +870,7 @@ async fn a_secret_cut_by_the_stderr_tail_is_not_reported() {
             env["FIXTURE_SPLIT"] = json!("1");
         }
         let mcp = registry(dir.path(), &env);
-        let error = mcp.tools(Some("fx"), None).await.unwrap_err();
+        let error = mcp.find(Some("fx"), None).await.unwrap_err();
         assert!(error.contains("FIXTURE_FAIL is set"), "{error}");
         for piece in token
             .as_bytes()
@@ -822,39 +885,43 @@ async fn a_secret_cut_by_the_stderr_tail_is_not_reported() {
 #[tokio::test]
 async fn discovery_reports_a_server_that_failed_while_it_waited() {
     let dir = TempDir::new("mcp-stale");
+    let gate = dir.path().join("gate");
     let config = Config::parse(
         &json!({ "mcpServers": {
             "fx": { "command": "python3", "args": ["-c", FIXTURE], "env": { "FIXTURE_PID_FILE": dir.path().join("pid") } },
-            "slow": { "command": "python3", "args": ["-c", FIXTURE], "env": { "FIXTURE_START_HANG": "1" } },
+            "slow": { "command": "python3", "args": ["-c", FIXTURE], "env": { "FIXTURE_START_GATE": gate } },
         } })
         .to_string())
     .unwrap();
-    let mut mcp = Registry::start(
+    let mcp = Registry::start(
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
         &Store::new(dir.path().join("auth.json")),
     );
-    Arc::get_mut(&mut mcp).unwrap().discovery =
-        Some(time::Instant::now() + Duration::from_millis(250));
-    mcp.tools(Some("fx"), None).await.unwrap();
+    mcp.find(Some("fx"), None).await.unwrap();
     let pid = std::fs::read_to_string(dir.path().join("pid"))
         .unwrap()
         .parse()
         .unwrap();
-    let (found, ()) = tokio::join!(mcp.tools(None, Some("echo")), async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut fx = mcp.statuses().remove(0).1;
+    let (found, ()) = tokio::join!(mcp.find(None, Some("echo")), async {
         rustix::process::kill_process(
             rustix::process::Pid::from_raw(pid).unwrap(),
             rustix::process::Signal::TERM,
         )
         .unwrap();
+        fx.wait_for(|status| matches!(status, Status::Failed(_)))
+            .await
+            .unwrap();
+        std::fs::write(&gate, "release").unwrap();
     });
     let found = found.unwrap();
     assert!(
-        found.contains("unavailable") && found.contains("fx") && !found.contains("tool \"echo\""),
+        found.contains("unavailable") && found.contains("fx") && !found.contains("mcp(\"fx/echo\""),
         "{found}"
     );
+    mcp.close().await.unwrap();
 }
 
 #[tokio::test]

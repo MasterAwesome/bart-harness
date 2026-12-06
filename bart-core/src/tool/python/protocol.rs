@@ -100,17 +100,15 @@ pub(super) enum Helper {
     WebSearch {
         queries: Vec<String>,
     },
-    #[serde(rename = "mcp_servers")]
-    McpServers {},
-    #[serde(rename = "mcp_tools")]
-    McpTools {
-        server: Option<String>,
+    #[serde(rename = "mcp_find")]
+    McpFind {
+        scope: Option<String>,
         query: Option<String>,
     },
-    #[serde(rename = "mcp_describe")]
-    McpDescribe {
-        server: String,
-        tool: String,
+    #[serde(rename = "mcp_batch")]
+    McpBatch {
+        calls: Vec<McpRequest>,
+        inline_images: bool,
     },
     #[serde(rename = "mcp_call")]
     McpTool {
@@ -119,4 +117,12 @@ pub(super) enum Helper {
         arguments: serde_json::Map<String, Value>,
         inline_images: bool,
     },
+}
+
+#[derive(Deserialize)]
+pub(super) struct McpRequest {
+    pub(super) index: usize,
+    pub(super) server: String,
+    pub(super) tool: String,
+    pub(super) arguments: serde_json::Map<String, Value>,
 }

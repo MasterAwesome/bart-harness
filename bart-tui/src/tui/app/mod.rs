@@ -1927,7 +1927,7 @@ mod tests {
                     Reply::python(
                         "call_verify",
                         &serde_json::json!({
-                            "code": "assert intervening_value == 42\nassert kept_job.outcome is None\nprint('SURVIVED:' + str(intervening_value) + ':running')\nprint(mcp.tools('fx'))"
+                            "code": "assert intervening_value == 42\nassert kept_job.outcome is None\nprint('SURVIVED:' + str(intervening_value) + ':running')\nmcp.find('fx')"
                         }),
                     ),
                     Reply::text("verified-after-retry"),
@@ -2150,7 +2150,7 @@ mod tests {
             let recovered = app.session.as_ref().unwrap().context.mcp();
             assert!(!Arc::ptr_eq(&recovered, &old_registry));
             let tools =
-                tokio::time::timeout(Duration::from_secs(10), recovered.tools(Some("fx"), None))
+                tokio::time::timeout(Duration::from_secs(10), recovered.find(Some("fx"), None))
                     .await
                     .unwrap()
                     .unwrap();

@@ -215,13 +215,13 @@ impl Progress {
 
     pub(super) fn push(&self, bytes: &[u8]) {
         let mut terminal = TerminalText::default();
-        self.render(&mut terminal, bytes, |_| {});
+        self.render(&mut terminal, bytes, |_, _| {});
         self.render_end(terminal, |_| {});
     }
 
-    fn render(&self, terminal: &mut TerminalText, bytes: &[u8], mut line: impl FnMut(&str)) {
-        terminal.push(bytes, |text| {
-            line(text);
+    fn render(&self, terminal: &mut TerminalText, bytes: &[u8], mut line: impl FnMut(&str, bool)) {
+        terminal.push_parts(bytes, |text, terminated| {
+            line(text, terminated);
             self.line(text);
         });
         if let Some(entry) = self.live.state().entries.get_mut(&self.id) {
@@ -315,7 +315,7 @@ impl Run {
 
     pub(super) fn push(&mut self, bytes: &[u8]) {
         let mut terminal = std::mem::take(&mut self.terminal);
-        self.progress.render(&mut terminal, bytes, |_| {});
+        self.progress.render(&mut terminal, bytes, |_, _| {});
         self.terminal = terminal;
     }
 
@@ -378,7 +378,7 @@ impl Stream {
         self.live.clone()
     }
 
-    pub(super) fn render(&mut self, bytes: &[u8], line: impl FnMut(&str)) {
+    pub(super) fn render(&mut self, bytes: &[u8], line: impl FnMut(&str, bool)) {
         self.live.render(&mut self.terminal, bytes, line);
     }
 

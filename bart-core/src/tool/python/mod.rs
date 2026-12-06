@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,15 +77,15 @@ impl Arguments {
     }
 }
 
-pub(super) struct Surface<'a> {
+pub(super) struct Surface {
     pub(super) escape: bool,
+    pub(super) mcp: bool,
     pub(super) web_search: bool,
     pub(super) display: bool,
     pub(super) mode: super::TurnMode,
-    pub(super) mcp_servers: &'a [String],
 }
 
-fn description(surface: &Surface<'_>) -> String {
+fn description(surface: &Surface) -> String {
     let mut text = header(surface);
     text.push_str(&files());
     text.push_str(&commands(surface.escape, surface.mode));
@@ -93,19 +93,14 @@ fn description(surface: &Surface<'_>) -> String {
     if surface.web_search {
         text.push_str(WEB_SEARCH);
     }
-    if !surface.mcp_servers.is_empty() {
+    if surface.mcp {
         text.push_str(&mcp(surface.display));
-        let _ = writeln!(
-            text,
-            "mcp: _Mcp  # servers: {}",
-            surface.mcp_servers.join(", ")
-        );
     }
     text.push_str("```\n");
     text
 }
 
-fn header(surface: &Surface<'_>) -> String {
+fn header(surface: &Surface) -> String {
     let wait_note = if surface.mode.one_turn() {
         " or job.wait()"
     } else {
@@ -360,33 +355,40 @@ fn mcp(display: bool) -> String {
     format!(
         r#"
 class _Mcp:
+    def find(self, scope: str | None = None, *, query: str | None = None) -> None:
+        """Search by action first: mcp.find(query="search issues") displays call-ready
+        matches. Scope to a server you know with mcp.find("github", query="search issues").
+        Browse with mcp.find("github") only if you don't know what to search for.
+        Use mcp.find("github/search_issues") for an exact tool or mcp.find() for servers.
+        All forms print results and return None. In contracts, ? marks optional keys,
+        = shows a default, format is a hint, and extra keys are allowed unless restricted.
+        & means all branches; OneOf means exactly one. A tuple shape is a fixed-length JSON array.
+        list(prefix=[...], rest=...) constrains positions, not length. rules is exact JSON Schema."""
     @auto_display
-    def tools(self, server: str | None = None, query: str | None = None) -> Text:
-        """Find tools: mcp.tools(query="issue search"). Lists up to 200 names with the first
-        line of each description. Every query word must appear in the tool's name,
-        description or parameters."""
+    def batch(self, entries: list[tuple[str, dict[str, Any]] | list[Any]], /) -> list[dict[str, Any]]:
+        """Call independent MCP tools concurrently with (target, arguments) pairs.
+        Use {{}} for empty arguments. Returns one row per entry in input order,
+        even if some calls fail. A bare call displays the rows as compact JSON{bare_images}. Each row has
+        target, status, and either value (ok) or error (not_sent, tool_error, unknown).
+        Invalid entry shapes reject the batch before dispatch. Invalid targets or
+        arguments can be not_sent while siblings run. Don’t replay a whole batch;
+        check remote state before retrying a call that may have taken effect."""
     @auto_display
-    def describe(self, server: str, tool: str) -> Text:
-        """The tool's full description, input and output schemas and server guidance. Read
-        it before a first call instead of guessing argument names."""
-    @auto_display
-    def __call__(self, server: str, tool: str, /, **arguments: Any) -> Any:
-        """Call bare — mcp(server, tool, **arguments) — to inspect the result under
-        [Bart mcp: server/tool] (with any notes{bare_images}).
-        Assign — r = mcp(...) — to process JSON/Text without printing the value.
-        Notes still appear under that header, and images are {assigned_images}.
-        A tool error raises BartError. If a call that changes something fails midway,
-        check the remote state before repeating it."""
-    def servers(self) -> list[dict[str, Any]]:
-        """Each server's name and status (starting, ready, failed or disabled), with
-        tool_count, about, error or reason. Calls wait while a server starts."""
+    def __call__(self, target: str, arguments: dict[str, Any], /) -> Any:
+        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to display the returned value as compact JSON{bare_images}.
+        Assign — r = mcp(...) — to process structured data or a string without printing the value.
+        Notes appear separately, and images are {assigned_images}.
+        Use mcp("server/tool", {{}}) for empty arguments. A tool error raises BartError.
+        If a call that changes something fails midway, check the remote state before repeating it."""
+
+mcp: _Mcp
 
 "#
     )
 }
 
 #[must_use]
-pub(super) fn definition(surface: &Surface<'_>) -> Definition {
+pub(super) fn definition(surface: &Surface) -> Definition {
     Definition {
         name: NAME.into(),
         description: description(surface),

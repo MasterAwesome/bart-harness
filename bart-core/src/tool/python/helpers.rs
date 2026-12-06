@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{io::BufReader, process::ChildStdout};
@@ -9,11 +9,12 @@ use super::{
     escape,
     host::End,
     jsonl,
-    protocol::{Helper, HostMessage, PythonMessage},
+    protocol::{Helper, HostMessage, McpRequest, PythonMessage},
     transport::{Channel, Transition, transition},
 };
 use crate::{
     history::InlineImage,
+    mcp::{CallFailure, CallStatus, Outcome},
     tool::{
         Context, Network,
         live::Progress,
@@ -183,7 +184,7 @@ pub(super) async fn finish(
                     Work::Outside(request, name) => {
                         Box::pin(outside_program(request, name, review, live))
                             .await
-                            .map(|result| Helped::Program(name, result))
+                            .map(|result| Helped::Program(name, Box::new(result)))
                     }
                     Work::JobWait { id, timeout } => review
                         .context
@@ -246,16 +247,15 @@ pub(super) async fn finish(
             Ok(Value::Null)
         }
         Ok(Helped::Mcp(mut outcome, label)) => {
-            for (mime, data) in outcome.images {
-                match decode(&data, Some(&mime), label.clone()) {
-                    Ok(image) => effects.images.push(image),
-                    Err(error) => outcome
-                        .notes
-                        .push(bart!(Image, "{mime} not shown; {error}")),
-                }
-            }
-            Ok(json!({"value": outcome.value, "error": outcome.error, "notes": outcome.notes}))
+            collect_mcp_images(effects, &mut outcome, &label);
+            Ok(match outcome.result {
+                Ok(value) => json!({"value": value, "notes": outcome.notes}),
+                Err(error) => json!({"error": error, "notes": outcome.notes}),
+            })
         }
+        Ok(Helped::McpBatch(rows)) => Ok(Value::Array(
+            rows.into_iter().map(|row| row.deliver(effects)).collect(),
+        )),
         Err(error) => Err(error),
     };
     match answer {
@@ -276,10 +276,11 @@ fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineImage, 
 pub(super) enum Helped {
     Value(Value),
     JobWaited(u32, Value),
-    Program(Name, crate::tool::process::ProgramResult),
+    Program(Name, Box<crate::tool::process::ProgramResult>),
     Job(crate::tool::jobs::Started),
     Image(InlineImage),
-    Mcp(crate::mcp::Outcome, String),
+    Mcp(Outcome, String),
+    McpBatch(Vec<McpRow>),
 }
 
 pub(super) struct ProgramTask {
@@ -324,7 +325,7 @@ pub(super) async fn execute(
         }
     };
     pending.take();
-    Ok(result.map(|result| Helped::Program(name, result)))
+    Ok(result.map(|result| Helped::Program(name, Box::new(result))))
 }
 
 pub(super) fn interrupt(
@@ -497,17 +498,17 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
                 web::search(&route, &queries, live).await,
             )))
         }
-        Helper::McpServers {} => Ok(Helped::Value(context.mcp().servers())),
-        Helper::McpTools { server, query } => context
+        Helper::McpFind { scope, query } => context
             .mcp()
-            .tools(server.as_deref(), query.as_deref())
+            .find(scope.as_deref(), query.as_deref())
             .await
             .map(|text| Helped::Value(Value::String(text))),
-        Helper::McpDescribe { server, tool } => context
-            .mcp()
-            .describe(&server, &tool)
-            .await
-            .map(|text| Helped::Value(Value::String(text))),
+        Helper::McpBatch {
+            calls,
+            inline_images,
+        } => Ok(Helped::McpBatch(
+            mcp_batch(context, live, calls, inline_images).await,
+        )),
         Helper::McpTool {
             server,
             tool,
@@ -524,7 +525,97 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
     }
 }
 
-async fn save_mcp_images(context: &Context, outcome: &mut crate::mcp::Outcome, label: &str) {
+fn collect_mcp_images(effects: &mut Effects, outcome: &mut Outcome, label: &str) {
+    for (mime, data) in std::mem::take(&mut outcome.images) {
+        match decode(&data, Some(&mime), label.to_owned()) {
+            Ok(image) => effects.images.push(image),
+            Err(error) => outcome
+                .notes
+                .push(bart!(Image, "{mime} not shown; {error}")),
+        }
+    }
+}
+
+pub(super) struct McpRow {
+    target: String,
+    label: String,
+    result: Result<Outcome, CallFailure>,
+}
+
+impl McpRow {
+    fn deliver(self, effects: &mut Effects) -> Value {
+        let Self {
+            target,
+            label,
+            result,
+        } = self;
+        match result {
+            Ok(mut outcome) => {
+                collect_mcp_images(effects, &mut outcome, &label);
+                match outcome.result {
+                    Ok(value) => {
+                        json!({"target":target,"status":"ok","value":value,"notes":outcome.notes})
+                    }
+                    Err(error) => {
+                        json!({"target":target,"status":CallStatus::ToolError,"error":error,"notes":outcome.notes})
+                    }
+                }
+            }
+            Err(error) => json!({"target":target,"status":error.status,"error":error.message}),
+        }
+    }
+}
+
+async fn mcp_batch(
+    context: &Context,
+    live: &Progress,
+    calls: Vec<McpRequest>,
+    inline_images: bool,
+) -> Vec<McpRow> {
+    use tokio::sync::Semaphore;
+
+    let registry = context.mcp();
+    let total = Semaphore::new(16);
+    let by_server: BTreeMap<_, _> = calls
+        .iter()
+        .map(|call| (call.server.clone(), Semaphore::new(4)))
+        .collect();
+    let inline_images = inline_images && context.sees_images();
+    futures_util::future::join_all(calls.into_iter().map(|request| {
+        let per_server = &by_server[request.server.as_str()];
+        let total = &total;
+        let registry = &registry;
+        async move {
+            let target = format!("{}/{}", request.server, request.tool);
+            let label = bart!(Image, "from [{}] {target}", request.index);
+            let mut result = {
+                let _per_server = per_server.acquire().await.expect("batch permits stay open");
+                let activity = live.scoped_activity(&format!("mcp({target})"));
+                let result = registry
+                    .dispatch(
+                        &request.server,
+                        &request.tool,
+                        request.arguments,
+                        Some(total),
+                    )
+                    .await;
+                activity.finish(result.as_ref().is_ok_and(|outcome| outcome.result.is_ok()));
+                result
+            };
+            if !inline_images && let Ok(outcome) = &mut result {
+                save_mcp_images(context, outcome, &label).await;
+            }
+            McpRow {
+                target,
+                label,
+                result,
+            }
+        }
+    }))
+    .await
+}
+
+async fn save_mcp_images(context: &Context, outcome: &mut Outcome, label: &str) {
     for (mime, data) in std::mem::take(&mut outcome.images) {
         let image = match decode(&data, Some(&mime), label.to_owned()) {
             Ok(image) => image,
