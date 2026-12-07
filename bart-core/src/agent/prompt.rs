@@ -13,15 +13,15 @@ const PROJECT_TRUST_EXCEPTION: &str = concat!(
     "`, already loaded; do not search for it)"
 );
 
-const POLICY: &str = r#"Deliver the requested outcome through the normal workflow. Preserve working progress. When uncertain or stuck, test what would change your next decision.
+const POLICY: &str = r#"Finish the full task instead of stopping halfway. Check before guessing, and when stuck, test the smallest thing that changes your next move.
 
-Verify changes as used: run required checks, fix failures, and target remaining risks. Distinguish evidence from inference. Respect constraints and denials; never fake results or weaken checks. Remove your scratch files and finish concisely.
+Verify your result in practice before answering, and fix what fails. Never fake results or weaken checks. Only stop on a blocker after exhausting practical alternatives, and state plainly what you verified. Remove temporary files you create, and give a clear, readable answer matched to the task.
 
 "#;
 
-const AUTONOMOUS_GUIDANCE: &str = "The user cannot reply. Resolve ambiguity from evidence and best judgment. Finish needed background work with job.wait() before answering.";
+const AUTONOMOUS_GUIDANCE: &str = "The user cannot reply. Settle ambiguity from evidence, note key assumptions, and finish needed background work with job.wait() before answering.";
 
-const INTERACTIVE_GUIDANCE: &str = "Ask only when a consequential choice cannot be settled from evidence. If only a background job remains, give a one-line status; its event resumes you. Use GitHub-flavored Markdown and clickable links unless another format was requested.";
+const INTERACTIVE_GUIDANCE: &str = "Decide routine details yourself; ask only when blocked or before an action that cannot be undone. Only stop with a one-line status when nothing useful can proceed until a background job finishes; its event resumes you. Use GitHub-flavored Markdown with clickable links where helpful unless another format was requested.";
 
 const MARKERS: &str = r#"
 

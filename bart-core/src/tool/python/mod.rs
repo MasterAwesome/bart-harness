@@ -106,28 +106,31 @@ fn header(surface: &Surface) -> String {
     } else {
         ""
     };
+    let image_note = if surface.display && surface.mcp {
+        " and returned images"
+    } else {
+        ""
+    };
     format!(
-        "Cells run in one persistent interpreter that starts in the working directory; \
-         variables and imports last until it restarts. The standard library and user-installed \
-         packages are importable (importlib.reload(m) after editing an imported module). \
-         Already imported: collections, json, os, pathlib, re, sys, time.\n\n\
-         Batch steps when the next action is already known; split when an observation determines \
-         what to do next. Use write()/edit() for files. Import and compute here, not via python -c; use run for CLI or interpreter-specific tests.\n\n\
+        "Plain synchronous Python 3 (not Jupyter or IPython: no !cmd, %magic, ? syntax, or \
+         top-level await). Variables, imports, and functions last until restart=True \
+         (importlib.reload(m) after editing an imported module). Already imported: collections, \
+         json, os, pathlib, re, sys, time.\n\n\
+         Idiomatic Bart cell (batch independent calls in one cell; every bare @auto_display call \
+         prints its own labeled view—path with numbered lines or exit code with output{image_note}—\
+         even multiple calls per cell or inside loops; assign only to process silently; never wrap \
+         them in print(), use print() only for computed values):\n\n\
+         \x20   read(\"SPEC.md\")\n\
+         \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
+         \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\
+         \x20   edit(\"cfg.py\", [(\"RETRIES = 2\", \"RETRIES = 3\"), (\"TIMEOUT = 10\", \"TIMEOUT = 20\")])\n\n\
+         Split cells only when an observation decides the next step. Use read() for files (prefer \
+         over open().read() or cat), write()/edit() for changes, and Python directly for \
+         parsing/computation (not python -c); reserve run() for CLI tools, builds, and tests.\n\n\
          A cell is not transactional: writes, edits, commands and MCP calls that finished before \
          an exception stay in effect. Do not call os.chdir(): read, write, edit and open follow \
          it, but run and bg_run keep resolving from the session directory; pass paths or cwd=. \
          Do not rebind cell, image, paste or history; they stay hidden until you del the name.\n\n\
-         The stub below documents the built-in helpers. Call them; do not redeclare them.\n\n\
-         To look at something, call read or run bare, one call per line. Each prints a labeled \
-         view: the path with numbered lines, or the exit code with the output.\n\n\
-         \x20   read(\"SPEC.md\")\n\
-         \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
-         \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\n\
-         Bare calls print their view anywhere in a cell, including inside loops and functions. \
-         Do not wrap them in print(): print(read(p)) loses the path and line numbers, and \
-         print(r.stdout) loses the exit code. Assign the call (text = read(p)) only to process \
-         its value; that prints nothing. Other values show through print() or as the cell's \
-         final expression.\n\n\
          Size: a cell shows up to {output_kib} KiB. A longer one ends with how much was \
          shown and the call that shows the next part, cell[N].remaining().\n\n\
          Timeout: {cell_secs}s of Python execution per cell; waiting inside run(){wait_note} \
@@ -136,6 +139,7 @@ fn header(surface: &Surface) -> String {
          wait for it unless restart is true.\n\n\
          cell[N].output and cell[N].run[M] are the saved files, usable without printing: \
          for line in open(cell[N].output) reads large JSONL; read(path, offset, limit) shows a slice.\n\n\
+         The stub below documents the built-in helpers. Call them; do not redeclare them.\n\n\
          ```python\n# builtins.pyi: Bart additions. @auto_display marks helpers that print a view when called bare.\n",
         output_kib = super::OUTPUT_BUDGET_BYTES / 1024,
         cell_secs = CELL_TIMEOUT.as_secs(),
@@ -361,12 +365,14 @@ class _Mcp:
         Browse with mcp.find("github") only if you don't know what to search for.
         Use mcp.find("github/search_issues") for an exact tool or mcp.find() for servers.
         All forms print results and return None. In contracts, ? marks optional keys,
-        = shows a default, format is a hint, and extra keys are allowed unless restricted.
+        = shows a default, format is a hint, extra keys are allowed unless restricted,
+        and omitted -> means Any (inspect result before indexing).
         & means all branches; OneOf means exactly one. A tuple shape is a fixed-length JSON array.
         list(prefix=[...], rest=...) constrains positions, not length. rules is exact JSON Schema."""
     @auto_display
     def batch(self, entries: list[tuple[str, dict[str, Any]] | list[Any]], /) -> list[dict[str, Any]]:
-        """Call independent MCP tools concurrently with (target, arguments) pairs.
+        """Call 2+ independent MCP tools concurrently in one turn:
+            mcp.batch([("server/tool_a", {{"x": 1}}), ("server/tool_b", {{}})])
         Use {{}} for empty arguments. Returns one row per entry in input order,
         even if some calls fail. A bare call displays the rows as compact JSON{bare_images}. Each row has
         target, status, and either value (ok) or error (not_sent, tool_error, unknown).
@@ -378,8 +384,8 @@ class _Mcp:
         """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to display the returned value as compact JSON{bare_images}.
         Assign — r = mcp(...) — to process structured data or a string without printing the value.
         Notes appear separately, and images are {assigned_images}.
-        Use mcp("server/tool", {{}}) for empty arguments. A tool error raises BartError.
-        If a call that changes something fails midway, check the remote state before repeating it."""
+        Use mcp("server/tool", {{}}) for empty arguments, and mcp.batch([...]) for 2+ independent calls.
+        A tool error raises BartError. If a call that changes something fails midway, check the remote state before repeating it."""
 
 mcp: _Mcp
 
