@@ -15,36 +15,20 @@ A terminal coding harness built in Rust around a single persistent Python interp
 curl -fsSL https://github.com/MasterAwesome/bart-harness/releases/latest/download/install.sh | sh
 ```
 
-Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, Intel), requiring **Bash**. Installs to `~/.local/bin` ([inspect install.sh](.github/install.sh)); upgrade in place with `bart update`. If the install directory is missing from `PATH`, the installer adds it to your Bash or Zsh startup files. Open a new terminal to pick up the change, or use `~/.local/bin/bart` immediately. For other shells, add `~/.local/bin` to `PATH` in your shell settings.
-
-### Python interpreter
-
-Choose **/settings → Python interpreter**:
-
-| Mode | Which interpreter runs Bart’s Python cells? |
-| --- | --- |
-| **System** (default) | Bart tries the first `python3` on `PATH` (outside the project in jail mode). If it runs Python **3.10 or newer**, Bart uses it. If it is missing, unusable, or too old, Bart uses managed Python instead; it does not search for a second `python3`. Before the first fallback download, the TUI explains why and lets you download, choose a custom path, or cancel. Headless runs download without a prompt. |
-| **Managed** | Bart skips `PATH` and uses only its pinned [Astral `python-build-standalone`](https://github.com/astral-sh/python-build-standalone) distribution, the same distribution used by `uv`. You do not need to install `uv`. |
-| **Custom** | Enter the **absolute path to the Python executable**, e.g. `/usr/bin/python3` or `/home/me/project/.venv/bin/python3`. Bart checks that it runs Python **3.10+** before saving. An invalid entry leaves the previous setting unchanged. Bart then uses that exact executable: you manage it, and there is no automatic fallback if you change or remove it. |
-
-Managed Python downloads on first use. The TUI shows download progress, then installation. Bart verifies the archive before installing it under `$XDG_STATE_HOME/bart/python` (default `~/.local/state/bart/python`). The same pin works offline after installation; when the pin changes, Bart prunes unused older builds after installing the replacement.
-
-The choice persists in `settings.json` as `"python": "system"`, `"python": "managed"`, or `"python": {"custom": "/absolute/path/to/bin/python"}`. Switching modes resets the cell namespace, not your shell’s `PATH`.
+Supports Linux and macOS on x86-64 and ARM64. The [installer](.github/install.sh) requires Bash and installs to `~/.local/bin`. Open a new terminal or add that directory to your `PATH` if `bart` isn’t found. Upgrade with `bart update`.
 
 <details>
 <summary>Build from source and optional Linux dependencies</summary>
 
-- **From source (Rust 1.99+):**
-  - From Git: `cargo install --locked --git https://github.com/MasterAwesome/bart-harness bart`
-  - From a local checkout: `cargo install --locked --path bart-tui`
+- **From source:** `cargo install --locked --git https://github.com/MasterAwesome/bart-harness bart`
 - **Clipboard images (`Ctrl+V` on Linux):** requires `wl-paste` or `xclip`
-- **Containerless sandbox (`--jail` on Linux):** requires a systemd user session, `systemd-run` and `bubblewrap`
+- **Sandbox (`--jail` on Linux):** requires a systemd user session, `systemd-run` and `bubblewrap`
 
 </details>
 
 ## First run
 
-[Connect a provider](#providers-and-auth), then open a terminal in the project you want to work on and run `bart`.
+[Connect a provider](#providers-and-auth), then run `bart` in your project directory. Bart uses system Python by default and downloads a managed interpreter if needed. To choose an interpreter, use `/settings` → **Python interpreter**.
 
 ## Why Bart performs well
 
@@ -56,14 +40,12 @@ The choice persists in `settings.json` as `"python": "system"`, `"python": "mana
 
 ## Benchmarks
 
-Across 62 tasks on [FrontierHarness v1.1](https://frontierharness.org) using the same `gpt-6.1-terra` model at medium reasoning effort (all run same-day), Bart passed **72.0%** of tasks (3×62) at **$0.065** estimated cost per passed task—highest pass rate of the four harnesses tested (vs. **67.7%** OpenCode 2.4.2, **61.8%** Codex 0.172.0 (3×62), and **61.3%** Pi 1.7.0 with `+codemode` / **58.1%** default; estimated cost includes failed attempts at list token prices). Pi (**$0.041**) and OpenCode (**$0.056**) cost less per solved task at lower completion rates, while Bart beat Codex on both pass rate (**+10.2 pp**) and cost per passed task (**≈27% lower** than **$0.089**).
+On 62 [FrontierHarness v1.1](https://frontierharness.org) tasks, Bart had the highest pass rate of the four harnesses tested: **72.0%** at an estimated **$0.065 per passed task**. All runs used `gpt-6.1-terra` at medium reasoning effort on the same day. Bart and Codex each ran the suite three times. Pi scored 61.3% with `+codemode` and 58.1% with default settings. Estimated costs include failed attempts at list token prices.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmark-dark.svg">
-  <img alt="FrontierHarness v1.1: Bart 72.0%, OpenCode 67.7%, Codex 61.8%, Pi 61.3% pass rate. Estimated cost per passed task, including failed attempts: Bart $0.065, OpenCode $0.056, Codex $0.089, Pi $0.041. Same gpt-6.1-terra model at medium reasoning effort." src=".github/assets/benchmark-light.svg">
+  <img alt="FrontierHarness v1.1: Bart 72.0%, OpenCode 2.4.2 67.7%, Codex 0.172.0 61.8%, Pi 1.7.0 61.3% with +codemode pass rate. Estimated cost per passed task, including failed attempts: Bart $0.065, OpenCode $0.056, Codex $0.089, Pi $0.041. Same gpt-6.1-terra model at medium reasoning effort." src=".github/assets/benchmark-light.svg">
 </picture>
-
-<sub>Tested across several Claude and other GPT models in interactive use but benchmarks are expensive, would love contributions here!</sub>
 
 ## Providers and auth
 
@@ -92,9 +74,7 @@ bart login responses:openai --url https://api.openai.com/v1 --key-command -- op 
 bart login openai --key-command -- secret-tool lookup service openai
 ```
 
-The first example adds a provider; the second switches an existing provider to a key command. At login Bart checks that the command prints one printable ASCII token, then saves the command, its arguments, and the provider URL, not the output. Bart will not use the command for a different URL. Do not put secrets in the arguments. Bart runs the command again when it first needs the key and retries once with a fresh key on HTTP 401 if the provider configuration and key command still match.
-
-The command runs on the host with your environment, no stdin or terminal, and your home directory as its working directory (or `/` if unset). It has 30 seconds to finish. Bart passes arguments literally, without shell interpolation. Use a trusted executable and arguments; give scripts a shebang to select their interpreter, since Unix may run executable text files without one through a shell. Unlock your password manager first if it requires an interactive login. Bart kills the helper’s process group on timeout, cancellation, or oversized output, not after normal exit. A helper that leaves background processes with closed standard streams can leave them running.
+The first example adds a provider; the second updates an existing one. Bart stores the command and arguments, not the key. Use a trusted helper that runs non-interactively on the host and prints only the key. Keep secrets out of its arguments.
 
 Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** / **Alt+-** while typing), and list available `provider/model` pairs with `bart models`. Use `bart models <provider>` for model names and supported effort levels.
 
@@ -142,7 +122,7 @@ Bart calls configured MCP tools directly from Python cells; toggle or inspect se
 
 - **Permissions and isolation:** Bart executes with your user permissions by default (`--approval none`). Pass `--approval manual` to review each cell, `--approval auto` for automated review, or `--jail` (`--no-network`) on Linux to isolate commands with `bubblewrap`.
 - **Privacy:** **No telemetry.** Session records are saved locally; `/resume` restores history with a fresh Python interpreter. Prompts are sent only to your selected model provider.
-- **Safety and license:** Built in Rust (`unsafe_code = "forbid"`), licensed under **MIT** or **Apache-2.0**.
+- **License:** [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
 ## Feedback
 
