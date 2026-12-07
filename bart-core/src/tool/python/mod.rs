@@ -111,19 +111,41 @@ fn header(surface: &Surface) -> String {
     } else {
         ""
     };
+    let mut builtin_names = vec!["read", "edit", "write", "run", "bg_run"];
+    if surface.web_search {
+        builtin_names.push("web_search");
+    }
+    if surface.mcp {
+        builtin_names.push("mcp");
+    }
+    if surface.display {
+        builtin_names.push("display");
+    }
+    let builtin_list = builtin_names.join(", ");
+    let web_example = if surface.web_search {
+        "\n    web_search(\"RFC 7636 PKCE requirements\")"
+    } else {
+        ""
+    };
+    let mcp_example = if surface.mcp {
+        "\n    mcp.batch([(\"weather/get\", {\"city\": \"Oslo\"}), (\"weather/get\", {\"city\": \"Lyon\"})])"
+    } else {
+        ""
+    };
     format!(
-        "Plain synchronous Python 3 (not Jupyter or IPython: no !cmd, %magic, ? syntax, or \
-         top-level await). Variables, imports, and functions last until restart=True \
+        "python is your only tool; call {builtin_list} directly inside Python code (already in \
+         scope). Plain synchronous Python 3 (not Jupyter or IPython: no !cmd, %magic, ? \
+         syntax, or top-level await). Variables, imports, and functions last until restart=True \
          (importlib.reload(m) after editing an imported module). Already imported: collections, \
          json, os, pathlib, re, sys, time.\n\n\
          Idiomatic Bart cell (batch independent calls in one cell; every bare @auto_display call \
          prints its own labeled view—path with numbered lines or exit code with output{image_note}—\
-         even multiple calls per cell or inside loops; assign only to process silently; never wrap \
-         them in print(), use print() only for computed values):\n\n\
+         even multiple calls per cell or inside loops; assign only when your code processes the \
+         value; use print() for your own values or variables):\n\n\
          \x20   read(\"SPEC.md\")\n\
          \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
          \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\
-         \x20   edit(\"cfg.py\", [(\"RETRIES = 2\", \"RETRIES = 3\"), (\"TIMEOUT = 10\", \"TIMEOUT = 20\")])\n\n\
+         \x20   edit(\"cfg.py\", [(\"RETRIES = 2\", \"RETRIES = 3\"), (\"TIMEOUT = 10\", \"TIMEOUT = 20\")]){web_example}{mcp_example}\n\n\
          Split cells only when an observation decides the next step. Use read() for files (prefer \
          over open().read() or cat), write()/edit() for changes, and Python directly for \
          parsing/computation (not python -c); reserve run() for CLI tools, builds, and tests.\n\n\
