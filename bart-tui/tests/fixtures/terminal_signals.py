@@ -58,7 +58,7 @@ try:
  kill_server()
  pid=start('trap "" HUP; ');kill_server()
  until(lambda:not alive(pid),'exit after terminal loss',5)
- shell=f'cd {shlex.quote(str(cwd))}; PS1="PROMPT$ " exec bash --noprofile --norc -i'
+ shell=f'cd {shlex.quote(str(cwd))}; HISTFILE=/dev/null PS1="PROMPT$ " exec bash --noprofile --norc -i'
  tm('new-session','-d','-s','p','-x','100','-y','30','-c',str(cwd),'bash --noprofile --norc -c '+shlex.quote(shell))
  until(lambda:'PROMPT$' in pane(),'shell')
  tm('send-keys','-t','p:0.0','-l',bart);tm('send-keys','-t','p:0.0','Enter');until(lambda:'ready' in pane(),'start in shell')
