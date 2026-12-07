@@ -878,6 +878,145 @@ class _ReadText(Text):
         sys.stdout.write("\n")
 
 
+def _range_limit_error():
+    return BartError(
+        f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
+        "read a smaller range with offset and limit"
+    )
+
+
+def _scan_limit_error(path):
+    return BartError(
+        f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
+        f"the requested range of {path} was complete"
+    )
+
+
+def _read_tail_stream(file, path, offset, limit):
+    data, scanned, total = bytearray(), 0, 0
+    ring = collections.deque(maxlen=-offset)
+    while scanned < MAX_SCAN_BYTES:
+        part = file.readline(min(_CHUNK, MAX_SCAN_BYTES - scanned))
+        if not part:
+            counted_all = True
+            break
+        scanned += len(part)
+        if ring and not ring[-1].endswith(b"\n"):
+            ring[-1] = ring[-1] + part
+        else:
+            ring.append(part)
+            total += 1
+    else:
+        counted_all = not file.peek(1)
+    if not counted_all:
+        raise _scan_limit_error(path)
+    rows = list(ring)[:limit] if limit is not None else list(ring)
+    first = max(1, total - len(ring) + 1)
+    for row in rows:
+        if len(data) + len(row) > MAX_FILE_BYTES:
+            raise _range_limit_error()
+        data.extend(row)
+    return data, first, total, True
+
+
+def _read_tail_seek(file, path, size, offset, limit):
+    data, scanned, need = bytearray(), 0, -offset
+    pos, newlines, target, start_byte, found = size, 0, None, 0, False
+    while pos > 0 and scanned < MAX_SCAN_BYTES:
+        step = min(_CHUNK, pos, MAX_SCAN_BYTES - scanned)
+        pos -= step
+        file.seek(pos)
+        part = file.read(step)
+        scanned += len(part)
+        if target is None:
+            target = need + (1 if part.endswith(b"\n") else 0)
+        count = part.count(b"\n")
+        if newlines + count >= target:
+            idx = len(part)
+            for _ in range(target - newlines):
+                idx = part.rfind(b"\n", 0, idx)
+            start_byte = pos + idx + 1
+            found = True
+            break
+        newlines += count
+    if not found:
+        if pos != 0:
+            raise _scan_limit_error(path)
+        start_byte = 0
+    file.seek(start_byte)
+    remaining = size - start_byte
+    if limit is None:
+        if remaining > MAX_FILE_BYTES:
+            raise _range_limit_error()
+        while remaining > 0:
+            part = file.read(min(_CHUNK, remaining))
+            if not part:
+                break
+            remaining -= len(part)
+            data.extend(part)
+    else:
+        taken = 0
+        while taken < limit and remaining > 0:
+            step = min(_CHUNK, remaining, MAX_FILE_BYTES - len(data) + 1)
+            part = file.readline(step)
+            if not part:
+                break
+            remaining -= len(part)
+            if len(data) + len(part) > MAX_FILE_BYTES:
+                raise _range_limit_error()
+            data.extend(part)
+            if part.endswith(b"\n"):
+                taken += 1
+    if start_byte == 0:
+        return data, 1, 0, True
+    if start_byte <= MAX_SCAN_BYTES - scanned:
+        file.seek(0)
+        prior, left = 0, start_byte
+        while left > 0:
+            part = file.read(min(_CHUNK, left))
+            if not part:
+                break
+            left -= len(part)
+            prior += part.count(b"\n")
+        return data, prior + 1, 0, True
+    return data, None, 0, False
+
+
+def _read_forward(file, path, size, offset, limit):
+    first = max(1, offset)
+    last = None if limit is None else first + limit - 1
+    data, scanned, total, started, counted_all = bytearray(), 0, 0, False, False
+    if limit == 0:
+        return data, first, total, counted_all
+    if first == 1 and limit is None and size > MAX_FILE_BYTES:
+        raise BartError(f"{path} exceeds the {MAX_FILE_BYTES >> 20} MiB text limit; "
+                        "read a smaller range with offset and limit")
+    while scanned < MAX_SCAN_BYTES:
+        chunked = last is None and total + 1 >= first
+        step = min(_CHUNK, MAX_SCAN_BYTES - scanned)
+        part = file.read(step) if chunked else file.readline(step)
+        if not part:
+            counted_all = True
+            break
+        scanned += len(part)
+        if first <= total + 1 and (last is None or total < last):
+            if len(data) + len(part) > MAX_FILE_BYTES:
+                raise _range_limit_error()
+            data.extend(part)
+        total += part.count(b"\n")
+        started = not part.endswith(b"\n")
+        if last is not None and total >= last:
+            counted_all = not file.peek(1)
+            break
+    else:
+        counted_all = not file.peek(1)
+    if counted_all and started:
+        total += 1
+    if not counted_all and (last is None or total < last):
+        raise _scan_limit_error(path)
+    return data, first, total, counted_all
+
+
 def read(path, offset=1, limit=None):
     """Return complete requested UTF-8 text; bare views stream numbered lines."""
     if isinstance(path, Job):
@@ -889,7 +1028,6 @@ def read(path, offset=1, limit=None):
     if isinstance(offset, bool) or not isinstance(offset, int):
         raise BartError("offset must be an integer")
     limit = None if limit is None else _count(limit, "limit")
-    data, scanned, total, started, counted_all = bytearray(), 0, 0, False, False
     try:
         file, info = _open_regular(path, missing_ok=True)
         if file is None:
@@ -897,142 +1035,16 @@ def read(path, offset=1, limit=None):
             return None
         with file:
             if offset < 0:
-                first = 1
                 if info.st_size == 0 and not file.peek(1):
-                    counted_all = True
-                elif limit != 0:
-                    if info.st_size == 0:
-                        ring = collections.deque(maxlen=-offset)
-                        while scanned < MAX_SCAN_BYTES:
-                            part = file.readline(min(_CHUNK, MAX_SCAN_BYTES - scanned))
-                            if not part:
-                                counted_all = True
-                                break
-                            scanned += len(part)
-                            if ring and not ring[-1].endswith(b"\n"):
-                                ring[-1] = ring[-1] + part
-                            else:
-                                ring.append(part)
-                                total += 1
-                        else:
-                            counted_all = not file.peek(1)
-                        if not counted_all:
-                            raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
-                                            f"the requested range of {path} was complete")
-                        rows = list(ring)
-                        if limit is not None:
-                            rows = rows[:limit]
-                        first = max(1, total - len(ring) + 1)
-                        for row in rows:
-                            if len(data) + len(row) > MAX_FILE_BYTES:
-                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
-                                                "read a smaller range with offset and limit")
-                            data.extend(row)
-                    else:
-                        need = -offset
-                        pos = info.st_size
-                        newlines = 0
-                        target = None
-                        start_byte = 0
-                        found = False
-                        while pos > 0 and scanned < MAX_SCAN_BYTES:
-                            step = min(_CHUNK, pos, MAX_SCAN_BYTES - scanned)
-                            pos -= step
-                            file.seek(pos)
-                            part = file.read(step)
-                            scanned += len(part)
-                            if target is None:
-                                target = need + (1 if part.endswith(b"\n") else 0)
-                            count = part.count(b"\n")
-                            if newlines + count >= target:
-                                idx = len(part)
-                                for _ in range(target - newlines):
-                                    idx = part.rfind(b"\n", 0, idx)
-                                start_byte = pos + idx + 1
-                                found = True
-                                break
-                            newlines += count
-                        if not found:
-                            if pos != 0:
-                                raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
-                                                f"the requested range of {path} was complete")
-                            start_byte = 0
-                        file.seek(start_byte)
-                        remaining = info.st_size - start_byte
-                        if limit is None:
-                            if remaining > MAX_FILE_BYTES:
-                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
-                                                "read a smaller range with offset and limit")
-                            while remaining > 0:
-                                part = file.read(min(_CHUNK, remaining))
-                                if not part:
-                                    break
-                                remaining -= len(part)
-                                data.extend(part)
-                        else:
-                            taken = 0
-                            while taken < limit and remaining > 0:
-                                step = min(_CHUNK, remaining, MAX_FILE_BYTES - len(data) + 1)
-                                part = file.readline(step)
-                                if not part:
-                                    break
-                                remaining -= len(part)
-                                if len(data) + len(part) > MAX_FILE_BYTES:
-                                    raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
-                                                    "read a smaller range with offset and limit")
-                                data.extend(part)
-                                if part.endswith(b"\n"):
-                                    taken += 1
-                        if start_byte == 0:
-                            first = 1
-                            counted_all = True
-                        elif start_byte <= MAX_SCAN_BYTES - scanned:
-                            file.seek(0)
-                            prior = 0
-                            left = start_byte
-                            while left > 0:
-                                part = file.read(min(_CHUNK, left))
-                                if not part:
-                                    break
-                                left -= len(part)
-                                prior += part.count(b"\n")
-                            first = prior + 1
-                            counted_all = True
-                        else:
-                            first = None
-                            counted_all = False
+                    data, first, total, counted_all = bytearray(), 1, 0, True
+                elif limit == 0:
+                    data, first, total, counted_all = bytearray(), 1, 0, False
+                elif info.st_size == 0:
+                    data, first, total, counted_all = _read_tail_stream(file, path, offset, limit)
+                else:
+                    data, first, total, counted_all = _read_tail_seek(file, path, info.st_size, offset, limit)
             else:
-                first = max(1, offset)
-                last = None if limit is None else first + limit - 1
-                if limit != 0:
-                    if first == 1 and limit is None and info.st_size > MAX_FILE_BYTES:
-                        raise BartError(f"{path} exceeds the {MAX_FILE_BYTES >> 20} MiB text limit; "
-                                        "read a smaller range with offset and limit")
-                    while scanned < MAX_SCAN_BYTES:
-                        chunked = last is None and total + 1 >= first
-                        size = min(_CHUNK, MAX_SCAN_BYTES - scanned)
-                        part = file.read(size) if chunked else file.readline(size)
-                        if not part:
-                            counted_all = True
-                            break
-                        scanned += len(part)
-                        if first <= total + 1 and (last is None or total < last):
-                            if len(data) + len(part) > MAX_FILE_BYTES:
-                                raise BartError(f"requested text exceeds the {MAX_FILE_BYTES >> 20} MiB limit; "
-                                                "read a smaller range with offset and limit")
-                            data.extend(part)
-                        total += part.count(b"\n")
-                        started = not part.endswith(b"\n")
-                        if last is not None and total >= last:
-                            counted_all = not file.peek(1)
-                            break
-                    else:
-                        counted_all = not file.peek(1)
-                    if counted_all and started:
-                        total += 1
-                    if not counted_all and (last is None or total < last):
-                        raise BartError(f"the {MAX_SCAN_BYTES >> 20} MiB scan limit was reached before "
-                                        f"the requested range of {path} was complete")
+                data, first, total, counted_all = _read_forward(file, path, info.st_size, offset, limit)
     except OSError as error:
         raise BartError(f"cannot read {path}: {_reason(error)}") from None
     if b"\0" in data:
@@ -1408,6 +1420,26 @@ def _place(items, index, path):
     return f"{entry}old text in {where}"
 
 
+def _closest_line_hint(text, old, begin, end):
+    probe = next((line.strip() for line in old.splitlines() if line.strip()), "")
+    if not probe:
+        return ""
+    import difflib
+    base_line = text.count("\n", 0, begin) + 1
+    best_ratio, best_no, best_line = 0.6, 0, ""
+    for offset, line in enumerate(text[begin:end].splitlines()[:5000]):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        ratio = difflib.SequenceMatcher(None, probe, stripped).ratio()
+        if ratio > best_ratio:
+            best_ratio, best_no, best_line = ratio, base_line + offset, line
+    if not best_no:
+        return ""
+    snippet = best_line if len(best_line) <= 120 else best_line[:119] + "…"
+    return f" (closest line {best_no}: {snippet!r})"
+
+
 def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
     """Replaces exact text in one file: `old` with `new`, or each `(old, new)`, `(old, new, within)`
     or `{"old", "new", "replace_all", "within"}` in `edits`, all matched against the original file.
@@ -1443,7 +1475,8 @@ def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None)
             begin, end = _line_range(text, *within) if within else (0, len(text))
             found = list(itertools.islice(_matches(text, old, every, begin, end), MAX_REPLACEMENTS + 1))
             if not found:
-                raise BartError(f"{_place(items, index, path)} not found; inspect the current file and copy exact text "
+                hint = _closest_line_hint(text, old, begin, end)
+                raise BartError(f"{_place(items, index, path)} not found{hint}; inspect the current file and copy exact text "
                                 "without line-number prefixes (for literal escapes, inspect repr of Python file I/O). "
                                 "Batch entries match the original file, not earlier replacements. No changes from this edit call")
             if not every and len(found) > 1:
@@ -1727,6 +1760,7 @@ bart_builtins = dict(whoami=whoami, run=run, RunError=RunError, bg_run=bg_run, j
 # Trailing double underscores prevent class-name mangling of the injected hook.
 _DISPLAY_HOOK = "__bart_display__"
 _VIEW_CALLABLE_HOOK = "__bart_view_callable__"
+_PRINT_OR_DISPLAY_HOOK = "__bart_print_or_display__"
 
 
 def _view_callable(function):
@@ -1736,6 +1770,27 @@ def _view_callable(function):
     if isinstance(function, types.MethodType) and function.__self__ is mcp and function.__func__ is Mcp.batch:
         return mcp._batch_view
     return function
+
+
+def _is_auto_display(function):
+    mcp = bart_builtins["mcp"]
+    if function in (read, run) or function is mcp:
+        return True
+    if (web_search := helpers.get("web_search")) is not None and function is web_search:
+        return True
+    if isinstance(function, types.MethodType):
+        if function.__self__ is mcp and function.__func__ is Mcp.batch:
+            return True
+        if isinstance(function.__self__, Cell) and function.__func__ is Cell.remaining:
+            return True
+    return False
+
+
+def _print_or_display(outer, inner, invoke):
+    if outer is builtins.print and _is_auto_display(inner):
+        _display_value(invoke(_view_callable(inner)))
+        return
+    outer(invoke(inner))
 
 
 def _displayable(value):
@@ -1753,7 +1808,36 @@ def _display_value(value):
 
 class _ExpressionDisplay(ast.NodeTransformer):
     @staticmethod
-    def view_expression(value):
+    def _rewrite_print(value):
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "print"
+            and len(value.args) == 1
+            and not value.keywords
+            and isinstance(value.args[0], ast.Call)
+            and not any(
+                isinstance(n, (ast.NamedExpr, ast.Yield, ast.YieldFrom, ast.Await))
+                for n in ast.walk(value.args[0])
+            )
+        ):
+            inner = value.args[0]
+            call = ast.copy_location(ast.Call(
+                func=ast.Name(id="__bart_fn__", ctx=ast.Load()),
+                args=inner.args, keywords=inner.keywords), inner)
+            invoke = ast.copy_location(ast.Lambda(
+                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="__bart_fn__")],
+                                   kwonlyargs=[], kw_defaults=[], defaults=[]),
+                body=call), inner)
+            return ast.copy_location(ast.Call(
+                func=ast.Name(id=_PRINT_OR_DISPLAY_HOOK, ctx=ast.Load()),
+                args=[value.func, inner.func, invoke], keywords=[]), value)
+        return None
+
+    @classmethod
+    def view_expression(cls, value):
+        if rewritten := cls._rewrite_print(value):
+            return rewritten
         # Select the view before a bare call so MCP can return plain values elsewhere.
         if isinstance(value, ast.Call):
             value.func = ast.copy_location(ast.Call(
@@ -1765,6 +1849,9 @@ class _ExpressionDisplay(ast.NodeTransformer):
         if isinstance(node.value, ast.Constant):
             return node
         node = self.generic_visit(node)
+        if rewritten := self._rewrite_print(node.value):
+            node.value = rewritten
+            return node
         node.value = ast.copy_location(ast.Call(
             func=ast.Name(id=_DISPLAY_HOOK, ctx=ast.Load()),
             args=[self.view_expression(node.value)], keywords=[]), node.value)
@@ -1774,14 +1861,22 @@ class _ExpressionDisplay(ast.NodeTransformer):
 helpers = dict(vars(builtins), **bart_builtins)
 # Common words: a cell's own binding of one of these wins instead of being removed.
 helpers.update(cell=cell, image=image, paste=paste, history=history)
-helpers.update({_DISPLAY_HOOK: _display_value, _VIEW_CALLABLE_HOOK: _view_callable})
+helpers.update({
+    _DISPLAY_HOOK: _display_value,
+    _VIEW_CALLABLE_HOOK: _view_callable,
+    _PRINT_OR_DISPLAY_HOOK: _print_or_display,
+})
 namespace = {"__name__": "__main__", "__builtins__": helpers, "collections": collections, "json": json,
              "os": os, "pathlib": pathlib, "re": re, "sys": sys, "time": time}
 
 
 def restore():
     """Removes globals that shadow a helper, and says which."""
-    names = bart_builtins.keys() | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK} | ({"display", "web_search"} & helpers.keys())
+    names = (
+        bart_builtins.keys()
+        | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK, _PRINT_OR_DISPLAY_HOOK}
+        | ({"display", "web_search"} & helpers.keys())
+    )
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
             del namespace[name]

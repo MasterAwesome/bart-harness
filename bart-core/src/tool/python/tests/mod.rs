@@ -809,6 +809,15 @@ else:
     let viewed = cell(&context, "display(image[1])").await;
     assert!(!viewed.is_error(), "{}", viewed.text);
     assert_eq!(viewed.images.len(), 1);
+    let printed_mixed = cell(&context, "print(mcp(\"com.example staging'$/mixed\", {}))").await;
+    assert!(
+        !printed_mixed.is_error()
+            && printed_mixed.text.contains(r#"{"rows":2}"#)
+            && !printed_mixed.text.contains("saved as image"),
+        "{}",
+        printed_mixed.text
+    );
+    assert_eq!(printed_mixed.images.len(), 1);
     let mixed = cell(&context, "mcp(\"com.example staging'$/mixed\", {})").await;
     assert!(
         mixed
@@ -1073,7 +1082,26 @@ print('stored silently')"#,
         "stored silently",
     )
     .await;
-    text(&context, "print(read('five.txt'))", "1\n2\n3\n4\n5").await;
+    text(
+        &context,
+        "print(read('five.txt'))",
+        "[Bart read: five.txt:1-5]\n1|1\n2|2\n3|3\n4|4\n5|5",
+    )
+    .await;
+    text(
+        &context,
+        "for p in ['five.txt']:\n    print(read(p))",
+        "[Bart read: five.txt:1-5]\n1|1\n2|2\n3|3\n4|4\n5|5",
+    )
+    .await;
+    text(&context, "s = read('five.txt')\nprint(s)", "1\n2\n3\n4\n5").await;
+    text(&context, "print(read('five.txt'), end='')", "1\n2\n3\n4\n5").await;
+    text(
+        &context,
+        "seen = []\np = print\nprint = seen.append\nprint(read('five.txt'))\nprint = p\nassert seen == ['1\\n2\\n3\\n4\\n5']",
+        "",
+    )
+    .await;
     fs::write(
         dir.path().join("emoji.txt"),
         format!("{}\nend\n", "🙂".repeat(700)),
@@ -1443,6 +1471,19 @@ async fn edit_replaces_exactly_or_fails_without_writing() {
             );
         }
     }
+    let near_miss = cell(
+        &context,
+        "write('hint.py', 'def alpha():\\n    timeout = 30\\n')\nedit('hint.py', '    timeout = 10', '    timeout = 60')",
+    )
+    .await;
+    assert!(
+        near_miss.is_error()
+            && near_miss
+                .text
+                .contains("closest line 2: '    timeout = 30'"),
+        "{}",
+        near_miss.text
+    );
     let amplified = cell(
         &context,
         &format!(
@@ -2012,7 +2053,7 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
     assert!(ran > busy.cell.unwrap());
     text(
         &context,
-        &format!("print(read(cell[{ran}].code))"),
+        &format!("code = read(cell[{ran}].code)\nprint(code)"),
         "print('ran')",
     )
     .await;
