@@ -163,14 +163,39 @@ enum Prec {
     Atom,
 }
 
-pub(super) fn render(
-    label: &str,
+pub(super) fn summary(ty: &Ty<'_>, dialect: Dialect) -> Option<String> {
+    let text = Printer {
+        dialect,
+        descriptions: false,
+    }
+    .inline(ty);
+    (text.len() <= 200 && !text.contains('\n')).then_some(text)
+}
+
+pub(super) fn render_args(
     ty: &Ty<'_>,
     definitions: &[(Reference<'_>, Ty<'_>)],
     dialect: Dialect,
     rules: &mut String,
-) -> String {
-    Printer { dialect }.render(label, ty, definitions, rules)
+) -> (String, String) {
+    Printer {
+        dialect,
+        descriptions: true,
+    }
+    .render_args(ty, definitions, rules)
+}
+
+pub(super) fn render_return(
+    ty: &Ty<'_>,
+    definitions: &[(Reference<'_>, Ty<'_>)],
+    dialect: Dialect,
+    rules: &mut String,
+) -> (String, String) {
+    Printer {
+        dialect,
+        descriptions: true,
+    }
+    .render_return(ty, definitions, rules)
 }
 
 fn parts<'a, 'b>(ty: &'b Ty<'a>) -> (&'b Ty<'a>, Option<&'b Meta<'a>>) {
@@ -191,64 +216,97 @@ enum Layout {
 #[derive(Clone, Copy)]
 struct Printer {
     dialect: Dialect,
+    descriptions: bool,
 }
 
 impl Printer {
-    fn render(
+    fn render_args(
         self,
-        label: &str,
         ty: &Ty<'_>,
         definitions: &[(Reference<'_>, Ty<'_>)],
         rules: &mut String,
-    ) -> String {
+    ) -> (String, String) {
         let (base, meta) = parts(ty);
-        let mut text = format!("{label}:");
-        if let Ty::Object(object) = base
-            && label == "args"
+        let mut tail = String::new();
+        let head = if let Ty::Object(object) = base
             && !object.fields.is_empty()
         {
-            let _ = write!(
-                text,
-                "\n  {}",
-                joined(&object.fields, "\n  ", |field| self.field(field, true))
-            );
+            let has_descriptions = object
+                .fields
+                .iter()
+                .any(|field| parts(&field.ty).1.is_some_and(|m| m.description.is_some()));
+            let inline = (!has_descriptions).then(|| {
+                format!(
+                    "{{{}}}",
+                    joined(&object.fields, ", ", |field| self.field(field, false))
+                )
+            });
+            let head = match inline {
+                Some(line) if line.len() <= 140 && !line.contains('\n') => line,
+                _ => format!(
+                    "{{\n  {}\n}}",
+                    joined(&object.fields, "\n  ", |field| self.field(field, true))
+                ),
+            };
             if let Some(extra) = &object.extra {
-                let _ = write!(text, "\nextra args: {}", self.extra(extra));
+                let _ = write!(tail, "\nextra args: {}", self.extra(extra));
             }
             if !object.required_only.is_empty() {
-                let _ = write!(text, "\nrequired keys: {}", compact(&object.required_only));
+                let _ = write!(tail, "\nrequired keys: {}", compact(&object.required_only));
             }
             if let Some(meta) = meta {
                 let notes = self.notes(meta, Layout::Root);
                 if !notes.is_empty() {
-                    let _ = write!(text, "\nargs annotations: ({})", notes.join(", "));
+                    let _ = write!(tail, "\nargs annotations: ({})", notes.join(", "));
                 }
                 if let Some(default) = meta.default {
-                    let _ = write!(text, "\nargs default: {}", literal(default));
+                    let _ = write!(tail, "\nargs default: {}", literal(default));
                 }
             }
+            head
         } else {
-            let _ = write!(text, " {}", self.ty(ty, Prec::Default, Layout::Root));
+            self.ty(ty, Prec::Default, Layout::Root)
+        };
+        self.write_defs(&mut tail, definitions);
+        if let Some(meta) = meta
+            && !meta.rules.is_empty()
+        {
+            let _ = write!(rules, "\n{}: {}", self.rules_label(), compact(&meta.rules));
         }
+        (head, tail)
+    }
+
+    fn render_return(
+        self,
+        ty: &Ty<'_>,
+        definitions: &[(Reference<'_>, Ty<'_>)],
+        rules: &mut String,
+    ) -> (String, String) {
+        let (_, meta) = parts(ty);
+        let head = self.ty(ty, Prec::Default, Layout::Root);
+        let mut defs = String::new();
+        self.write_defs(&mut defs, definitions);
+        if let Some(meta) = meta
+            && !meta.rules.is_empty()
+        {
+            let _ = write!(
+                rules,
+                "\nreturn {}: {}",
+                self.rules_label(),
+                compact(&meta.rules)
+            );
+        }
+        (head, defs)
+    }
+
+    fn write_defs(self, out: &mut String, definitions: &[(Reference<'_>, Ty<'_>)]) {
         for (reference, ty) in definitions {
             let name = reference.alias.map_or_else(
                 || format!("defs {}:", compact(&reference.path)),
                 |alias| format!("type {alias} ="),
             );
-            let _ = write!(text, "\n{name} {}", self.inline(ty));
+            let _ = write!(out, "\n{name} {}", self.inline(ty));
         }
-        if let Some(meta) = meta
-            && !meta.rules.is_empty()
-        {
-            let prefix = if label == "args" { "" } else { "return " };
-            let _ = write!(
-                rules,
-                "\n{prefix}{}: {}",
-                self.rules_label(),
-                compact(&meta.rules)
-            );
-        }
-        text
     }
 
     fn inline(self, ty: &Ty<'_>) -> String {
@@ -265,7 +323,9 @@ impl Printer {
         ) || base.precedence() <= Prec::Intersection;
         let mut text = match base {
             Ty::Object(object) => {
-                if let Some(extra) = &object.extra {
+                if let Some(extra) = &object.extra
+                    && (self.descriptions || !matches!(extra.as_ref(), Ty::Never))
+                {
                     notes.insert(0, format!("extra keys: {}", self.extra(extra)));
                 }
                 if !object.required_only.is_empty() {
@@ -346,7 +406,8 @@ impl Printer {
         if ty.precedence() < min {
             text = format!("({text})");
         }
-        if layout == Layout::Field
+        if self.descriptions
+            && layout == Layout::Field
             && let Some(description) = meta.and_then(|m| m.description)
         {
             let _ = write!(
@@ -394,7 +455,8 @@ impl Printer {
 
     fn notes(self, meta: &Meta<'_>, layout: Layout) -> Vec<String> {
         let mut notes = facet_notes(&meta.facets);
-        if layout != Layout::Field
+        if self.descriptions
+            && layout != Layout::Field
             && let Some(description) = meta.description
         {
             notes.push(format!("description={}", compact(&description)));

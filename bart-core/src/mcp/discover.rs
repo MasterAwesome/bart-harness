@@ -3,8 +3,8 @@ use std::{collections::HashMap, fmt::Write as _};
 use super::{Connection, Registry, State, Status, Tool, first_line, ready, time};
 
 const START_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-const CONTRACTS: usize = 5;
-const BROWSE_TAIL: usize = 10;
+const SEARCH_LIMIT: usize = 15;
+const AUTO_BROWSE_MAX: usize = 25;
 
 enum Find<'a> {
     Servers,
@@ -141,42 +141,54 @@ fn browse(server: &str, connection: &Connection) -> String {
 }
 
 fn line(server: &str, tool: &Tool) -> String {
-    let name = crate::terminal_text::printable(tool.name.as_ref(), &[]);
+    let target = serde_json::Value::String(format!("{server}/{}", tool.name));
+    let args = super::schema::summary(&tool.input_schema).unwrap_or_else(|| "...".into());
+    let ret = tool
+        .output_schema
+        .as_ref()
+        .and_then(|schema| super::schema::summary(schema))
+        .map_or_else(String::new, |ret| format!(" -> {ret}"));
     let description = tool
         .description
         .as_deref()
         .and_then(first_line)
         .unwrap_or_default();
     format!(
-        "{server}/{name}{}",
+        "mcp({target}, {args}){ret}{}",
         suffix(&crate::terminal_text::printable(description, &[]))
     )
 }
 
 fn contract(server: &str, connection: &Connection, tool: &Tool) -> String {
     let target = serde_json::Value::String(format!("{server}/{}", tool.name));
-    let args = if super::schema::empty_args_only(&tool.input_schema) {
-        "{}"
-    } else {
-        "args"
-    };
-    let mut text = format!("mcp({target}, {args})");
-    if let Some(description) = &tool.description {
-        write_prose(&mut text, description);
-    }
-    text.push('\n');
     let mut rules = String::new();
-    write_prose(
-        &mut text,
-        &super::schema::render("args", &tool.input_schema, &mut rules),
-    );
-    if let Some(schema) = &tool.output_schema {
-        write_prose(
-            &mut text,
-            &super::schema::render("returns", schema, &mut rules),
-        );
-    } else {
-        text.push_str("\nreturns: untyped (inspect result before indexing)");
+    let (args_head, args_tail) = super::schema::render_args(&tool.input_schema, &mut rules);
+    let ret = tool
+        .output_schema
+        .as_ref()
+        .map(|schema| super::schema::render_return(schema, &mut rules));
+    let header = match &ret {
+        Some((head, _)) => format!("mcp({target}, {args_head}) -> {head}"),
+        None => format!("mcp({target}, {args_head})"),
+    };
+    let mut text = String::new();
+    write_prose(&mut text, &header);
+    if let Some(stripped) = text.strip_prefix('\n') {
+        text = stripped.to_owned();
+    }
+    if let Some(description) = &tool.description {
+        let cleaned = clean_prose(description);
+        if !cleaned.is_empty() {
+            write_prose(&mut text, &cleaned);
+        }
+    }
+    if let Some(tail) = args_tail.strip_prefix('\n') {
+        write_prose(&mut text, tail);
+    }
+    if let Some((_, defs)) = &ret
+        && let Some(defs) = defs.strip_prefix('\n')
+    {
+        write_prose(&mut text, defs);
     }
     if let Some(rules) = rules.strip_prefix('\n') {
         write_prose(&mut text, rules);
@@ -186,6 +198,48 @@ fn contract(server: &str, connection: &Connection, tool: &Tool) -> String {
         write_prose(&mut text, guidance);
     }
     text
+}
+
+fn clean_prose(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let Some(first) = lines.iter().position(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let last = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .unwrap_or(first);
+    let body = &lines[first..=last];
+    let margin = body[1..]
+        .iter()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+        .min()
+        .unwrap_or(0);
+    let mut out = String::new();
+    let mut blank = false;
+    for (index, line) in body.iter().enumerate() {
+        let stripped = if index == 0 {
+            line.trim_start()
+        } else if line.is_empty() {
+            ""
+        } else {
+            &line[margin.min(line.len())..]
+        };
+        if stripped.is_empty() {
+            if !blank {
+                out.push('\n');
+                blank = true;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(stripped);
+        blank = false;
+    }
+    out
 }
 
 fn write_prose(output: &mut String, text: &str) {
@@ -321,26 +375,27 @@ fn search(
                 .tools
                 .iter()
                 .zip(index)
-                .map(move |(tool, terms)| (server, connection, tool, terms, alias))
+                .map(move |(tool, terms)| (server, tool, terms, alias))
         })
         .collect();
     let n = docs.len() as f64;
     let average =
-        (docs.iter().map(|doc| doc.3.len + doc.4.len).sum::<usize>() as f64 / n.max(1.0)).max(1.0);
+        (docs.iter().map(|doc| doc.2.len + doc.3.len).sum::<usize>() as f64 / n.max(1.0)).max(1.0);
     let idfs: Vec<_> = words
         .into_iter()
         .map(|term| {
             let df = docs
                 .iter()
-                .filter(|doc| doc.3.count(term) != 0 || doc.4.count(term) != 0)
+                .filter(|doc| doc.2.count(term) != 0 || doc.3.count(term) != 0)
                 .count() as f64;
             (term, ((n - df + 0.5) / (df + 0.5)).ln_1p())
         })
         .collect();
     let query_name = query.to_lowercase();
     let mut matches: Vec<_> = docs
-        .into_iter()
-        .filter_map(|(server, connection, tool, terms, alias)| {
+        .iter()
+        .copied()
+        .filter_map(|(server, tool, terms, alias)| {
             let exact = tool.name.to_lowercase() == query_name;
             let norm = 1.2 * (0.25 + 0.75 * (terms.len + alias.len) as f64 / average);
             let score: f64 = idfs
@@ -350,31 +405,47 @@ fn search(
                     idf * 2.2 * tf / (tf + norm)
                 })
                 .sum();
-            (exact || score > 0.0).then_some((exact, score, server, connection, tool))
+            (exact || score > 0.0).then_some((exact, score, server, tool))
         })
         .collect();
     matches.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| (a.2, &a.4.name).cmp(&(b.2, &b.4.name)))
+            .then_with(|| (a.2, &a.3.name).cmp(&(b.2, &b.3.name)))
     });
     if matches.is_empty() {
+        if !docs.is_empty() && docs.len() <= AUTO_BROWSE_MAX {
+            let mut all: Vec<_> = docs.iter().map(|doc| (doc.0, doc.1)).collect();
+            all.sort_unstable_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+            let mut text = "no matching tools — available tools:".to_owned();
+            for (server, tool) in all {
+                let _ = write!(text, "\n{}", line(server, tool));
+            }
+            return text;
+        }
         return "no matching tools".into();
     }
     let mut text = matches
         .iter()
-        .take(CONTRACTS)
-        .map(|(_, _, server, connection, tool)| contract(server, connection, tool))
+        .take(SEARCH_LIMIT)
+        .map(|(_, _, server, tool)| line(server, tool))
         .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
-    if matches.len() > CONTRACTS {
-        text.push_str("\n\nOther matches (use mcp.find(\"server/tool\") for the contract):");
-        for (_, _, server, _, tool) in matches.iter().skip(CONTRACTS).take(BROWSE_TAIL) {
-            let _ = write!(text, "\n{}", line(server, tool));
-        }
-        let omitted = matches.len().saturating_sub(CONTRACTS + BROWSE_TAIL);
-        if omitted > 0 {
-            let _ = write!(text, "\n{omitted} more matches; narrow the query.");
+        .join("\n");
+    let omitted = matches.len().saturating_sub(SEARCH_LIMIT);
+    if omitted > 0 {
+        let _ = write!(text, "\n{omitted} more matches; narrow the query.");
+    } else {
+        let remaining = docs.len().saturating_sub(matches.len());
+        if remaining > 0 && docs.len() <= AUTO_BROWSE_MAX {
+            let hint = match available {
+                [(server, _)] => format!(
+                    "mcp.find({}) lists all {}",
+                    serde_json::Value::String(server.clone()),
+                    docs.len()
+                ),
+                _ => format!("{} tools total across searched servers", docs.len()),
+            };
+            let _ = write!(text, "\n\n{remaining} other tools not matched; {hint}.");
         }
     }
     text

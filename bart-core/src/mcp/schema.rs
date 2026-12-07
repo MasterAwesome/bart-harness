@@ -175,7 +175,7 @@ fn children<'a>(key: &str, node: &'a Value, mut visit: impl FnMut(&'a Map<String
     true
 }
 
-pub(super) fn empty_args_only(schema: &Map<String, Value>) -> bool {
+fn empty_args_only(schema: &Map<String, Value>) -> bool {
     let max = schema.get("maxProperties").and_then(Value::as_u64);
     let unevaluated = dialect(schema) == Some(Dialect::Modern)
         && !schema.contains_key("additionalProperties")
@@ -219,20 +219,56 @@ fn dialect(schema: &Map<String, Value>) -> Option<Dialect> {
     }
 }
 
-pub(super) fn render(label: &str, schema: &Map<String, Value>, rules: &mut String) -> String {
-    let contract = dialect(schema).and_then(|dialect| {
-        let mut view = View {
-            root: schema,
-            refs: BTreeMap::new(),
-            pending: BTreeSet::new(),
-            dialect,
-        };
-        view.count_refs();
-        let root = view.lower(schema, 0)?;
-        let definitions = view.definitions()?;
-        Some(ty::render(label, &root, &definitions, dialect, rules))
-    });
-    contract.unwrap_or_else(|| format!("{label}: Schema[{}]", compact(schema)))
+pub(super) fn summary(schema: &Map<String, Value>) -> Option<String> {
+    if empty_args_only(schema) {
+        return Some("{}".into());
+    }
+    let dialect = dialect(schema)?;
+    let mut view = View {
+        root: schema,
+        refs: BTreeMap::new(),
+        pending: BTreeSet::new(),
+        dialect,
+    };
+    view.count_refs();
+    let root = view.lower(schema, 0)?;
+    if !view.pending.is_empty() {
+        return None;
+    }
+    ty::summary(&root, dialect)
+}
+
+pub(super) fn render_args(schema: &Map<String, Value>, rules: &mut String) -> (String, String) {
+    render_with(schema, rules, Slot::Args)
+}
+
+pub(super) fn render_return(schema: &Map<String, Value>, rules: &mut String) -> (String, String) {
+    render_with(schema, rules, Slot::Return)
+}
+
+enum Slot {
+    Args,
+    Return,
+}
+
+fn render_with(schema: &Map<String, Value>, rules: &mut String, slot: Slot) -> (String, String) {
+    dialect(schema)
+        .and_then(|dialect| {
+            let mut view = View {
+                root: schema,
+                refs: BTreeMap::new(),
+                pending: BTreeSet::new(),
+                dialect,
+            };
+            view.count_refs();
+            let root = view.lower(schema, 0)?;
+            let definitions = view.definitions()?;
+            Some(match slot {
+                Slot::Args => ty::render_args(&root, &definitions, dialect, rules),
+                Slot::Return => ty::render_return(&root, &definitions, dialect, rules),
+            })
+        })
+        .unwrap_or_else(|| (format!("Schema[{}]", compact(schema)), String::new()))
 }
 
 type Keys<'a> = BTreeMap<&'a str, &'a Value>;

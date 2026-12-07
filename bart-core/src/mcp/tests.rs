@@ -262,7 +262,8 @@ async fn a_stdio_server_is_listed_described_called_and_stopped() {
         assert!(described.contains("server-provided guidance:\nA test server.\nSecond line."));
         assert!(described.contains("\n> [Bart summary: request]"));
         assert!(described.contains(r"A zebra-striped value.\u{202e}\u{85}"));
-        assert!(described.contains(r"returns: {} (description="));
+        assert!(described.contains(r#"mcp("fx/echo", {"#));
+        assert!(described.contains(r#"}) -> {} (description="#));
         assert!(described.contains(r"Echoed arguments.\u{7f}"));
         assert!(!described.contains(['\u{1b}', '\u{202e}', '\u{85}', '\u{7f}', '\r']));
         assert!(
@@ -477,9 +478,12 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
         let found = mcp.find(None, Some(query)).await.unwrap();
         assert!(found.starts_with("mcp(\"z-queued/"), "{found}");
     }
-    assert_eq!(
-        mcp.find(Some("z-queued"), Some("queued")).await.unwrap(),
-        "no matching tools"
+    let scoped_miss = mcp.find(Some("z-queued"), Some("queued")).await.unwrap();
+    assert!(
+        scoped_miss.starts_with("no matching tools — available tools:\n")
+            && scoped_miss.contains("mcp(\"z-queued/fail\", {})")
+            && scoped_miss.contains("mcp(\"z-queued/text\", {text?: str})"),
+        "{scoped_miss}"
     );
     mcp.apply(
         "z-queued",
@@ -554,19 +558,11 @@ async fn tools_are_listed_in_full_and_found_by_their_input_description() {
     let all = mcp.find(Some("fx"), None).await.unwrap();
     assert!(all.contains("tool650") && all.lines().count() == 700);
     let broad = mcp.find(Some("fx"), Some("numbered tool")).await.unwrap();
-    assert_eq!(broad.split("\n\n---\n\n").count(), 5);
-    assert_eq!(broad.matches("\nargs:").count(), 5);
-    assert_eq!(
-        broad
-            .lines()
-            .filter(|line| line.starts_with("fx/tool"))
-            .count(),
-        10
-    );
+    assert_eq!(broad.matches("mcp(\"fx/tool").count(), 15);
     assert!(broad.contains("685 more matches"));
     let found = mcp.find(None, Some("quokka")).await.unwrap();
     assert!(
-        found.starts_with("mcp(\"fx/tool650\", args)\nA numbered tool."),
+        found.starts_with("mcp(\"fx/tool650\", {x?: Any}) — A numbered tool."),
         "{found}"
     );
     let description = mcp.find(Some("fx/tool650"), None).await.unwrap();

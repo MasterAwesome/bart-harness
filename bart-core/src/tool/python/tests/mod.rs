@@ -718,16 +718,14 @@ mcp.find("com.example staging'$/fail")
     )
     .await;
     assert!(!found.is_error(), "{}", found.text);
+    assert!(found.text.contains("mcp(\"com.example staging'$/echo\", {"));
     assert!(
         found
             .text
-            .contains("mcp(\"com.example staging'$/echo\", args)")
+            .contains("mcp(\"com.example staging'$/text\", {text?: str})\nReturns plain text.")
     );
     assert!(found.text.contains(
-        "mcp(\"com.example staging'$/text\", args)\nReturns plain text.\n\nargs:\n  text?: str"
-    ));
-    assert!(found.text.contains(
-        "mcp(\"com.example staging'$/fail\", {})\nAlways fails.\n\nargs: {} (extra keys: forbidden)"
+        "mcp(\"com.example staging'$/fail\", {} (extra keys: forbidden))\nAlways fails."
     ));
     assert!(
         cell(&context, r#"mcp("com.example staging'$/echo", None)"#)
