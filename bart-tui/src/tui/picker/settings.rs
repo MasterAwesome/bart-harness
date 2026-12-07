@@ -448,10 +448,16 @@ impl SettingsPicker {
         }
         let setup = self.setup.take();
         let selected = self.menu.selected_key();
-        if key.code == KeyCode::Enter
+        let space_toggle = key.code == KeyCode::Char(' ')
+            && key.modifiers.is_empty()
+            && self.menu.filter.is_empty();
+        if (key.code == KeyCode::Enter || space_toggle)
             && let Some(toggle) = selected.and_then(|key| Toggle::find(&self.preferences, key))
         {
             return self.propose(toggle.change);
+        }
+        if space_toggle {
+            return self.cycle_setting(false, setup);
         }
         match key.code {
             KeyCode::Enter => match selected {
@@ -569,10 +575,6 @@ impl SettingsPicker {
                 (next != self.preferences.compaction_threshold)
                     .then_some(Change::CompactionThreshold(next))
             }
-            "Tool view" => Some(Change::Ui(match self.preferences.ui {
-                crate::preferences::Ui::Cells => crate::preferences::Ui::ToolsOnly,
-                crate::preferences::Ui::ToolsOnly => crate::preferences::Ui::Cells,
-            })),
             _ => None,
         };
         change.map_or(Choice::Stay, |change| self.propose(change))
@@ -752,7 +754,7 @@ impl SettingsPicker {
                 Hint::Rows("↑↓ move"),
             ],
             Some(name) if Toggle::find(&self.preferences, name).is_some() => &[
-                Hint::Rows("Enter toggle"),
+                Hint::Rows("Space/Enter toggle"),
                 Hint::Always("Type filter"),
                 Hint::Back("Esc back"),
             ],
@@ -914,17 +916,6 @@ fn compaction_row(preferences: &Preferences) -> Row {
 }
 
 fn ui_rows(preferences: &Preferences) -> Vec<Row> {
-    let mut ui = row("Tool view", "", true);
-    ui.options = vec![
-        (
-            Clean::literal("cells"),
-            preferences.ui == crate::preferences::Ui::Cells,
-        ),
-        (
-            Clean::literal("tools-only"),
-            preferences.ui == crate::preferences::Ui::ToolsOnly,
-        ),
-    ];
     let mut reasoning = row(REASONING, "", true);
     reasoning.options = [
         ("inline", ReasoningText::Inline),
@@ -938,7 +929,7 @@ fn ui_rows(preferences: &Preferences) -> Vec<Row> {
         )
     })
     .into();
-    vec![ui, Toggle::diffs(preferences).row(), reasoning]
+    vec![Toggle::diffs(preferences).row(), reasoning]
 }
 
 fn model_label(choice: &crate::choice::Choice) -> String {
@@ -1236,9 +1227,8 @@ mod tests {
     #[test]
     fn toggles_and_choices_have_distinct_activation() {
         let mut picker = SettingsPicker::new(Preferences::default(), None);
-        picker.menu.select_key("Tool view");
-        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
         picker.menu.select_key(REASONING);
+        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
         for mode in [
             ReasoningText::Details,
             ReasoningText::Off,
@@ -1252,6 +1242,10 @@ mod tests {
             picker.menu.select_key(setting);
             assert!(matches!(
                 picker.key(key(KeyCode::Enter), None),
+                Choice::Prefer(_)
+            ));
+            assert!(matches!(
+                picker.key(key(KeyCode::Char(' ')), None),
                 Choice::Prefer(_)
             ));
         }

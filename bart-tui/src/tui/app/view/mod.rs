@@ -1,3 +1,4 @@
+use crate::tui::palette::{gradient_spans, hint_spans};
 use crate::tui::text::clip_end;
 use crate::tui::text::{Item, fit, width as text_width};
 
@@ -5,14 +6,14 @@ use ratatui::{
     Frame, Terminal,
     backend::Backend,
     layout::{Constraint, Layout, Rect},
-    style::{Style, Stylize},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
 
 use super::{App, MAX_COMPOSER_ROWS, Surface, parse_slash};
 use crate::tui::SPIN;
-use crate::tui::{brand, theme};
+use crate::tui::theme;
 
 const STATUS_SEPARATOR: &str = " · ";
 const WIDE_STATUS_WIDTH: usize = 100;
@@ -44,14 +45,19 @@ fn interpreter_dialog(
     area: Rect,
     path: &str,
     pending: bool,
-    feedback: Option<(&str, ratatui::style::Color)>,
+    feedback: Option<(&str, Color)>,
     error: bool,
 ) {
-    use ratatui::widgets::{Block, Clear, Padding, Wrap};
-
-    let panel = area.centered(Constraint::Max(66), Constraint::Length(7));
+    let t = theme();
+    let panel = area.centered(Constraint::Max(66), Constraint::Length(8));
     let block = Block::bordered()
-        .title(" Custom Python interpreter ")
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(t.brand))
+        .style(Style::new().bg(t.surface))
+        .title(Span::styled(
+            " ▚▞ Custom Python interpreter ",
+            Style::new().fg(t.brand).bold(),
+        ))
         .padding(Padding::horizontal(1));
     let body = block.inner(panel);
     frame.render_widget(Clear, panel);
@@ -68,31 +74,51 @@ fn interpreter_dialog(
             "Executable path (Python 3.10+)"
         } else {
             "Absolute path to a Python 3.10+ executable"
-        }),
+        })
+        .style(Style::new().fg(t.muted_color()).bg(t.surface)),
         label,
     );
     let input = crate::tui::text::clip_start(
         &format!("{path}▏"),
         usize::from(field.width.saturating_sub(2)),
     );
-    frame.render_widget(Paragraph::new(format!("› {input}")).bold(), field);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("❯ ", Style::new().fg(t.accent).bg(t.surface_hi).bold()),
+            Span::styled(input, Style::new().fg(t.text).bg(t.surface_hi).bold()),
+        ]))
+        .style(Style::new().bg(t.surface_hi)),
+        field,
+    );
     if let Some((text, color)) = feedback {
         let prefix = if error { "Error: " } else { "" };
         frame.render_widget(
             Paragraph::new(format!("{prefix}{text}"))
-                .fg(color)
+                .style(Style::new().fg(color).bg(t.surface))
                 .wrap(Wrap { trim: true }),
             message,
         );
     } else if path.is_empty() {
-        frame.render_widget(Paragraph::new("Example: /usr/bin/python3").dim(), message);
+        frame.render_widget(
+            Paragraph::new("Example: /usr/bin/python3")
+                .style(Style::new().fg(t.muted_color()).bg(t.surface).italic()),
+            message,
+        );
     }
+    let footer = if pending {
+        Line::from(Span::styled(
+            "Checking interpreter…",
+            Style::new().fg(t.accent).bg(t.surface).italic(),
+        ))
+    } else {
+        Line::from(hint_spans(
+            ["Enter save".into(), "Esc cancel".into()],
+            t,
+            Some(t.surface),
+        ))
+    };
     frame.render_widget(
-        Paragraph::new(if pending {
-            "Checking interpreter…"
-        } else {
-            "Enter save   Esc cancel"
-        }),
+        Paragraph::new(footer).style(Style::new().bg(t.surface)),
         actions,
     );
 }
@@ -105,9 +131,10 @@ impl App {
     ) -> Result<Painted, B::Error> {
         let mut reviewable = false;
         let mut spinner_visible = false;
+        self.paint.logo = Rect::default();
         let completed = screen.draw(|frame| {
             if let Some(Surface::Viewer(viewer, _)) = &self.surface {
-                viewer.draw(frame, &self.status);
+                viewer.draw(frame, &self.status, self.animation().tick);
             } else {
                 reviewable = self.draw_frame(frame, running_jobs);
             }
@@ -135,13 +162,14 @@ impl App {
     }
 
     fn draw_frame(&mut self, frame: &mut Frame, running_jobs: usize) -> bool {
+        let t = theme();
         let feedback = self.status.text().map(|text| {
             (
                 text,
                 match self.status.kind() {
-                    super::StatusKind::Info => brand(),
-                    super::StatusKind::Warning => theme().code,
-                    super::StatusKind::Error => theme().error,
+                    super::StatusKind::Info => t.accent,
+                    super::StatusKind::Warning => t.literal,
+                    super::StatusKind::Error => t.error,
                 },
             )
         });
@@ -168,9 +196,16 @@ impl App {
                 {
                     picker.menu().draw(frame, area, None);
                     let panel = area.centered(Constraint::Max(62), Constraint::Length(8));
-                    let block = ratatui::widgets::Block::bordered().title(" Restart required ");
+                    let block = Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::new().fg(t.literal))
+                        .style(Style::new().bg(t.surface))
+                        .title(Span::styled(
+                            " Restart required ",
+                            Style::new().fg(t.literal).bold(),
+                        ));
                     let inner = block.inner(panel);
-                    frame.render_widget(ratatui::widgets::Clear, panel);
+                    frame.render_widget(Clear, panel);
                     frame.render_widget(block, panel);
                     inner
                 } else {
@@ -214,26 +249,27 @@ impl App {
             );
         }
         let lead = 2;
-        let shown = self.composer_rows(frame.area().width);
         let find_mode = self.surface.is_none() && self.scrollback.search().in_mode();
         let transcript_rows = u16::from(find_mode);
-        let hint_rows = u16::from(
-            find_mode
-                || self.turn.is_some()
-                || self.status.text().is_some()
-                || usize::from(frame.area().height) >= shown + 6,
-        );
         let top_rows = frame
             .area()
             .height
             .saturating_sub(4 * transcript_rows)
             .min(2);
         let height = frame.area().height - top_rows;
+        let shown = self.composer_rows(frame.area().width);
+        let hint_rows = u16::from(
+            find_mode
+                || self.turn.is_some()
+                || self.status.text().is_some()
+                || usize::from(frame.area().height) >= shown + 6,
+        );
         if top_rows > 0 {
-            self.draw_top_bar(frame);
+            self.draw_top_bar(frame, top_rows);
         }
         let shown = u16::try_from(shown).unwrap_or(1);
-        let decorated = height >= shown.saturating_add(4 + hint_rows + transcript_rows);
+        let decorated = frame.area().width >= 6
+            && height >= shown.saturating_add(4 + hint_rows + transcript_rows);
         let status_rows = u16::from(height > 1 + 2 * transcript_rows);
         let hint_rows = hint_rows.min(height.saturating_sub(status_rows + 1 + transcript_rows));
         let draft_rows = shown
@@ -271,6 +307,21 @@ impl App {
             Paragraph::new(self.pending_lines(pending.width, pending.height)),
             pending,
         );
+        let composer_mode = if matches!(
+            hint_context,
+            HintContext::Mention | HintContext::SlashMention
+        ) {
+            composer::ComposerMode::Mention
+        } else if matches!(
+            hint_context,
+            HintContext::Slash | HintContext::Command | HintContext::Skill
+        ) {
+            composer::ComposerMode::Command
+        } else if self.turn.is_some() {
+            composer::ComposerMode::Busy
+        } else {
+            composer::ComposerMode::Prompt
+        };
         draw_composer(
             frame,
             composer,
@@ -279,12 +330,13 @@ impl App {
             decorated,
             self.info.name.as_deref(),
             !find_mode,
+            composer_mode,
         );
 
         let count = self.drafts.steers.len() + self.drafts.queued.len();
         let pending = if pending_rows == 0 { count } else { 0 };
         if let Some(note) = find_mode.then(|| self.status_hint(status.width)).flatten() {
-            frame.render_widget(note, status);
+            frame.render_widget(Paragraph::new(note), status);
         } else {
             self.draw_status(frame, status, running_jobs, pending);
         }
@@ -306,49 +358,219 @@ impl App {
     }
 
     fn status_hint(&self, width: u16) -> Option<Line<'static>> {
+        let t = theme();
         self.status.text().map(|text| {
-            let text = format!("  {text}");
-            Line::from(crate::tui::links::clipped(
-                &text,
-                clip_end(&text, usize::from(width)),
-                Style::new().fg(brand()),
-            ))
+            let (glyph, color) = match self.status.kind() {
+                super::StatusKind::Info => ("◆ ", t.accent),
+                super::StatusKind::Warning => ("▲ ", t.literal),
+                super::StatusKind::Error => ("✗ ", t.error),
+            };
+            let body = clip_end(text, usize::from(width).saturating_sub(3));
+            let mut spans = vec![
+                Span::raw(" "),
+                Span::styled(glyph, Style::new().fg(color).bold()),
+            ];
+            spans.extend(crate::tui::links::clipped(
+                text,
+                body,
+                Style::new().fg(color),
+            ));
+            Line::from(spans)
         })
     }
 
-    fn draw_top_bar(&self, frame: &mut Frame) {
-        let area = Rect {
+    fn logo(&self) -> Line<'static> {
+        let t = theme();
+        let interval = if self.turn.is_some() {
+            std::time::Duration::from_millis(200)
+        } else {
+            crate::tui::LOGO_GLIDE_INTERVAL
+        };
+        let phase =
+            (self.animation().started.elapsed().as_millis() / interval.as_millis()) as usize;
+        let (logo_from, logo_to) = (t.prism(phase), t.prism(phase + 9));
+        let mut left = vec![Span::raw(" ")];
+        left.extend(gradient_spans(
+            "▚▞",
+            logo_from,
+            logo_to,
+            Style::new().bold(),
+        ));
+        left.push(Span::raw(" "));
+        left.extend(gradient_spans(
+            "bart",
+            logo_from,
+            logo_to,
+            Style::new().bold(),
+        ));
+
+        Line::from(left)
+    }
+
+    pub(in crate::tui) fn glide_logo(
+        &self,
+        screen: &mut crate::tui::Screen,
+    ) -> std::io::Result<()> {
+        use crossterm::{cursor, execute, queue, terminal};
+        let area = self.paint.logo;
+        let mut patch = ratatui::buffer::Buffer::empty(area);
+        patch.set_line(area.x, area.y, &self.logo(), area.width);
+        let backend = screen.backend_mut();
+        queue!(
+            backend,
+            terminal::BeginSynchronizedUpdate,
+            cursor::SavePosition
+        )?;
+        let result = backend.draw(area.positions().filter_map(|pos| {
+            let cell = &patch[pos];
+            (cell.symbol() != " ").then_some((pos.x, pos.y, cell))
+        }));
+        let restore = execute!(
+            backend,
+            cursor::RestorePosition,
+            terminal::EndSynchronizedUpdate
+        );
+        result.and(restore)
+    }
+
+    fn draw_top_bar(&mut self, frame: &mut Frame, top_rows: u16) {
+        let t = theme();
+        let bar = Rect {
             height: frame.area().height.min(1),
             ..frame.area()
         };
-        let width = usize::from(area.width);
-        let mut model = self.info.settings.model.clone();
-        if let Some(effort) = &self.info.settings.reasoning_effort {
-            model = format!("{model} · {effort}");
-        }
-        let mark = "▚▞ bart";
+
+        let width = usize::from(bar.width);
+        let logo = self.logo();
+        let logo_area = Rect {
+            width: u16::try_from(logo.width())
+                .unwrap_or(bar.width)
+                .min(bar.width),
+            ..bar
+        };
+        let mut left = logo.spans;
+
+        let model = self.info.settings.model.clone();
+        let effort = self.info.settings.reasoning_effort.as_deref();
+        let right_spans = top_bar_right(&model, effort, t);
+        let right_width: usize = right_spans.iter().map(Span::width).sum();
+
         let version = concat!(" ", env!("CARGO_PKG_VERSION"));
-        let mut left = vec![
-            Span::styled("▚▞ ", Style::new().fg(brand()).bold()),
-            Span::raw("bart").bold(),
-        ];
-        if Line::raw(mark).width() + 1 + version.len() + Line::raw(&model).width() <= width {
-            left.push(Span::styled(version, Style::new().bold().dim()));
+        let mut left_len: usize = left.iter().map(Span::width).sum();
+        if left_len + version.len() + 2 + right_width <= width {
+            left.push(Span::styled(version, Style::new().fg(t.muted_color())));
+            left_len += version.len();
+        }
+        let dir = &*self.shared.directory;
+        if !dir.is_empty() {
+            let dir_badge_len = 3 + text_width(dir);
+            if left_len + dir_badge_len + 2 + right_width <= width {
+                left.push(Span::styled(" · ", Style::new().fg(t.border)));
+                left.push(Span::styled(
+                    dir.to_owned(),
+                    Style::new().fg(t.muted_color()),
+                ));
+            }
         }
         let left = Line::from(left);
-        let right = Rect {
-            x: area.x + (left.width() as u16 + 1).min(area.width),
-            width: area.width.saturating_sub(left.width() as u16 + 1),
-            ..area
+        let left_w = u16::try_from(left.width())
+            .unwrap_or(bar.width)
+            .min(bar.width);
+        frame.render_widget(Paragraph::new(left), bar);
+        if t.is_truecolor() && logo_area.width > 1 {
+            self.paint.logo = logo_area;
+            // Idle ticks write these glyphs directly. Refresh them on the next full draw.
+            for pos in logo_area.positions() {
+                let cell = &mut frame.buffer_mut()[pos];
+                if cell.symbol() != " " {
+                    cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+                }
+            }
+        }
+
+        let right_start = (left_w + 1).min(bar.width);
+        let right_area = Rect {
+            x: bar.x + right_start,
+            width: bar.width.saturating_sub(right_start),
+            ..bar
         };
-        frame.render_widget(Paragraph::new(left), area);
+        if right_area.width > 0 {
+            let right_line = if right_width <= usize::from(right_area.width) {
+                Line::from(right_spans)
+            } else {
+                Line::from(Span::styled(
+                    clip_end(&model, usize::from(right_area.width)),
+                    Style::new().fg(t.muted_color()),
+                ))
+            };
+            frame.render_widget(Paragraph::new(right_line).right_aligned(), right_area);
+        }
+
+        if top_rows >= 2 && frame.area().height >= 2 {
+            let rule_area = Rect {
+                y: bar.y + 1,
+                height: 1,
+                ..bar
+            };
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "─".repeat(usize::from(rule_area.width)),
+                    Style::new().fg(t.border),
+                )),
+                rule_area,
+            );
+        }
+    }
+
+    fn draw_welcome(&self, frame: &mut Frame, area: Rect) {
+        const LARGE: [&str; 10] = [
+            " ▐███▌                                           ",
+            " ▐███▌                                    ▟██    ",
+            " ▐███▌                                   ▐███    ",
+            " ▐███▙▄████▙▄    ▄▟██████▄    ███▙▗▟██▌▟████████▌",
+            " ▐████▛▀▀▜███▙  ▝██▛▀▀▀████▖  ████████▌▀▀████▀▀▀▘",
+            " ▐███▌    ████▌        ▐███▌  ████▀      ████    ",
+            " ▐███▌    ▐███▌  ▄▄████████▌  ████       ████    ",
+            " ▐███▌    ████▘▗███▛▀  ▐███▌  ████       ████    ",
+            " ▐████▄▄▄████▘ ▝███▙▄▄▄████▌  ████       ▜███▙▟▙ ",
+            " ▐███▀▀███▛▀    ▝▜████▀▘▀██▌  ████        ▀████▛▘",
+        ];
+        const MEDIUM: [&str; 6] = [
+            " ██▌                      ▄▖  ",
+            " ██▌                     ▟█▌  ",
+            " ███▛▜██▖ ▐█▛▀██▖ ▐█▙██▛▀██▛▀▘",
+            " ██▌  ▜██  ▗▄▄▟██ ▐██    ██▌  ",
+            " ██▌  ██▛▗██▀▀▜██ ▐██    ██▌  ",
+            " ██▀███▀ ▝▜███▀██ ▐██    ▝███▌",
+        ];
+        const SMALL: [&str; 3] = [
+            "█               ▄ ",
+            "█▀▄  ▄▀█  █▀▀  ▀█▀",
+            "█▄▀  ▀▄█  █     ▀▄",
+        ];
+        let t = theme();
+        let (art, width): (&[&str], u16) = if area.width >= 60 && area.height >= 15 {
+            (&LARGE, 49)
+        } else if area.width >= 34 && area.height >= 9 {
+            (&MEDIUM, 30)
+        } else if area.width >= 22 && area.height >= 5 {
+            (&SMALL, 18)
+        } else {
+            return;
+        };
+        let height = u16::try_from(art.len()).unwrap_or(u16::MAX);
+        let lines = art
+            .iter()
+            .map(|row| Line::from(gradient_spans(row, t.brand, t.brand_alt, Style::new())))
+            .collect::<Vec<_>>();
         frame.render_widget(
-            Paragraph::new(clip_end(&model, usize::from(right.width))).right_aligned(),
-            right,
+            Paragraph::new(lines),
+            area.centered(Constraint::Length(width), Constraint::Length(height)),
         );
     }
 
     fn draw_status(&self, frame: &mut Frame, area: Rect, running_jobs: usize, pending: usize) {
+        let t = theme();
         let wide = usize::from(area.width) >= WIDE_STATUS_WIDTH;
         let prefix = self.usage_prefix(wide);
         let reserved = joined_status_width(prefix.iter().flatten().map(Span::width));
@@ -370,9 +592,10 @@ impl App {
             usage_line(
                 prefix.into_iter().flatten().chain(self.usage_details()),
                 usize::from(right_width),
+                t,
             )
         } else {
-            usage_line(prefix.into_iter().flatten(), usize::from(right_width))
+            usage_line(prefix.into_iter().flatten(), usize::from(right_width), t)
         };
         frame.render_widget(
             Paragraph::new(right.right_aligned()),
@@ -391,6 +614,7 @@ impl App {
         pending: usize,
         reserved: usize,
     ) -> Line<'static> {
+        let t = theme();
         let mut items = Vec::new();
         if self.info.recording_stopped {
             items.push(Item {
@@ -454,26 +678,45 @@ impl App {
         }
         let left_room = width.saturating_sub(reserved + 1).max(minimum.min(width));
         let text = fit(items, left_room);
+        let marker_color = if self.turn.is_some() {
+            t.prism(self.animation().tick)
+        } else {
+            t.success
+        };
         Line::from(
             text.split(" · ")
                 .enumerate()
                 .flat_map(|(i, part)| {
                     let mut spans = Vec::new();
                     if i > 0 {
-                        spans.push(Span::raw(" · "));
+                        spans.push(Span::styled(" · ", Style::new().fg(t.border)));
                     }
                     if !marker.is_empty()
                         && let Some(rest) = part.strip_prefix(marker)
                     {
-                        spans.push(Span::styled(marker, Style::new().fg(brand())));
-                        spans.push(Span::styled(rest.to_owned(), Style::new().bold()));
-                    } else {
-                        let style = if part.contains("REC") {
-                            Style::new().fg(theme().error).bold()
+                        spans.push(Span::styled(marker, Style::new().fg(marker_color)));
+                        let text_style = if self.turn.is_some() {
+                            Style::new().fg(t.text).bold()
                         } else {
-                            Style::new().bold()
+                            Style::new().fg(t.muted_color())
                         };
-                        spans.push(Span::styled(part.to_owned(), style));
+                        spans.push(Span::styled(rest.to_owned(), text_style));
+                    } else if part.contains("REC") || part == "!" {
+                        spans.push(Span::styled(
+                            part.to_owned(),
+                            Style::new().fg(t.error).bold(),
+                        ));
+                    } else if part == "history" {
+                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.literal)));
+                    } else if part.ends_with("job") || part.ends_with("jobs") {
+                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.accent)));
+                    } else if part.contains("pend") {
+                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.brand_alt)));
+                    } else {
+                        spans.push(Span::styled(
+                            part.to_owned(),
+                            Style::new().fg(t.muted_color()),
+                        ));
                     }
                     spans
                 })
@@ -482,6 +725,7 @@ impl App {
     }
 
     fn hint_line(&self, width: usize, context: HintContext) -> Line<'static> {
+        let t = theme();
         let interrupt = if width < 8 {
             "Esc"
         } else if width < 30 {
@@ -490,12 +734,7 @@ impl App {
             "Esc interrupt"
         };
         let main = self.surface.is_none();
-        let empty = self.drafts.composer.is_empty();
-        let slash = if main && empty && self.scrollback.in_history() {
-            "/ search"
-        } else {
-            "/ commands"
-        };
+        let slash = "/ commands";
         let units: &[&str] = match context {
             HintContext::Mention => &["Esc dismiss", "Enter/Tab complete"],
             HintContext::Skill if self.turn.is_some() => {
@@ -525,14 +764,12 @@ impl App {
             HintContext::Normal if self.turn.is_some() => {
                 &[interrupt, "Enter steer", "Tab queue", "Ctrl+O details"]
             }
-            HintContext::Normal => &[
-                slash,
-                "Ctrl+O details",
-                "PgUp/PgDn history",
-                "Ctrl+End latest",
-            ],
+            HintContext::Normal if self.scrollback.in_history() => {
+                &["Ctrl+End latest", slash, "Ctrl+O details"]
+            }
+            HintContext::Normal => &[slash, "Ctrl+O details"],
         };
-        Line::from(fit(
+        let fitted = fit(
             units
                 .iter()
                 .copied()
@@ -544,7 +781,32 @@ impl App {
                     priority: usize::MAX - i,
                 }),
             width,
-        ))
+        );
+        let mut spans = Vec::new();
+        let danger = self.turn.is_some();
+        for (i, item) in fitted.split(" · ").enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+            }
+            if let Some((key, desc)) = item.split_once(' ') {
+                let key_style = if danger && key == "Esc" {
+                    Style::new().fg(t.error).bold()
+                } else {
+                    Style::new().fg(t.text)
+                };
+                spans.push(Span::styled(key.to_owned(), key_style));
+                spans.push(Span::styled(
+                    format!(" {desc}"),
+                    Style::new().fg(t.muted_color()),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    item.to_owned(),
+                    Style::new().fg(t.muted_color()),
+                ));
+            }
+        }
+        Line::from(spans)
     }
 
     fn composer_rows(&mut self, width: u16) -> usize {
@@ -557,63 +819,75 @@ impl App {
         if rows == 0 || width == 0 {
             return Vec::new();
         }
+        let t = theme();
         let count = self.drafts.steers.len() + self.drafts.queued.len();
         let shown = usize::from(rows).saturating_sub(usize::from(count > usize::from(rows)));
         let mut lines: Vec<_> = self
             .drafts
             .steers
             .iter()
-            .map(|pending| ("↳ ", "steering", &pending.display))
+            .map(|pending| (" ↳ steer ", t.brand_alt, &pending.display))
             .chain(
                 self.drafts
                     .queued
                     .iter()
-                    .map(|pending| ("⋯ ", "queued", &pending.display)),
+                    .map(|pending| (" ⋯ queue ", t.accent, &pending.display)),
             )
             .take(shown)
-            .map(|(marker, state, text)| {
+            .map(|(badge, color, text)| {
+                let badge_w = text_width(badge);
                 let prefix: String = text.chars().take(usize::from(width)).collect();
                 let more = prefix.len() < text.len();
                 Line::from(vec![
-                    Span::styled(marker, Style::new().fg(brand())),
-                    Span::raw(clip_end(
-                        &format!(
-                            "{state} · {}{}",
-                            prefix.replace('\n', " ⏎ "),
-                            if more { " " } else { "" }
+                    Span::styled(badge, Style::new().fg(color).bg(t.surface_hi).bold()),
+                    Span::raw(" "),
+                    Span::styled(
+                        clip_end(
+                            &format!(
+                                "{}{}",
+                                prefix.replace('\n', " ⏎ "),
+                                if more { " " } else { "" }
+                            ),
+                            usize::from(width).saturating_sub(badge_w + 1),
                         ),
-                        usize::from(width.saturating_sub(2)),
-                    )),
+                        Style::new().fg(t.text),
+                    ),
                 ])
             })
             .collect();
         if shown < count {
-            lines.push(Line::from(clip_end(
-                &format!("  {} more pending messages", count - shown),
-                usize::from(width),
+            lines.push(Line::from(Span::styled(
+                clip_end(
+                    &format!("  +{} more pending messages", count - shown),
+                    usize::from(width),
+                ),
+                Style::new().fg(t.muted_color()).italic(),
             )));
         }
         lines
     }
 
     fn draw_live(&mut self, frame: &mut Frame, area: Rect) -> HintContext {
+        let t = theme();
         let find_mode = self.surface.is_none() && self.scrollback.search().in_mode();
-        let block = ratatui::widgets::Block::bordered()
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::new().dim())
-            .padding(ratatui::widgets::Padding::horizontal(1));
         let (menu, context) = if find_mode
             || matches!(&self.surface, Some(Surface::Approval(answer)) if answer.answer.pending())
         {
             (Vec::new(), HintContext::Normal)
         } else {
-            self.menu_rows(usize::from(block.inner(area).width.saturating_sub(2)))
+            let inner_w = area.width.saturating_sub(4);
+            self.menu_rows(usize::from(inner_w.saturating_sub(2)))
+        };
+        let popup_title = match context {
+            HintContext::Mention | HintContext::SlashMention => "files",
+            HintContext::Skill => "skills",
+            _ => "commands",
         };
         let transcript_rows = u16::from(find_mode);
-        let menu_height = u16::try_from(menu.len() + 2)
+        let menu_height = u16::try_from(menu.len() + 1)
             .unwrap_or(u16::MAX)
             .min(area.height.saturating_sub(transcript_rows))
-            .min(10);
+            .min(9);
         let (conversation, menu_area) = if menu.is_empty() || menu_height == 0 {
             (area, None)
         } else {
@@ -623,57 +897,104 @@ impl App {
             (conversation, Some(menu_area))
         };
         self.geometry.conversation = conversation;
+        let in_history = self.scrollback.in_history();
         let history = self
             .scrollback
             .view(usize::from(conversation.height), &self.transcript);
-        let buf = frame.buffer_mut();
-        for (index, line) in history
-            .iter()
-            .take(usize::from(conversation.height))
-            .enumerate()
+        if history.is_empty()
+            && !in_history
+            && self.turn.is_none()
+            && self.surface.is_none()
+            && !find_mode
         {
-            crate::tui::text::render_line(
-                line,
-                Rect::new(
-                    conversation.x,
-                    conversation.y + index as u16,
-                    conversation.width,
-                    1,
-                ),
-                buf,
-            );
+            self.draw_welcome(frame, conversation);
+        } else {
+            let buf = frame.buffer_mut();
+            for (index, line) in history
+                .iter()
+                .take(usize::from(conversation.height))
+                .enumerate()
+            {
+                crate::tui::text::render_line(
+                    line,
+                    Rect::new(
+                        conversation.x,
+                        conversation.y + index as u16,
+                        conversation.width,
+                        1,
+                    ),
+                    buf,
+                );
+            }
         }
         let Some(menu_area) = menu_area else {
             return context;
         };
-        let area = block.inner(menu_area);
-        frame.render_widget(block, menu_area);
+        frame.render_widget(Clear, menu_area);
+        let [header_area, inner] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(menu_area);
+        let title_w = text_width(popup_title);
+        let rule_rest = usize::from(header_area.width).saturating_sub(title_w + 4);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("─ ", Style::new().fg(t.border)),
+                Span::styled(popup_title, Style::new().fg(t.brand).bold()),
+                Span::styled(
+                    format!(" {}", "─".repeat(rule_rest)),
+                    Style::new().fg(t.border),
+                ),
+            ])),
+            header_area,
+        );
         let selected = self.drafts.menu.min(menu.len().saturating_sub(1));
-        let first = selected.saturating_sub(usize::from(area.height).saturating_sub(1));
+        let first = selected.saturating_sub(usize::from(inner.height).saturating_sub(1));
         let lines: Vec<_> = menu
             .into_iter()
             .enumerate()
             .skip(first)
-            .take(usize::from(area.height))
+            .take(usize::from(inner.height))
             .map(|(index, mut row)| {
-                let marker = if index == selected {
-                    Span::styled("❯ ", Style::new().fg(brand()).bold())
+                let active = index == selected;
+                let row_style = if active {
+                    if t.surface_hi == Color::Reset {
+                        Style::new().reversed()
+                    } else {
+                        Style::new().bg(t.surface_hi)
+                    }
                 } else {
-                    Span::raw("  ")
+                    Style::new()
                 };
+                let marker = if active {
+                    Span::styled(" ❯ ", row_style.fg(t.brand).bold())
+                } else {
+                    Span::styled("   ", row_style)
+                };
+                for (col, span) in row.iter_mut().enumerate() {
+                    span.style = span.style.patch(if active && col == 0 {
+                        row_style.fg(t.brand).bold()
+                    } else {
+                        row_style
+                    });
+                }
                 row.insert(0, marker);
-                Line::from(row)
+                let row_w: usize = row.iter().map(Span::width).sum();
+                let pad = usize::from(inner.width).saturating_sub(row_w);
+                if pad > 0 && active {
+                    row.push(Span::styled(" ".repeat(pad), row_style));
+                }
+                Line::from(row).style(row_style)
             })
             .collect();
         let paragraph = Paragraph::new(lines);
-        let height = u16::try_from(paragraph.line_count(area.width)).unwrap_or(u16::MAX);
-        let scroll = height.saturating_sub(area.height);
-        frame.render_widget(paragraph.scroll((scroll, 0)), area);
+        let height = u16::try_from(paragraph.line_count(inner.width)).unwrap_or(u16::MAX);
+        let scroll = height.saturating_sub(inner.height);
+        frame.render_widget(paragraph.scroll((scroll, 0)), inner);
 
         context
     }
 
     fn menu_rows(&self, width: usize) -> (Vec<Vec<Span<'static>>>, HintContext) {
+        let t = theme();
         let found = self.mentions();
         if !found.is_empty() {
             return (
@@ -681,7 +1002,7 @@ impl App {
                     .into_iter()
                     .map(|found| {
                         let style = crate::tui::links::style(
-                            Style::new(),
+                            Style::new().fg(t.text),
                             crate::tui::links::file(&self.shared.opener.cwd.join(&found.path)),
                         );
                         found
@@ -691,7 +1012,7 @@ impl App {
                             .map(|(at, c)| {
                                 let span = Span::styled(c.to_string(), style);
                                 if found.matched.contains(&at) {
-                                    span.fg(brand()).bold()
+                                    span.fg(t.accent).bold()
                                 } else {
                                     span
                                 }
@@ -734,9 +1055,12 @@ impl App {
                         .saturating_sub(label_width)
                         .max(1)
                         .min(width.saturating_sub(label_width));
-                    let name = Span::raw(format!("{label}{}", " ".repeat(gap))).bold();
+                    let name = Span::styled(
+                        format!("{label}{}", " ".repeat(gap)),
+                        Style::new().fg(t.text),
+                    );
                     let about = clip_end(about, width.saturating_sub(name.width()));
-                    vec![name, Span::raw(about)]
+                    vec![name, Span::styled(about, Style::new().fg(t.muted_color()))]
                 })
                 .collect(),
             context,
@@ -744,21 +1068,28 @@ impl App {
     }
 
     fn usage_prefix(&self, wide: bool) -> [Option<Span<'static>>; 3] {
+        let t = theme();
         let accounting = &self.info.accounting;
         let context = (accounting.context_tokens > 0).then(|| {
             let Some(budget) = accounting.context_budget else {
-                return Span::raw(format!("~{}", compact_tokens(accounting.context_tokens)));
+                return Span::styled(
+                    format!("~{}", compact_tokens(accounting.context_tokens)),
+                    Style::new().fg(t.text),
+                );
             };
             let used = u128::from(accounting.context_tokens) * 100;
             let threshold = u128::from(budget.compaction_threshold());
-            let style = if used >= threshold * 95 {
-                Style::new().fg(theme().error).bold()
+            let color = if used >= threshold * 95 {
+                t.error
             } else if used >= threshold * 80 {
-                Style::new().fg(theme().literal).bold()
-            } else if wide {
-                Style::new()
+                t.literal
             } else {
-                Style::new().fg(theme().success)
+                t.success
+            };
+            let style = if used >= threshold * 80 {
+                Style::new().fg(color).bold()
+            } else {
+                Style::new().fg(color)
             };
             let label = if wide {
                 format!(
@@ -769,7 +1100,7 @@ impl App {
             } else {
                 let window = u128::from(budget.window());
                 let percent = (used + window / 2) / window;
-                format!("{percent}%")
+                format!("ctx {percent}%")
             };
             Span::styled(label, style)
         });
@@ -777,24 +1108,37 @@ impl App {
             .usage
             .cost
             .filter(|cost| cost.usd().is_finite() && cost.usd() >= 0.0)
-            .map(|cost| Span::raw(format_cost(cost)));
+            .map(|cost| Span::styled(format_cost(cost), Style::new().fg(t.literal)));
+        let confinement_label = self.info.confinement.label();
+        let confinement_style = if confinement_label.starts_with("sandbox on") {
+            Style::new().fg(t.success).bold()
+        } else {
+            Style::new().fg(t.muted_color()).bold()
+        };
         [
-            Some(Span::raw(self.info.confinement.label()).bold()),
+            Some(Span::styled(confinement_label, confinement_style)),
             context,
             cost,
         ]
     }
 
     fn usage_details(&self) -> impl Iterator<Item = Span<'static>> + '_ {
+        let t = theme();
         let usage = &self.info.accounting.usage;
         let cache = usage.last.and_then(|last| {
             let cached = u128::from(last.cache_read_tokens?.min(last.input_tokens));
             let percent = (cached * 100).checked_div(u128::from(last.input_tokens))?;
-            Some(Span::raw(format!("{percent}% cached")))
+            Some(Span::styled(
+                format!("{percent}% cached"),
+                Style::new().fg(t.success),
+            ))
         });
-        let output = usage
-            .output_tokens
-            .map(|tokens| Span::raw(format!("{} out", compact_tokens(tokens))));
+        let output = usage.output_tokens.map(|tokens| {
+            Span::styled(
+                format!("{} out", compact_tokens(tokens)),
+                Style::new().fg(t.muted_color()),
+            )
+        });
         let limits = self
             .info
             .limits
@@ -802,7 +1146,7 @@ impl App {
             .flat_map(|limits| [limits.short, limits.long])
             .flatten()
             .filter(|window| window.minutes != Some(0))
-            .map(|window| {
+            .map(move |window| {
                 let span = match window.minutes {
                     Some(10_080) => "week".to_owned(),
                     Some(minutes) if minutes % 1440 == 0 => format!("{}d", minutes / 1440),
@@ -810,10 +1154,45 @@ impl App {
                     Some(minutes) => format!("{minutes}m"),
                     None => "limit".to_owned(),
                 };
-                Span::raw(format!("{span} {:.0}% used", window.used_percent))
+                let color = if window.used_percent >= 90.0 {
+                    t.error
+                } else if window.used_percent >= 70.0 {
+                    t.literal
+                } else {
+                    t.muted_color()
+                };
+                Span::styled(
+                    format!("{span} {:.0}% used", window.used_percent),
+                    Style::new().fg(color),
+                )
             });
         cache.into_iter().chain(output).chain(limits)
     }
+}
+
+fn top_bar_right(
+    model: &str,
+    effort: Option<&str>,
+    t: crate::tui::palette::Theme,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if !model.is_empty() {
+        spans.push(Span::styled(
+            model.to_owned(),
+            Style::new().fg(t.muted_color()),
+        ));
+    }
+    if let Some(effort) = effort {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+        }
+        spans.push(Span::styled(
+            effort.to_owned(),
+            Style::new().fg(t.muted_color()),
+        ));
+    }
+    spans.push(Span::raw(" "));
+    spans
 }
 
 fn joined_status_width(widths: impl Iterator<Item = usize>) -> usize {
@@ -823,8 +1202,12 @@ fn joined_status_width(widths: impl Iterator<Item = usize>) -> usize {
         .unwrap_or(0)
 }
 
-fn usage_line(items: impl Iterator<Item = Span<'static>>, room: usize) -> Line<'static> {
-    let separator = Span::raw(STATUS_SEPARATOR);
+fn usage_line(
+    items: impl Iterator<Item = Span<'static>>,
+    room: usize,
+    t: crate::tui::palette::Theme,
+) -> Line<'static> {
+    let separator = Span::styled(STATUS_SEPARATOR, Style::new().fg(t.border));
     let mut spans = Vec::new();
     let mut remaining = room;
     for item in items {

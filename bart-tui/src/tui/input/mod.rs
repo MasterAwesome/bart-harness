@@ -1,5 +1,5 @@
 use super::ScreenBackend;
-use super::{MAX_DRAFT_BYTES, Screen, THEME, palette, paste, truecolor};
+use super::{MAX_DRAFT_BYTES, Screen, THEME, color_mode, palette, paste};
 use crossterm::{
     cursor,
     event::{
@@ -42,7 +42,7 @@ pub(super) fn start() -> io::Result<(Screen, InputMode, Vec<Event>)> {
     let input_mode = InputMode(stdout());
     enter(RAW)?;
     let keys = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let (theme, pending) = palette::theme(truecolor());
+    let (theme, pending) = palette::theme(color_mode());
     let _ = THEME.set(theme);
     let modes = TITLE | SCREEN | MOUSE | FOCUS | if keys { KEYS } else { 0 };
     enter(modes)?;

@@ -51,6 +51,7 @@ enum Next {
 pub(crate) use input::restore_after_panic;
 use input::{ReadEvent, read_input, start};
 
+const LOGO_GLIDE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1600);
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const MAX_DRAFT_BYTES: usize = 1024 * 1024;
@@ -58,8 +59,17 @@ const MAX_DRAFT_BYTES: usize = 1024 * 1024;
 type ScreenBackend = ratatui::backend::CrosstermBackend<Stdout>;
 type Screen = Terminal<ScreenBackend>;
 
-fn truecolor() -> bool {
-    std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit")
+fn color_mode() -> palette::ColorMode {
+    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
+    {
+        palette::ColorMode::Mono
+    } else if std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit")
+    {
+        palette::ColorMode::TrueColor
+    } else {
+        palette::ColorMode::Ansi
+    }
 }
 
 static THEME: std::sync::OnceLock<palette::Theme> = std::sync::OnceLock::new();
@@ -438,7 +448,9 @@ async fn interact(
                 dirty = false;
             }
             let now = std::time::Instant::now();
-            if app.spinning() && next_spin <= now { next_spin = now + std::time::Duration::from_millis(100); }
+            if app.spinning() && next_spin <= now {
+                next_spin = now + std::time::Duration::from_millis(100);
+            }
             let deadline = app.deadline(dirty, next_frame, next_spin);
             let msg = tokio::select! {
                 _ = crate::terminal_text::line_ready() => Msg::Wake,
@@ -448,6 +460,10 @@ async fn interact(
                 Some(done) = runtime.tasks.next() => Msg::Done(done),
                 changed = async { match &mut runtime.registry_changes { Some(changes) => changes.changed().await, None => std::future::pending().await } } => { if changed.is_err() { runtime.registry_changes = None; } Msg::RegistryChanged },
                 _ = async { match deadline { Some(at) => tokio::time::sleep_until(at.into()).await, None => std::future::pending().await } } => Msg::Timer,
+                _ = tokio::time::sleep(LOGO_GLIDE_INTERVAL), if !dirty && app.ambient_glide() => {
+                    app.glide_logo(screen)?;
+                    continue;
+                },
                 error = async { match &mut runtime.running { Some(active) => active.driver.ended().await, None => std::future::pending().await } } => return Err(error),
             };
             effects.extend(app.update(msg));

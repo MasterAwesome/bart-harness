@@ -1,4 +1,5 @@
 use super::{Change, Preferences, Row, row};
+use ratatui::style::Style;
 
 pub(super) struct Toggle {
     name: &'static str,
@@ -16,7 +17,11 @@ impl Toggle {
     }
 
     pub(super) fn row(&self) -> Row {
-        row(self.name, if self.enabled { "[x]" } else { "[ ]" }, true)
+        let mut r = row(self.name, if self.enabled { "[x]" } else { "[ ]" }, true);
+        if self.enabled {
+            r.note_style = Style::new().fg(crate::tui::theme().accent).bold();
+        }
+        r
     }
 
     pub(super) fn find(p: &Preferences, key: &str) -> Option<Self> {

@@ -170,6 +170,13 @@ impl App {
         self.animation().visible && matches!(self.surface, None | Some(Surface::Approval(_)))
     }
 
+    pub(in crate::tui) fn ambient_glide(&self) -> bool {
+        self.surface.is_none()
+            && !self.paint.logo.is_empty()
+            && self.conversation_painted()
+            && !self.spinning()
+    }
+
     pub(super) fn animation(&self) -> &Animation {
         self.turn
             .as_ref()

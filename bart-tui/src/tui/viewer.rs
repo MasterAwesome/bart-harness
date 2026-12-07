@@ -608,15 +608,33 @@ impl Viewer {
                 .state
                 .map_or_else(String::new, |state| format!(" · live · {}", state.label()))
         };
-        self.heading = Line::from(vec![
-            Span::styled(" ▚▞ details ", Style::new().fg(brand()).bold()),
-            Span::raw(format!(
-                "{}/{}{state} · {} ",
-                index + 1,
-                entries.len(),
-                content.title
-            )),
-        ]);
+        let t = super::theme();
+        let mut heading_spans = if !state.is_empty() {
+            let state_color = match content.state {
+                Some(LiveState::Running) => t.accent,
+                Some(LiveState::Finished) => t.success,
+                Some(LiveState::Failed | LiveState::Interrupted) => t.error,
+                None => t.muted_color(),
+            };
+            vec![
+                Span::styled(
+                    format!("{}/{}", index + 1, entries.len()),
+                    Style::new().fg(t.muted_color()),
+                ),
+                Span::styled(state, Style::new().fg(state_color).bold()),
+            ]
+        } else {
+            vec![Span::styled(
+                format!("{}/{}", index + 1, entries.len()),
+                Style::new().fg(t.muted_color()),
+            )]
+        };
+        heading_spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+        heading_spans.push(Span::styled(
+            format!("{} ", content.title),
+            Style::new().fg(t.text),
+        ));
+        self.heading = Line::from(heading_spans);
         self.output_heading = "OUTPUT".to_owned();
         if content.state == Some(LiveState::Running) {
             self.output_heading
@@ -656,18 +674,41 @@ impl Viewer {
         }
         self.waiting = content.output.is_empty() && content.state == Some(LiveState::Running);
     }
-    pub(super) fn draw(&self, frame: &mut Frame, status: &Status) {
+    pub(super) fn draw(&self, frame: &mut Frame, status: &Status, tick: usize) {
+        let t = super::theme();
         let [body, bar] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
         if self.empty {
-            frame.render_widget(Paragraph::new(" No details yet"), body);
+            frame.render_widget(
+                Paragraph::new(" No details yet").style(Style::new().fg(t.muted_color()).italic()),
+                body,
+            );
         } else {
+            let header_area = Rect::new(0, 0, body.width, 1);
             let heading = if self.size.height < 8 {
-                Line::raw(&self.compact_title)
+                Line::styled(&self.compact_title, Style::new().fg(t.text).bold())
             } else {
-                selection::borrowed(&self.heading)
+                let phase = tick / 4;
+                let (from, to) = (t.prism(phase), t.prism(phase + 9));
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(super::palette::gradient_spans(
+                    "▞▚",
+                    from,
+                    to,
+                    Style::new().bold(),
+                ));
+                spans.push(Span::raw(" "));
+                spans.extend(super::palette::gradient_spans(
+                    "details",
+                    from,
+                    to,
+                    Style::new().bold(),
+                ));
+                spans.push(Span::raw("  "));
+                spans.extend(selection::borrowed(&self.heading).spans);
+                Line::from(spans)
             };
-            frame.render_widget(heading, Rect::new(0, 0, body.width, 1));
+            frame.render_widget(heading, header_area);
             for (focus, pane, heading, search) in [
                 (Focus::Code, &self.code, "CODE", None),
                 (
@@ -684,18 +725,27 @@ impl Viewer {
                 pane.draw(frame, heading, focus == self.focus, range, search);
             }
             if self.waiting {
-                frame.render_widget(Paragraph::new("[no output yet]"), self.output.area);
+                frame.render_widget(
+                    Paragraph::new("[no output yet]")
+                        .style(Style::new().fg(t.muted_color()).italic()),
+                    self.output.area,
+                );
             }
         }
         let hint = if let Some(note) = status.text() {
-            Line::raw(text::clip_end(
-                &note.replace(['\n', '\r'], " "),
-                usize::from(bar.width),
-            ))
+            Line::styled(
+                text::clip_end(&note.replace(['\n', '\r'], " "), usize::from(bar.width)),
+                Style::new().fg(t.accent),
+            )
         } else if let Some(prompt) = self.search.prompt_line(bar.width, "Enter search output") {
             prompt
         } else {
-            Line::styled(self.hint(bar.width), Style::new().dim())
+            let fitted = self.hint(bar.width);
+            Line::from(super::palette::hint_spans(
+                fitted.split(" · ").map(str::to_owned),
+                t,
+                None,
+            ))
         };
         frame.render_widget(hint, bar);
     }
@@ -758,10 +808,14 @@ fn pane_heading(name: &str, pane: &Pane, focused: bool) -> Line<'static> {
         }],
         usize::from(pane.label.width).saturating_sub(4),
     );
+    let t = super::theme();
     let (label, rule) = if focused {
-        (Style::new().bold(), Style::new().fg(brand()))
+        (Style::new().fg(t.text).bold(), Style::new().fg(brand()))
     } else {
-        (Style::new().bold(), Style::new().dim())
+        (
+            Style::new().fg(t.muted_color()).bold(),
+            Style::new().fg(t.border),
+        )
     };
     let rest = usize::from(pane.label.width).saturating_sub(text::width(&text) + 4);
     Line::from(vec![
@@ -1134,7 +1188,9 @@ mod tests {
             viewer.prepare(Size::new(18, 12), details, &runtime, &mut status);
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(18, 12)).unwrap();
-            terminal.draw(|frame| viewer.draw(frame, &status)).unwrap();
+            terminal
+                .draw(|frame| viewer.draw(frame, &status, 0))
+                .unwrap();
             let buffer = terminal.backend().buffer();
             let (column, row) = locate(&viewer, glyph);
             assert_eq!(buffer[(column, row)].symbol(), glyph);
@@ -1174,7 +1230,9 @@ mod tests {
                 viewer.prepare(Size::new(width, 18), details, &runtime, &mut status);
                 let mut terminal =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 18)).unwrap();
-                terminal.draw(|frame| viewer.draw(frame, &status)).unwrap();
+                terminal
+                    .draw(|frame| viewer.draw(frame, &status, 0))
+                    .unwrap();
                 let buffer = terminal.backend().buffer();
                 let marked: String = (viewer.output.area.y..viewer.output.area.bottom())
                     .flat_map(|row| (0..width).map(move |column| (column, row)))
@@ -1206,7 +1264,7 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
         let mut draw = |v: &mut Viewer, s: &mut Status| {
             v.prepare(Size::new(80, 12), details, &live, s);
-            terminal.draw(|frame| v.draw(frame, s)).unwrap();
+            terminal.draw(|frame| v.draw(frame, s, 0)).unwrap();
             terminal
                 .backend()
                 .buffer()
@@ -1247,7 +1305,9 @@ mod tests {
         viewer.prepare(Size::new(14, 12), details, &live, &mut status);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(14, 12)).unwrap();
-        terminal.draw(|frame| viewer.draw(frame, &status)).unwrap();
+        terminal
+            .draw(|frame| viewer.draw(frame, &status, 0))
+            .unwrap();
         let buffer = terminal.backend().buffer();
         let area = viewer.output.area;
         let selected: String = (area.y..area.bottom())
@@ -1353,7 +1413,7 @@ mod tests {
             viewer.prepare(Size::new(80, 10), details, &live, &mut status);
             terminal
                 .draw(|frame| {
-                    viewer.draw(frame, &status);
+                    viewer.draw(frame, &status, 0);
                     super::super::links::paint(frame.buffer_mut());
                 })
                 .unwrap();

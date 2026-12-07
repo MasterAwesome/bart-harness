@@ -41,7 +41,8 @@ results=[]
 try:
  tm('new-session','-d','-s','probe','-x','100','-y','30','bash --noprofile --norc -c '+shlex.quote(cmd));until(lambda s:'ready' in s and 'COMMIT_049' in s);safe_main('startup-main')
  key('-l','go');key('Enter');assert started.wait(8);live=until(lambda s:'LIVE_028' in s)
- assert sum(bool(line.strip()) and set(line.strip()) <= {'─'} for line in live.splitlines()) <= 3,live
+ rules=[line.strip() for line in live.splitlines() if set(line.strip()) == {'─'}]
+ assert len(rules)==4 and rules.count('─'*100)==3,live
  key('-l','DRAFT_SENTINEL');until(lambda s:'DRAFT_SENTINEL' in s)
  key('PPage');inspecting=until(lambda s:'history' in s);first=next((l for l in inspecting.splitlines() if 'LIVE_' in l or 'COMMIT_' in l),'')
  capture('inspecting');safe_main('inspecting-main')
@@ -73,7 +74,7 @@ try:
   seen.update(re.findall(r'COMMIT_\d{3}',text));key('PPage');time.sleep(.03)
  assert seen=={f'COMMIT_{i:03}'for i in range(50)},sorted({f'COMMIT_{i:03}'for i in range(50)}-seen)
  key('C-End');until(lambda s:'LIVE_DONE' in s)
- key('C-u');key('-l','/settings');key('Enter');until(lambda s:'Tool view' in s);capture('settings');safe_main('settings-main');key('Escape')
+ key('C-u');key('-l','/settings');key('Enter');until(lambda s:'Reasoning text' in s);capture('settings');safe_main('settings-main');key('Escape')
  until(lambda s:'ready' in s);key('C-c');key('C-c');final=until(lambda s:'EXIT_SENTINEL' in s)
  assert 'SHELL_OK' in final and 'DRAFT_SENTINEL' not in final and 'COMMIT_' not in final,final
  assert 'bart --resume' not in final and 'To resume' not in final,final

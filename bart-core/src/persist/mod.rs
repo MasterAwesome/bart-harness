@@ -101,7 +101,27 @@ pub fn replace_json(
     value: &impl serde::Serialize,
     limit: u64,
 ) -> Result<(), ReplaceError> {
-    let bytes = serde_json::to_vec(value)
+    replace_json_bytes(path, serde_json::to_vec(value), limit)
+}
+
+pub fn replace_pretty_json(
+    path: &Path,
+    value: &impl serde::Serialize,
+    limit: u64,
+) -> Result<(), ReplaceError> {
+    let bytes = serde_json::to_vec_pretty(value).map(|mut bytes| {
+        bytes.push(b'\n');
+        bytes
+    });
+    replace_json_bytes(path, bytes, limit)
+}
+
+fn replace_json_bytes(
+    path: &Path,
+    bytes: serde_json::Result<Vec<u8>>,
+    limit: u64,
+) -> Result<(), ReplaceError> {
+    let bytes = bytes
         .map_err(io::Error::other)
         .map_err(ReplaceError::Unchanged)?;
     if bytes.len() as u64 > limit {

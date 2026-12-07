@@ -4,7 +4,10 @@ use std::{
 };
 
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
-use ratatui::style::Color;
+use ratatui::{
+    style::{Color, Style},
+    text::Span,
+};
 
 const TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_REPLY_BYTES: usize = 1024;
@@ -13,37 +16,207 @@ type Rgb = (u8, u8, u8);
 
 const SLOTS: [u8; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
 
-const READABLE: f64 = 4.5;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColorMode {
+    Mono,
+    Ansi,
+    TrueColor,
+}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Theme {
     pub(super) brand: Color,
+    pub(super) brand_alt: Color,
+    pub(super) accent: Color,
     pub(super) success: Color,
     pub(super) error: Color,
     pub(super) code: Color,
     pub(super) keyword: Color,
     pub(super) literal: Color,
+    pub(super) text: Color,
+    pub(super) border: Color,
+    pub(super) surface: Color,
+    pub(super) surface_hi: Color,
     pub(super) band: Option<Color>,
     pub(super) muted: Option<Color>,
     pub(super) added: Option<Color>,
     pub(super) removed: Option<Color>,
+    truecolor: bool,
+}
+
+impl Theme {
+    pub(super) const DARK: Self = Self::dark_from((20, 20, 24), (228, 224, 218));
+
+    pub(super) const ANSI: Self = Self {
+        brand: Color::Yellow,
+        brand_alt: Color::Magenta,
+        accent: Color::Cyan,
+        success: Color::Green,
+        error: Color::Red,
+        code: Color::Cyan,
+        keyword: Color::Blue,
+        literal: Color::Yellow,
+        text: Color::Reset,
+        border: Color::DarkGray,
+        surface: Color::Reset,
+        surface_hi: Color::Reset,
+        band: None,
+        muted: None,
+        added: None,
+        removed: None,
+        truecolor: false,
+    };
+
+    pub(super) const MONO: Self = Self {
+        brand: Color::Reset,
+        brand_alt: Color::Reset,
+        accent: Color::Reset,
+        success: Color::Reset,
+        error: Color::Reset,
+        code: Color::Reset,
+        keyword: Color::Reset,
+        literal: Color::Reset,
+        text: Color::Reset,
+        border: Color::Reset,
+        surface: Color::Reset,
+        surface_hi: Color::Reset,
+        band: None,
+        muted: None,
+        added: None,
+        removed: None,
+        truecolor: false,
+    };
+
+    const fn dark_from(bg: Rgb, fg: Rgb) -> Self {
+        let brand = (232, 168, 124);
+        let brand_alt = (218, 132, 162);
+        let accent = (138, 188, 224);
+        let success = (132, 204, 158);
+        let error = (232, 122, 132);
+        Self {
+            brand: rgb(brand),
+            brand_alt: rgb(brand_alt),
+            accent: rgb(accent),
+            success: rgb(success),
+            error: rgb(error),
+            code: rgb((148, 202, 218)),
+            keyword: rgb((168, 154, 228)),
+            literal: rgb((228, 192, 122)),
+            text: rgb(fg),
+            border: rgb(mix_rgb(bg, fg, 18)),
+            surface: rgb(mix_rgb(bg, fg, 6)),
+            surface_hi: rgb(mix_rgb(bg, fg, 12)),
+            band: Some(rgb(mix_rgb(mix_rgb(bg, fg, 6), brand, 6))),
+            muted: Some(rgb(mix_rgb(bg, fg, 48))),
+            added: Some(rgb(mix_rgb(bg, success, 15))),
+            removed: Some(rgb(mix_rgb(bg, error, 16))),
+            truecolor: true,
+        }
+    }
+
+    pub(super) fn is_truecolor(&self) -> bool {
+        self.truecolor
+    }
+
+    pub(super) fn muted_color(&self) -> Color {
+        self.muted.unwrap_or(self.border)
+    }
+
+    pub(super) fn prism(&self, step: usize) -> Color {
+        if !self.truecolor {
+            return self.brand;
+        }
+        let stops = [self.brand, self.brand_alt, self.accent, self.success];
+        let seg_len = 9usize;
+        let cycle = seg_len * stops.len();
+        let pos = step % cycle;
+        let seg = pos / seg_len;
+        let next = (seg + 1) % stops.len();
+        lerp_color(stops[seg], stops[next], pos % seg_len, seg_len)
+    }
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self {
-            brand: Color::Magenta,
-            success: Color::Green,
-            error: Color::Red,
-            code: Color::Cyan,
-            keyword: Color::Blue,
-            literal: Color::Yellow,
-            band: None,
-            muted: None,
-            added: None,
-            removed: None,
+        Self::DARK
+    }
+}
+
+const fn rgb((r, g, b): Rgb) -> Color {
+    Color::Rgb(r, g, b)
+}
+
+const fn mix_rgb(from: Rgb, to: Rgb, percent: u32) -> Rgb {
+    const fn ch(a: u8, b: u8, percent: u32) -> u8 {
+        let v = (a as u32 * (100 - percent) + b as u32 * percent + 50) / 100;
+        if v > 255 { 255 } else { v as u8 }
+    }
+    (
+        ch(from.0, to.0, percent),
+        ch(from.1, to.1, percent),
+        ch(from.2, to.2, percent),
+    )
+}
+
+fn lerp_color(a: Color, b: Color, num: usize, den: usize) -> Color {
+    let den = den.max(1);
+    let num = num.min(den);
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let mix = |x: u8, y: u8| {
+                let v = (usize::from(x) * (den - num) + usize::from(y) * num + den / 2) / den;
+                u8::try_from(v).unwrap_or(u8::MAX)
+            };
+            Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+        }
+        _ => a,
+    }
+}
+
+pub(super) fn gradient_spans(
+    text: &str,
+    from: Color,
+    to: Color,
+    base: Style,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let count = chars.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let denom = count.saturating_sub(1).max(1);
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let color = lerp_color(from, to, i, denom);
+            Span::styled(ch.to_string(), base.fg(color))
+        })
+        .collect()
+}
+
+pub(super) fn hint_spans(
+    items: impl IntoIterator<Item = String>,
+    theme: Theme,
+    bg: Option<Color>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let base = bg.map_or_else(Style::new, |color| Style::new().bg(color));
+    let sep_style = base.fg(theme.border);
+    let key_style = base.fg(theme.text);
+    let desc_style = base.fg(theme.muted_color());
+    for (index, item) in items.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", sep_style));
+        }
+        if let Some((key, desc)) = item.split_once(' ') {
+            spans.push(Span::styled(key.to_owned(), key_style));
+            spans.push(Span::styled(format!(" {desc}"), desc_style));
+        } else {
+            spans.push(Span::styled(item, key_style));
         }
     }
+    spans
 }
 
 #[derive(Default)]
@@ -53,80 +226,7 @@ struct Palette {
     slots: [Option<Rgb>; 16],
 }
 
-impl Palette {
-    fn theme(&self) -> Theme {
-        let Some(background) = self.background else {
-            return Theme::default();
-        };
-        let color = |rgb: Rgb| Color::Rgb(rgb.0, rgb.1, rgb.2);
-        let tint = tint(background);
-        let band = (self
-            .foreground
-            .is_some_and(|foreground| contrast(foreground, tint) >= READABLE))
-        .then_some(tint);
-        let readable = |rgb: Rgb| {
-            contrast(rgb, background) >= READABLE
-                && band.is_none_or(|band| contrast(rgb, band) >= READABLE)
-        };
-        let pick = |slot: usize, named: Color, bright: Color| {
-            let Some(normal) = self.slots[slot] else {
-                return named;
-            };
-            if readable(normal) {
-                return named;
-            }
-            if self.slots[slot + 8].is_some_and(readable) {
-                return bright;
-            }
-            let Some(foreground) = self.foreground else {
-                return named;
-            };
-            (1..=5)
-                .map(|tenths| mix(normal, foreground, tenths))
-                .find(|&rgb| readable(rgb))
-                .map_or(Color::Reset, color)
-        };
-        let muted = self.foreground.and_then(|foreground| {
-            (1..=5)
-                .rev()
-                .map(|tenths| mix(foreground, background, tenths))
-                .find(|&rgb| readable(rgb))
-                .map(color)
-        });
-        let wash = |slot: usize| {
-            let (accent, foreground) = (self.slots[slot]?, self.foreground?);
-            (1..=3)
-                .rev()
-                .map(|tenths| mix(background, accent, tenths))
-                .find(|&rgb| contrast(foreground, rgb) >= READABLE)
-                .map(color)
-        };
-        Theme {
-            muted,
-            added: wash(2),
-            removed: wash(1),
-            brand: pick(5, Color::Magenta, Color::LightMagenta),
-            success: pick(2, Color::Green, Color::LightGreen),
-            error: pick(1, Color::Red, Color::LightRed),
-            code: pick(6, Color::Cyan, Color::LightCyan),
-            keyword: pick(4, Color::Blue, Color::LightBlue),
-            literal: pick(3, Color::Yellow, Color::LightYellow),
-            band: band.map(color),
-        }
-    }
-}
-
-fn mix(from: Rgb, to: Rgb, tenths: u32) -> Rgb {
-    let channel = |a: u8, b: u8| {
-        let mixed = (u32::from(a) * (10 - tenths) + u32::from(b) * tenths + 5) / 10;
-        u8::try_from(mixed).unwrap_or(u8::MAX)
-    };
-    (
-        channel(from.0, to.0),
-        channel(from.1, to.1),
-        channel(from.2, to.2),
-    )
-}
+const READABLE: f64 = 4.5;
 
 fn contrast(a: Rgb, b: Rgb) -> f64 {
     let luminance = |(r, g, b): Rgb| {
@@ -144,24 +244,110 @@ fn contrast(a: Rgb, b: Rgb) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn tint((r, g, b): Rgb) -> Rgb {
-    let luma = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
-    let (toward, percent) = if luma < 128 * 1000 { (255, 10) } else { (0, 5) };
-    let mix = |channel: u8| {
-        let mixed = (u32::from(channel) * (100 - percent) + toward * percent + 50) / 100;
-        u8::try_from(mixed).unwrap_or(u8::MAX)
-    };
-    (mix(r), mix(g), mix(b))
+impl Palette {
+    fn theme(&self) -> Theme {
+        let Some(bg) = self.background else {
+            return Theme::ANSI;
+        };
+        let luma = 299 * u32::from(bg.0) + 587 * u32::from(bg.1) + 114 * u32::from(bg.2);
+        let light = luma >= 128 * 1000;
+        let fg = self
+            .foreground
+            .unwrap_or(if light { (32, 30, 28) } else { (228, 224, 218) });
+        let pick = |slot: usize, fallback: Rgb| -> Rgb {
+            let Some(normal) = self.slots[slot] else {
+                return fallback;
+            };
+            let candidate = if contrast(normal, bg) >= READABLE {
+                normal
+            } else if let Some(bright) = self.slots[slot + 8]
+                && contrast(bright, bg) >= READABLE
+            {
+                bright
+            } else {
+                (1..=6)
+                    .map(|step| mix_rgb(normal, fg, step * 10))
+                    .find(|&candidate| contrast(candidate, bg) >= READABLE)
+                    .unwrap_or(fallback)
+            };
+            let softened = mix_rgb(candidate, fg, 14);
+            if contrast(softened, bg) >= READABLE {
+                softened
+            } else {
+                candidate
+            }
+        };
+        let (d_brand, d_alt, d_accent, d_success, d_error, d_code, d_keyword, d_literal) = if light
+        {
+            (
+                (182, 92, 46),
+                (176, 68, 108),
+                (36, 112, 166),
+                (34, 134, 86),
+                (192, 52, 72),
+                (28, 118, 144),
+                (96, 76, 186),
+                (164, 102, 24),
+            )
+        } else {
+            (
+                (232, 168, 124),
+                (218, 132, 162),
+                (138, 188, 224),
+                (132, 204, 158),
+                (232, 122, 132),
+                (148, 202, 218),
+                (168, 154, 228),
+                (228, 192, 122),
+            )
+        };
+        let brand = pick(3, d_brand);
+        let brand_alt = pick(5, d_alt);
+        let accent = pick(6, d_accent);
+        let success = pick(2, d_success);
+        let error = pick(1, d_error);
+        let code = pick(6, d_code);
+        let keyword = pick(4, d_keyword);
+        let literal = pick(3, d_literal);
+        let muted = (35..=65)
+            .step_by(5)
+            .map(|pct| mix_rgb(bg, fg, pct))
+            .find(|&candidate| contrast(candidate, bg) >= READABLE)
+            .unwrap_or_else(|| mix_rgb(bg, fg, 55));
+        let lift = if light { 5 } else { 6 };
+        let hi_lift = if light { 10 } else { 12 };
+        Theme {
+            brand: rgb(brand),
+            brand_alt: rgb(brand_alt),
+            accent: rgb(accent),
+            success: rgb(success),
+            error: rgb(error),
+            code: rgb(code),
+            keyword: rgb(keyword),
+            literal: rgb(literal),
+            text: rgb(fg),
+            border: rgb(mix_rgb(bg, fg, 18)),
+            surface: rgb(mix_rgb(bg, fg, lift)),
+            surface_hi: rgb(mix_rgb(bg, fg, hi_lift)),
+            band: Some(rgb(mix_rgb(mix_rgb(bg, fg, lift), brand, 7))),
+            muted: Some(rgb(muted)),
+            added: Some(rgb(mix_rgb(bg, success, 14))),
+            removed: Some(rgb(mix_rgb(bg, error, 15))),
+            truecolor: true,
+        }
+    }
 }
 
-pub(super) fn theme(truecolor: bool) -> (Theme, Vec<Event>) {
-    let mut pending = Vec::new();
-    let theme = if truecolor {
-        query(&mut pending).theme()
-    } else {
-        Theme::default()
-    };
-    (theme, pending)
+pub(super) fn theme(mode: ColorMode) -> (Theme, Vec<Event>) {
+    match mode {
+        ColorMode::Mono => (Theme::MONO, Vec::new()),
+        ColorMode::Ansi => (Theme::ANSI, Vec::new()),
+        ColorMode::TrueColor => {
+            let mut pending = Vec::new();
+            let theme = query(&mut pending).theme();
+            (theme, pending)
+        }
+    }
 }
 
 fn query(pending: &mut Vec<Event>) -> Palette {

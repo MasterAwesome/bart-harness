@@ -5,11 +5,20 @@ pub(in crate::tui) struct Block {
     pub(in crate::tui) rows: Arc<Vec<RenderRow>>,
 }
 
+pub(super) struct JobRow {
+    pub(super) detail: DetailSequence,
+    pub(super) id: u32,
+    pub(super) outcome: JobOutcome,
+    pub(super) command: Clean,
+    pub(super) nested: bool,
+}
+
 pub(super) enum Kind {
     User,
     Prose(u64),
     Reasoning,
-    Tools(Vec<Call>),
+    Tools { calls: Vec<Call>, nested: bool },
+    Job(JobRow),
     Diff,
     Notice,
     Compaction,
@@ -24,34 +33,54 @@ impl Block {
     }
 
     pub(in crate::tui) fn layout_dependent(&self) -> bool {
-        matches!(&self.kind, Kind::Tools(calls) if !calls.is_empty())
+        matches!(&self.kind, Kind::Tools { calls, .. } if !calls.is_empty())
+            || matches!(self.kind, Kind::Job(_) | Kind::Reasoning)
     }
 
     pub(in crate::tui) fn rows(
         &self,
         width: u16,
-        ui: crate::preferences::Ui,
+        reasoning: crate::preferences::ReasoningText,
     ) -> std::borrow::Cow<'_, [RenderRow]> {
-        if let Kind::Tools(calls) = &self.kind
+        if matches!(self.kind, Kind::Reasoning)
+            && reasoning != crate::preferences::ReasoningText::Inline
+        {
+            return std::borrow::Cow::Borrowed(&[]);
+        }
+        if let Kind::Job(job) = &self.kind {
+            let mut rows = Vec::new();
+            if self.rows.first().is_some_and(RenderRow::is_blank) {
+                rows.push(RenderRow::literal(Line::default()));
+            }
+            rows.push(job_row(
+                job,
+                width,
+                job.nested && reasoning == crate::preferences::ReasoningText::Inline,
+            ));
+            return rows.into();
+        }
+        if let Kind::Tools { calls, nested } = &self.kind
             && !calls.is_empty()
         {
             let mut rows = Vec::new();
             if self.rows.first().is_some_and(RenderRow::is_blank) {
                 rows.push(RenderRow::literal(Line::default()));
             }
-            let lines = if ui == crate::preferences::Ui::Cells {
-                tools(calls, None, width, 0)
-            } else {
-                tools::activities(calls, None, width, 0)
-            };
-            rows.extend(lines);
+            rows.extend(tools(
+                calls,
+                None,
+                width,
+                0,
+                *nested && reasoning == crate::preferences::ReasoningText::Inline,
+            ));
             return rows.into();
         }
         std::borrow::Cow::Borrowed(&self.rows)
     }
     pub(super) fn bytes(&self) -> usize {
         let extra: usize = match &self.kind {
-            Kind::Tools(calls) => calls
+            Kind::Job(job) => size_of::<JobRow>() + job.command.len(),
+            Kind::Tools { calls, .. } => calls
                 .iter()
                 .map(|call| {
                     size_of::<Call>()
@@ -60,13 +89,6 @@ impl Block {
                         + call.subject.rest.len()
                         + call.jobs.len() * size_of::<u32>()
                         + call.result.as_ref().map_or(0, |result| result.output.len())
-                        + call.activities.as_ref().map_or(0, |activities| {
-                            activities
-                                .rows
-                                .iter()
-                                .map(|row| size_of_val(row) + row.title.len())
-                                .sum()
-                        })
                 })
                 .sum(),
             _ => 0,

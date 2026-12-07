@@ -1,14 +1,15 @@
 use std::cell::Cell;
 
 use crate::tui::{
-    brand,
     text::{self, Clean, Item},
+    theme,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Style, Stylize},
+    style::Style,
+    text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
 
@@ -128,20 +129,41 @@ impl Confirm {
         feedback: Option<(&str, ratatui::style::Color)>,
         layout: ReviewLayout,
     ) -> bool {
+        let t = theme();
+        let accent = match self.actions {
+            Actions::Approve => t.brand_alt,
+            Actions::PythonInstall => t.accent,
+            Actions::Accept(_) => t.brand,
+        };
         let approval = !matches!(self.actions, Actions::Accept(_));
+        let panel_bg = if layout.panel.is_some() {
+            Some(t.surface)
+        } else {
+            None
+        };
+        let bg_style = panel_bg.map_or_else(Style::new, |color| Style::new().bg(color));
         let (body, footer) = if approval {
             if let Some(panel) = layout.panel {
+                let title = if matches!(self.actions, Actions::Approve) {
+                    let badge = format!(" {} · approval required ", self.title);
+                    if text::width(&badge) + 2 <= usize::from(panel.width) {
+                        badge
+                    } else {
+                        format!(" {} ", self.title)
+                    }
+                } else {
+                    let badge = format!(" ▚▞ {} ", self.title);
+                    if text::width(&badge) + 2 <= usize::from(panel.width) {
+                        badge
+                    } else {
+                        format!(" {} ", self.title)
+                    }
+                };
                 let block = Block::bordered()
                     .border_type(BorderType::Rounded)
-                    .border_style(Style::new().fg(brand()))
-                    .title(
-                        if matches!(self.actions, Actions::Approve) {
-                            format!(" {} · approval required ", self.title)
-                        } else {
-                            format!(" {} ", self.title)
-                        }
-                        .bold(),
-                    )
+                    .border_style(Style::new().fg(accent))
+                    .style(bg_style)
+                    .title(Span::styled(title, Style::new().fg(accent).bold()))
                     .padding(Padding::horizontal(1));
                 let inner = block.inner(panel);
                 frame.render_widget(Clear, panel);
@@ -156,7 +178,7 @@ impl Confirm {
                         "├{}┤",
                         "─".repeat(usize::from(panel.width.saturating_sub(2)))
                     ))
-                    .fg(brand()),
+                    .style(bg_style.fg(t.border)),
                     Rect::new(panel.x, body.bottom(), panel.width, 1),
                 );
                 (
@@ -202,6 +224,7 @@ impl Confirm {
         } else {
             RESIZE_HINT.into()
         })
+        .style(bg_style)
         .wrap(Wrap { trim: false });
         let max_scroll =
             u16::try_from(layout.rows.saturating_sub(usize::from(body.height))).unwrap_or(u16::MAX);
@@ -216,7 +239,8 @@ impl Confirm {
             && let Some((value, color)) = feedback
         {
             frame.render_widget(
-                Paragraph::new(text::clip_end(value, usize::from(footer.width))).fg(color),
+                Paragraph::new(text::clip_end(value, usize::from(footer.width)))
+                    .style(bg_style.fg(color)),
                 Rect {
                     height: 1,
                     ..footer
@@ -225,7 +249,8 @@ impl Confirm {
         }
         if !layout.reviewable && body.height == 0 {
             frame.render_widget(
-                Paragraph::new(text::clip_end(RESIZE_HINT, usize::from(footer.width))).dim(),
+                Paragraph::new(text::clip_end(RESIZE_HINT, usize::from(footer.width)))
+                    .style(bg_style.fg(t.muted_color())),
                 Rect::new(footer.x, footer.bottom() - 1, footer.width, 1),
             );
             return false;
@@ -270,8 +295,30 @@ impl Confirm {
             });
         }
         let hint = text::fit(hints, usize::from(footer.width));
+        let mut spans = Vec::new();
+        for (i, item) in hint.split(" · ").enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", bg_style.fg(t.border)));
+            }
+            if let Some((key, desc)) = item.split_once(' ') {
+                let key_style = if key == "a" || key == "Enter" {
+                    bg_style.fg(t.success).bold()
+                } else if key.starts_with("n/") || key == "Esc" {
+                    bg_style.fg(t.error).bold()
+                } else {
+                    bg_style.fg(t.text)
+                };
+                spans.push(Span::styled(key.to_owned(), key_style));
+                spans.push(Span::styled(
+                    format!(" {desc}"),
+                    bg_style.fg(t.muted_color()),
+                ));
+            } else {
+                spans.push(Span::styled(item.to_owned(), bg_style.fg(t.muted_color())));
+            }
+        }
         frame.render_widget(
-            Paragraph::new(hint).dim(),
+            Paragraph::new(Line::from(spans)).style(bg_style),
             Rect::new(footer.x, footer.bottom() - 1, footer.width, 1),
         );
         layout.reviewable
@@ -311,7 +358,7 @@ mod tests {
                         let reviewable = confirm.draw(
                             frame,
                             area,
-                            feedback.then_some(("status", brand())),
+                            feedback.then_some(("status", theme().brand)),
                             confirm.layout(area, feedback),
                         );
                         assert_eq!(reviewable, allowed);

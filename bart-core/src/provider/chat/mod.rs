@@ -410,7 +410,11 @@ impl Stream {
             .refusal
             .as_ref()
             .is_some_and(|refusal| !refusal.is_empty());
-        for text in [delta.content, delta.refusal].into_iter().flatten() {
+        for text in [delta.content, delta.refusal]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+        {
             on_delta(Delta::Text(&text));
             self.text.push_str(&text);
         }

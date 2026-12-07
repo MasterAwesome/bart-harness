@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, num::NonZeroIsize, sync::Arc};
 #[derive(PartialEq, Eq)]
 struct IndexKey {
     width: u16,
-    ui: crate::preferences::Ui,
+    reasoning: crate::preferences::ReasoningText,
     first: u64,
 }
 
@@ -34,7 +34,7 @@ pub(super) struct Scrollback {
     first: u64,
     next: u64,
     width: u16,
-    ui: crate::preferences::Ui,
+    reasoning: crate::preferences::ReasoningText,
     tail: Arc<[RenderRow]>,
     anchor: Option<Anchor>,
     painted_origin: Option<Anchor>,
@@ -64,7 +64,7 @@ impl Scrollback {
         self.seek = false;
     }
 
-    pub(super) fn search_key(&mut self, key: KeyEvent, composer_empty: bool) -> bool {
+    pub(super) fn search_key(&mut self, key: KeyEvent) -> bool {
         if self.search.in_mode() {
             if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
                 return false;
@@ -115,11 +115,7 @@ impl Scrollback {
             self.clear_hover();
             return true;
         }
-        let open = (key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL)
-            || (key.code == KeyCode::Char('/')
-                && key.modifiers.is_empty()
-                && composer_empty
-                && self.in_history());
+        let open = key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL;
         if open {
             self.clear_search();
             self.search.open();
@@ -141,7 +137,7 @@ impl Scrollback {
         }
         let key = IndexKey {
             width: self.width,
-            ui: self.ui,
+            reasoning: self.reasoning,
             first: self.first,
         };
         let revision = transcript.revision();
@@ -172,7 +168,11 @@ impl Scrollback {
         let start = scan_from.map_or(0, |from| blocks.partition_point(|entry| entry.id < from));
         let mut hits = Vec::new();
         for entry in blocks.iter().skip(start) {
-            let rows = selectable(&entry.block.rows(self.width, self.ui), entry.id, self.width);
+            let rows = selectable(
+                &entry.block.rows(self.width, self.reasoning),
+                entry.id,
+                self.width,
+            );
             hits.extend(selection::search(&rows, query));
         }
         hits.extend(selection::search(
@@ -180,10 +180,9 @@ impl Scrollback {
             query,
         ));
         let anchor = self.anchor;
-        let reflow = self
-            .index
-            .as_ref()
-            .is_some_and(|index| index.key.width != self.width || index.key.ui != self.ui);
+        let reflow = self.index.as_ref().is_some_and(|index| {
+            index.key.width != self.width || index.key.reasoning != self.reasoning
+        });
         self.seek |=
             reflow && anchor.is_some() && previous.is_some_and(|hit| self.shows(hit.anchor));
         self.search.update_matches(keep, hits, |hits| {
@@ -258,10 +257,10 @@ impl Scrollback {
         {
             self.heights.pop_first();
         }
-        if self.ui != transcript.ui() {
+        if self.reasoning != transcript.reasoning_mode() {
             self.cancel_layout_selection(transcript);
             self.heights.clear();
-            self.ui = transcript.ui();
+            self.reasoning = transcript.reasoning_mode();
         }
     }
     fn rebase_tail(
@@ -291,7 +290,7 @@ impl Scrollback {
             .map(|(_, byte)| byte)
             .max()?;
         for entry in blocks.iter().skip(start) {
-            let content = entry.block.rows(width, transcript.ui());
+            let content = entry.block.rows(width, transcript.reasoning_mode());
             let extent: usize = content.iter().map(RenderRow::source_extent).sum();
             destinations.push((byte..byte + extent, entry.id));
             rows.extend(content.iter().cloned());
@@ -343,7 +342,7 @@ impl Scrollback {
     fn rows(&mut self, index: usize, transcript: &Transcript) -> Vec<Row> {
         let rows = if let Some(entry) = transcript.blocks().get(index) {
             selectable(
-                &entry.block.rows(self.width, self.ui),
+                &entry.block.rows(self.width, self.reasoning),
                 Self::id(index, transcript),
                 self.width,
             )
@@ -652,10 +651,10 @@ impl Scrollback {
             .map(|(a, b, _)| (a.min(b), a.max(b)))
     }
     pub(super) fn selected_text(&mut self, transcript: &mut Transcript) -> Option<String> {
-        if self.ui != transcript.ui() {
+        if self.reasoning != transcript.reasoning_mode() {
             self.cancel_layout_selection(transcript);
             self.heights.clear();
-            self.ui = transcript.ui();
+            self.reasoning = transcript.reasoning_mode();
         }
         if self
             .selection
@@ -700,12 +699,9 @@ mod tests {
     }
 
     fn find(scrollback: &mut Scrollback, query: &str) {
-        assert!(scrollback.search_key(
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            true
-        ));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),));
         scrollback.search_paste(query).unwrap();
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), true));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
     }
 
     fn collect_marks(lines: &[Line<'_>]) -> String {
@@ -841,9 +837,9 @@ mod tests {
         scrollback.follow();
         assert_eq!(paint(&mut scrollback, &mut transcript, &mut status), "");
         assert!(scrollback.search.step_hint().is_none());
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), true));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
         assert!(scrollback.search.in_mode());
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), true));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!scrollback.search.in_mode());
     }
 
@@ -915,14 +911,14 @@ mod tests {
         scrollback.prepare(12, &transcript);
         let lines = scrollback.view(32, &transcript);
         let painted = lines.iter().map(ToString::to_string).collect::<String>();
-        assert_eq!(painted.matches('◆').count(), 2);
+        assert_eq!(painted.matches('◈').count(), 2);
         assert!(!painted.contains("ignored"));
         let end = lines.len() - 1;
         scrollback.select(0, 0, false);
         scrollback.select(end, 11, true);
         assert_eq!(
             scrollback.selected_text(&mut transcript).as_deref(),
-            Some(format!("◆ {summary}\n◆ {heading}").as_str())
+            Some(format!("◈ {summary}\n◈ {heading}").as_str())
         );
     }
 
@@ -1018,10 +1014,7 @@ mod tests {
         assert_eq!(scrollback.selected_text(&mut transcript), None);
 
         let mut transcript = Transcript::default();
-        transcript.set_display(
-            crate::preferences::Ui::Cells,
-            crate::preferences::ReasoningText::Inline,
-        );
+        transcript.set_display(crate::preferences::ReasoningText::Inline);
         let blocks = transcript.apply(
             UiEvent::ToolStarted {
                 id: "t1".into(),
@@ -1040,7 +1033,6 @@ mod tests {
                 elapsed: None,
                 jobs: Vec::new(),
                 diffs: Vec::new(),
-                activities: Default::default(),
             },
             40,
         );
@@ -1078,7 +1070,7 @@ mod tests {
         assert!(
             lines[start..]
                 .iter()
-                .all(|line| line.to_string().starts_with("▌ "))
+                .all(|line| line.to_string().starts_with("┃ "))
         );
         scrollback.select(start, 0, false);
         scrollback.select(end, 13, true);

@@ -453,7 +453,10 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
                 if !out.is_empty() {
                     out.push(RenderRow::literal(Line::default()));
                 }
-                out.push(RenderRow::literal(Line::styled("───", Style::new().dim())));
+                out.push(RenderRow::literal(Line::styled(
+                    "────────────────",
+                    Style::new().fg(super::theme().border),
+                )));
             } else {
                 inline(std::slice::from_ref(node), Style::new(), &mut pending);
             }
@@ -467,7 +470,7 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
             Tag::BlockQuote(_) => {
                 let mut rows = block_lines(children, false);
                 for row in &mut rows {
-                    row.prefix(Span::styled("│ ", super::transcript::muted(Style::new())));
+                    row.prefix(Span::styled("│ ", Style::new().fg(super::theme().brand)));
                 }
                 rows
             }
@@ -504,12 +507,17 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
 }
 
 fn prose(tag: &Tag<'_>, children: &[Node<'_>]) -> Vec<RenderRow> {
+    let t = super::theme();
     let style = match tag {
         Tag::Heading {
             level: pulldown_cmark::HeadingLevel::H1,
             ..
-        } => Style::new().bold().underlined(),
-        Tag::Heading { .. } => Style::new().bold(),
+        } => Style::new().fg(t.brand).bold().underlined(),
+        Tag::Heading {
+            level: pulldown_cmark::HeadingLevel::H2,
+            ..
+        } => Style::new().fg(t.accent).bold(),
+        Tag::Heading { .. } => Style::new().fg(t.brand_alt).bold(),
         _ => Style::new(),
     };
     let mut spans = Vec::new();
@@ -582,7 +590,12 @@ fn table_cell(
     limit: usize,
 ) -> (Vec<text::Wrapped>, bool) {
     if header {
-        let spans: Vec<_> = spans.iter().cloned().map(Stylize::bold).collect();
+        let accent = super::theme().accent;
+        let spans: Vec<_> = spans
+            .iter()
+            .cloned()
+            .map(|span| span.fg(accent).bold())
+            .collect();
         text::wrap(&spans, widths, limit, Table)
     } else {
         text::wrap(spans, widths, limit, Table)

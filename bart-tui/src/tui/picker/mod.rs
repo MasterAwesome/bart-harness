@@ -84,8 +84,7 @@ pub(super) enum Picker {
 }
 
 pub(super) fn content_area(area: Rect) -> Rect {
-    let gutter = if area.width >= 14 { 2 } else { 0 };
-    Rect::new(area.x + gutter, area.y, area.width - gutter, area.height)
+    area
 }
 
 impl Picker {

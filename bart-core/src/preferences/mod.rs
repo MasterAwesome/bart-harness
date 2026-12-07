@@ -6,14 +6,6 @@ const MAX_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Ui {
-    #[default]
-    Cells,
-    ToolsOnly,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum ReasoningText {
     #[default]
     Inline,
@@ -111,7 +103,7 @@ impl<'de> Deserialize<'de> for CompactionThreshold {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Preferences {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, BTreeMap<String, ModelPreferences>>,
@@ -125,7 +117,6 @@ pub struct Preferences {
     pub reasoning_summaries: ReasoningText,
     pub diffs: bool,
     pub python: Python,
-    pub ui: Ui,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<crate::choice::Choice>,
 }
@@ -186,7 +177,6 @@ impl Default for Preferences {
             reasoning_summaries: ReasoningText::Inline,
             diffs: true,
             python: Python::System,
-            ui: Ui::Cells,
             search: None,
         }
     }
@@ -261,7 +251,7 @@ impl Preferences {
     }
 
     pub fn save(&self, config: &Path) -> Result<(), crate::persist::ReplaceError> {
-        crate::persist::replace_json(&config.join("settings.json"), self, MAX_BYTES)
+        crate::persist::replace_pretty_json(&config.join("settings.json"), self, MAX_BYTES)
     }
 }
 
@@ -326,7 +316,6 @@ pub enum Change {
     ReasoningSummaries(ReasoningText),
     Diffs(bool),
     Python(Python),
-    Ui(Ui),
     Search(Option<crate::choice::Choice>),
 }
 
@@ -374,7 +363,6 @@ impl Change {
             Self::ReasoningSummaries(mode) => preferences.reasoning_summaries = *mode,
             Self::Python(runtime) => preferences.python.clone_from(runtime),
             Self::Diffs(enabled) => preferences.diffs = *enabled,
-            Self::Ui(ui) => preferences.ui = *ui,
             Self::Search(route) => preferences.search.clone_from(route),
         }
         Ok(())

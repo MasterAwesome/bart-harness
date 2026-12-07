@@ -202,6 +202,7 @@ impl Default for Drafts {
 }
 #[derive(Default)]
 struct Paint {
+    logo: ratatui::layout::Rect,
     last: Option<view::Painted>,
     seq: u64,
     idle_animation: Animation,

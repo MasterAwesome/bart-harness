@@ -43,6 +43,7 @@ fn paint_status(app: &mut App, width: u16, left: &str, right: &str) -> Vec<Cell>
 }
 
 fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Color, bool)>) {
+    let t = theme();
     let mut offset = row.len() - expected.chars().count();
     for (index, part) in expected
         .split(STATUS_SEPARATOR)
@@ -52,18 +53,27 @@ fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Colo
         if index > 0 {
             let end = offset + text_width(STATUS_SEPARATOR);
             for cell in &row[offset..end] {
-                assert_eq!(cell.fg, Color::Reset);
+                assert_eq!(cell.fg, t.border);
                 assert!(!cell.modifier.contains(Modifier::BOLD));
             }
             offset = end;
         }
-        let (color, bold) = context
-            .filter(|(label, ..)| *label == part)
-            .map_or((Color::Reset, index == 0), |(_, color, bold)| (color, bold));
         let end = offset + text_width(part);
-        for cell in &row[offset..end] {
-            assert_eq!(cell.fg, color, "{part}");
-            assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{part}");
+        if let Some((_, color, bold)) = context.filter(|(label, ..)| *label == part) {
+            for cell in &row[offset..end] {
+                assert_eq!(cell.fg, color, "{part}");
+                assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{part}");
+            }
+        } else if index == 0 {
+            let color = if part.starts_with("sandbox on") {
+                t.success
+            } else {
+                t.muted_color()
+            };
+            for cell in &row[offset..end] {
+                assert_eq!(cell.fg, color, "{part}");
+                assert!(cell.modifier.contains(Modifier::BOLD), "{part}");
+            }
         }
         offset = end;
     }
@@ -103,47 +113,12 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
         }),
         80,
     );
-    for (tokens, wide_label, narrow_label, wide_color, narrow_color, bold) in [
-        (
-            32_400,
-            "32k/200k",
-            "16%",
-            Color::Reset,
-            theme().success,
-            false,
-        ),
-        (
-            127_999,
-            "128k/200k",
-            "64%",
-            Color::Reset,
-            theme().success,
-            false,
-        ),
-        (
-            128_000,
-            "128k/200k",
-            "64%",
-            theme().literal,
-            theme().literal,
-            true,
-        ),
-        (
-            151_999,
-            "152k/200k",
-            "76%",
-            theme().literal,
-            theme().literal,
-            true,
-        ),
-        (
-            152_000,
-            "152k/200k",
-            "76%",
-            theme().error,
-            theme().error,
-            true,
-        ),
+    for (tokens, wide_label, narrow_label, color, bold) in [
+        (32_400, "32k/200k", "ctx 16%", theme().success, false),
+        (127_999, "128k/200k", "ctx 64%", theme().success, false),
+        (128_000, "128k/200k", "ctx 64%", theme().literal, true),
+        (151_999, "152k/200k", "ctx 76%", theme().literal, true),
+        (152_000, "152k/200k", "ctx 76%", theme().error, true),
     ] {
         app.agent_event(
             UiEvent::Accounting(Accounting {
@@ -155,15 +130,11 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
         let wide_expected =
             format!("sandbox off · {wide_label} · $0.08 · 85% cached · 1.2k out · 5h 12% used");
         let row = paint_status(&mut app, 120, "● ready", &wide_expected);
-        assert_usage_styles(&row, &wide_expected, Some((wide_label, wide_color, bold)));
+        assert_usage_styles(&row, &wide_expected, Some((wide_label, color, bold)));
 
         let narrow_expected = format!("sandbox off · {narrow_label} · $0.08");
         let row = paint_status(&mut app, 80, "● ready", &narrow_expected);
-        assert_usage_styles(
-            &row,
-            &narrow_expected,
-            Some((narrow_label, narrow_color, bold)),
-        );
+        assert_usage_styles(&row, &narrow_expected, Some((narrow_label, color, bold)));
     }
     for (width, expected, context) in [
         (
@@ -171,11 +142,11 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
             "sandbox off · 152k/200k · $0.08 · 85% cached · 1.2k out · 5h 12% used",
             "152k/200k",
         ),
-        (99, "sandbox off · 76% · $0.08", "76%"),
-        (34, "sandbox off · 76% · $0.08", "76%"),
-        (26, "sandbox off · 76%", "76%"),
-        (19, "sandbox off", "76%"),
-        (18, "", "76%"),
+        (99, "sandbox off · ctx 76% · $0.08", "ctx 76%"),
+        (38, "sandbox off · ctx 76% · $0.08", "ctx 76%"),
+        (30, "sandbox off · ctx 76%", "ctx 76%"),
+        (19, "sandbox off", "ctx 76%"),
+        (18, "", "ctx 76%"),
     ] {
         let row = paint_status(&mut app, width, "● ready", expected);
         assert_usage_styles(&row, expected, Some((context, theme().error, true)));
@@ -218,6 +189,37 @@ async fn status_handles_unknown_budget_and_cost_without_output_tokens() {
 }
 
 #[tokio::test]
+async fn busy_composer_changes_color_without_a_steer_badge() {
+    let dir = TempDir::new("tui-busy-composer");
+    let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
+    let (mut app, _) = attached_fixture(dir.path(), provider).await;
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut paint = |app: &mut App| {
+        terminal
+            .draw(|frame| {
+                app.draw_frame(frame, 0);
+            })
+            .unwrap();
+        let (rows, _) = terminal.backend().buffer().content.as_chunks::<80>();
+        let [bar, prompt] = rows
+            .array_windows()
+            .find(|rows| rows[1][0].symbol() == "❯")
+            .expect("composer prompt and its top border");
+        (
+            bar.iter().map(Cell::symbol).collect::<String>(),
+            bar[0].fg,
+            prompt[0].fg,
+        )
+    };
+    let (bar, border_color, prompt_color) = paint(&mut app);
+    let t = theme();
+    assert_eq!((border_color, prompt_color), (t.brand, t.brand));
+
+    app.agent_event(UiEvent::Started(Vec::new()), 80);
+    assert_eq!(paint(&mut app), (bar, t.accent, t.accent));
+}
+
+#[tokio::test]
 async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
     use crate::confinement::{Confinement, Escape, Network};
 
@@ -244,23 +246,20 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
         app.agent_event(event, 80);
     }
     let left = format!("REC OFF · {} tool", SPIN[app.animation().tick % SPIN.len()]);
-    let right = "sandbox on, network off · 80% · $0.08";
+    let right = "sandbox on, network off · ctx 80% · $0.08";
     let row = paint_status(&mut app, 80, &left, right);
     for cell in &row[.."REC OFF".len()] {
         assert_eq!(cell.fg, theme().error);
         assert!(cell.modifier.contains(Modifier::BOLD));
     }
-    assert_usage_styles(&row, right, Some(("80%", theme().error, true)));
+    assert_usage_styles(&row, right, Some(("ctx 80%", theme().error, true)));
 }
 
 mod cell_click_and_hover {
     use super::*;
     use crate::{
-        history::{
-            Activity, Completeness, JobOutcome, Notification, NotificationKind, SavedArtifact,
-        },
-        preferences::Ui,
-        tool::{LiveState, Status},
+        history::{Completeness, JobOutcome, Notification, NotificationKind, SavedArtifact},
+        tool::Status,
         tui::{
             app::{Effect, Msg},
             input::ReadEvent,
@@ -652,8 +651,15 @@ mod cell_click_and_hover {
             press(&mut app, KeyCode::PageUp);
             paint(&mut app);
             press(&mut app, KeyCode::Char('/'));
-            assert!(painted(&mut app).contains("0 matches /"));
+            assert_eq!(app.drafts.composer.text(), "/");
+            press(&mut app, KeyCode::Backspace);
             assert!(app.drafts.composer.is_empty());
+            press(&mut app, KeyCode::Enter);
+            assert!(!app.scrollback.in_history());
+            press(&mut app, KeyCode::PageUp);
+            paint(&mut app);
+            open(&mut app);
+            assert!(painted(&mut app).contains("0 matches /"));
         }
 
         #[tokio::test]
@@ -816,7 +822,7 @@ mod cell_click_and_hover {
         let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
         let (mut app, _) = attached_fixture(dir.path(), provider).await;
         app.transcript
-            .set_display(Ui::Cells, crate::preferences::ReasoningText::Inline);
+            .set_display(crate::preferences::ReasoningText::Inline);
         app.update(Msg::Events(vec![
             UiEvent::ToolStarted {
                 id: "first".into(),
@@ -831,13 +837,6 @@ mod cell_click_and_hover {
                 elapsed: None,
                 jobs: Vec::new(),
                 diffs: Vec::new(),
-                activities: crate::tool::Activities {
-                    rows: vec![Activity {
-                        title: "read('a.rs')".into(),
-                        state: LiveState::Finished,
-                    }],
-                    omitted: 0,
-                },
             },
             UiEvent::ToolStarted {
                 id: "second".into(),
@@ -852,13 +851,6 @@ mod cell_click_and_hover {
                 elapsed: None,
                 jobs: Vec::new(),
                 diffs: Vec::new(),
-                activities: crate::tool::Activities {
-                    rows: vec![Activity {
-                        title: "run('test')".into(),
-                        state: LiveState::Failed,
-                    }],
-                    omitted: 0,
-                },
             },
             UiEvent::Compacted("compaction body".into()),
             UiEvent::Notification(Notification {

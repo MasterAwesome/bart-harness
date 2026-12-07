@@ -105,10 +105,7 @@ impl App {
                         self.scrollback.follow();
                         return;
                     }
-                    if self
-                        .scrollback
-                        .search_key(key, self.drafts.composer.is_empty())
-                    {
+                    if self.scrollback.search_key(key) {
                         self.status.clear();
                         return;
                     }
@@ -468,7 +465,14 @@ impl App {
             }
             KeyCode::Enter => {
                 self.cancel_task(Kind::Catalog);
-                self.prepare_or_commit(Delivery::Send);
+                if self.drafts.composer.is_empty() && self.scrollback.in_history() {
+                    self.scrollback.follow();
+                } else {
+                    if self.turn.is_none() {
+                        self.scrollback.follow();
+                    }
+                    self.prepare_or_commit(Delivery::Send);
+                }
             }
             KeyCode::Tab if self.turn.is_some() && !self.drafts.composer.is_empty() => {
                 self.prepare_or_commit(Delivery::Queue)

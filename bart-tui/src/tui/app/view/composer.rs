@@ -1,4 +1,4 @@
-use crate::tui::{brand, composer::Composer, selection};
+use crate::tui::{composer::Composer, selection, theme};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -8,6 +8,15 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum ComposerMode {
+    Prompt,
+    Busy,
+    Command,
+    Mention,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_composer(
     frame: &mut Frame,
     composer: Rect,
@@ -16,7 +25,17 @@ pub(super) fn draw_composer(
     decorated: bool,
     name: Option<&str>,
     focused: bool,
+    mode: ComposerMode,
 ) {
+    let t = theme();
+    let accent = match mode {
+        ComposerMode::Prompt => t.brand,
+        ComposerMode::Busy => t.accent,
+        ComposerMode::Command => t.literal,
+        ComposerMode::Mention => t.success,
+    };
+    let border_color = if focused { accent } else { t.border };
+
     let selected = draft.selected_range();
     let room = usize::from(composer.width.saturating_sub(lead + 1)).max(1);
     let (rows, (row, column)) = draft.layout(room);
@@ -30,9 +49,9 @@ pub(super) fn draw_composer(
         .map(|(index, text)| {
             let mut spans = if index == 0 {
                 let prompt_style = if focused {
-                    Style::new().fg(brand()).add_modifier(Modifier::BOLD)
+                    Style::new().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::new().dim()
+                    Style::new().fg(t.muted_color())
                 };
                 vec![Span::styled("❯ ", prompt_style)]
             } else {
@@ -46,37 +65,48 @@ pub(super) fn draw_composer(
             if focused {
                 spans.extend(line.spans);
             } else {
-                spans.extend(line.spans.into_iter().map(|span| {
-                    Span::styled(span.content, span.style.add_modifier(Modifier::DIM))
-                }));
+                spans.extend(
+                    line.spans
+                        .into_iter()
+                        .map(|span| Span::styled(span.content, span.style.fg(t.muted_color()))),
+                );
             }
             Line::from(spans)
         })
         .collect();
+
     let paragraph = Paragraph::new(lines);
     let paragraph = if decorated {
         paragraph.block(
             Block::new()
                 .borders(Borders::TOP | Borders::BOTTOM)
-                .border_set(symbols::border::LIGHT_DOUBLE_DASHED)
-                .border_style(Style::new().dim()),
+                .border_set(symbols::border::PLAIN)
+                .border_style(Style::new().fg(border_color)),
         )
     } else {
         paragraph
     };
     frame.render_widget(paragraph, composer);
+
     if decorated
         && let Some(name) = name
-        && composer.width >= 4
+        && composer.width >= 6
     {
-        let name = crate::tui::text::clip_end(name, usize::from(composer.width - 4));
-        let title = Line::from(Span::styled(format!(" {name} ╌"), Style::new().dim()));
-        let area = Rect {
-            height: 1,
-            ..composer
-        };
-        frame.render_widget(Paragraph::new(title).right_aligned(), area);
+        let max_name = usize::from(composer.width).saturating_sub(4);
+        if max_name >= 3 {
+            let name = crate::tui::text::clip_end(name, max_name);
+            let title = Line::from(vec![
+                Span::styled(format!(" {name} "), Style::new().fg(t.muted_color())),
+                Span::styled("─", Style::new().fg(border_color)),
+            ]);
+            let area = Rect {
+                height: 1,
+                ..composer
+            };
+            frame.render_widget(Paragraph::new(title).right_aligned(), area);
+        }
     }
+
     let content = Rect {
         x: composer.x.saturating_add(lead.min(composer.width)),
         y: composer.y + u16::from(decorated),

@@ -10,7 +10,7 @@ mod tools;
 
 pub(super) use answers::LookupError as AnswerLookupError;
 pub(super) use block::Block;
-use block::Kind;
+use block::{JobRow, Kind};
 pub(super) use stream::{project, project_rewind};
 use tools::{Subject, diff_style, tools};
 
@@ -26,7 +26,7 @@ use ratatui::{
 };
 
 use super::{
-    brand, markdown,
+    markdown,
     markdown::{RenderRow, RenderText},
     theme,
 };
@@ -86,7 +86,6 @@ struct Call {
     result: Option<Finished>,
     jobs: Vec<u32>,
     diffs: Vec<DisplayDiff>,
-    activities: Option<crate::tool::Activities>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,12 +209,19 @@ impl Detail {
 struct Spacing {
     last: Option<(std::mem::Discriminant<Kind>, u64)>,
     blank: bool,
+    under_reasoning: bool,
 }
 
 impl Spacing {
     fn render(&mut self, kind: &Kind, mut text: RenderText) -> Option<RenderText> {
         let element = (
-            std::mem::discriminant(kind),
+            match kind {
+                Kind::Job(_) => std::mem::discriminant(&Kind::Tools {
+                    calls: Vec::new(),
+                    nested: false,
+                }),
+                _ => std::mem::discriminant(kind),
+            },
             match kind {
                 Kind::Prose(id) => *id,
                 _ => 0,
@@ -227,7 +233,9 @@ impl Spacing {
                 self.blank = true;
                 continue;
             }
-            let distinct = self.last != Some(element)
+            let attached = self.last == Some((std::mem::discriminant(&Kind::Reasoning), 0))
+                && matches!(kind, Kind::Tools { .. } | Kind::Job(_));
+            let distinct = (!attached && self.last != Some(element))
                 || matches!(kind, Kind::User | Kind::Notice) && lines.is_empty();
             if self.last.is_some() && (distinct || self.blank) {
                 lines.push(RenderRow::literal(
@@ -241,6 +249,11 @@ impl Spacing {
         if lines.is_empty() {
             return None;
         }
+        self.under_reasoning = match kind {
+            Kind::Reasoning => true,
+            Kind::Tools { .. } | Kind::Job(_) | Kind::Diff => self.under_reasoning,
+            _ => false,
+        };
         text.lines = lines;
         Some(text)
     }
@@ -276,7 +289,6 @@ pub(super) struct Transcript {
     answers: answers::Answers,
     pastes: Arc<super::paste::Previews>,
     live_tools: Option<Arc<crate::tool::Live>>,
-    ui: crate::preferences::Ui,
     blocks: std::collections::VecDeque<StoredBlock>,
     bytes: usize,
     rows: usize,
@@ -293,12 +305,10 @@ impl Transcript {
     pub(super) fn answer(&self, index: usize) -> Result<&str, AnswerLookupError> {
         self.answers.get(index)
     }
-    pub(super) fn set_display(
-        &mut self,
-        ui: crate::preferences::Ui,
-        reasoning: crate::preferences::ReasoningText,
-    ) {
-        self.ui = ui;
+    pub(super) fn set_display(&mut self, reasoning: crate::preferences::ReasoningText) {
+        if self.reasoning_mode != reasoning {
+            self.revision += 1;
+        }
         self.reasoning_mode = reasoning;
     }
 
@@ -321,14 +331,17 @@ impl Transcript {
         preferences: &crate::preferences::Preferences,
     ) {
         self.live_tools = Some(live);
-        self.set_display(preferences.ui, preferences.reasoning_summaries);
+        self.set_display(preferences.reasoning_summaries);
     }
 
-    fn tool_rows(&self, width: u16, tick: usize) -> Vec<RenderRow> {
-        if self.ui == crate::preferences::Ui::Cells {
-            return tools(&self.calls, self.live_tools.as_deref(), width, tick);
-        }
-        tools::activities(&self.calls, self.live_tools.as_deref(), width, tick)
+    fn tool_rows(&self, width: u16, tick: usize, nested: bool) -> Vec<RenderRow> {
+        tools(
+            &self.calls,
+            self.live_tools.as_deref(),
+            width,
+            tick,
+            nested && self.reasoning_mode == crate::preferences::ReasoningText::Inline,
+        )
     }
 
     fn emit(&mut self, kind: Kind, text: impl Into<RenderText>, done: &mut Vec<Block>) {
@@ -474,12 +487,7 @@ impl Transcript {
                     &path.to_string_lossy(),
                     crate::terminal_text::TextMode::Diagnostic,
                 );
-                let cells = self.ui == crate::preferences::Ui::Cells;
-                let title = if cells {
-                    format!("view · {path}")
-                } else {
-                    format!("display({path})")
-                };
+                let title = format!("view · {path}");
                 let link = crate::tui::links::style(Style::new(), target);
                 self.note(&title, &path);
                 if link != Style::new()
@@ -492,20 +500,15 @@ impl Transcript {
                 }
                 let quiet = muted(Style::new().italic());
                 self.emit(
-                    Kind::Tools(Vec::new()),
+                    Kind::Tools {
+                        calls: Vec::new(),
+                        nested: self.spacing.under_reasoning,
+                    },
                     Text::from(Line::from(vec![
                         Span::styled("✓ ", Style::new().fg(theme().success)),
-                        Span::styled(
-                            if cells { "view" } else { "display" },
-                            if cells {
-                                quiet.bold()
-                            } else {
-                                Style::new().fg(brand()).bold()
-                            },
-                        ),
-                        Span::styled(if cells { " · " } else { "(" }, quiet),
+                        Span::styled("view", quiet.bold()),
+                        Span::styled(" · ", quiet),
                         Span::styled(path, quiet.patch(link)),
-                        Span::styled(if cells { "" } else { ")" }, quiet),
                     ])),
                     &mut done,
                 );
@@ -547,7 +550,6 @@ impl Transcript {
                     result: None,
                     jobs: Vec::new(),
                     diffs: Vec::new(),
-                    activities: None,
                 });
             }
             UiEvent::ToolFinished {
@@ -557,14 +559,9 @@ impl Transcript {
                 jobs,
                 elapsed,
                 diffs,
-                activities,
-            } => done.extend(self.finish_call(
-                &id,
-                output,
-                (status, elapsed),
-                (jobs, diffs, activities),
-                width,
-            )),
+            } => {
+                done.extend(self.finish_call(&id, output, (status, elapsed), (jobs, diffs), width))
+            }
             UiEvent::Notification(notification) => self.notify(notification, &mut done, width),
             UiEvent::Steered(input) => {
                 self.flush_text(&mut done);
@@ -617,7 +614,7 @@ impl Transcript {
         id: &str,
         output: Arc<str>,
         (status, elapsed): (Status, Option<Duration>),
-        (jobs, diffs, activities): (Vec<u32>, Vec<Diff>, crate::tool::Activities),
+        (jobs, diffs): (Vec<u32>, Vec<Diff>),
         width: u16,
     ) -> Vec<Block> {
         let output = Arc::new(Clean::new(&output));
@@ -630,7 +627,6 @@ impl Transcript {
             .collect();
         if let Some(call) = self.calls.iter_mut().find(|call| call.id == id) {
             call.jobs = jobs;
-            call.activities = Some(activities);
             if let Some(detail) = self
                 .details
                 .iter_mut()
@@ -683,11 +679,18 @@ impl Transcript {
             .iter_mut()
             .flat_map(|call| std::mem::take(&mut call.diffs))
             .collect();
-        let text = RenderText::from(self.tool_rows(width, 0));
+        let nested = self.spacing.under_reasoning;
+        let text = RenderText::from(self.tool_rows(width, 0, nested));
         let calls = std::mem::take(&mut self.calls);
         let mut done = Vec::new();
-        if let Some(text) = self.spacing.render(&Kind::Tools(Vec::new()), text) {
-            done.push(Block::new(Kind::Tools(calls), text));
+        if let Some(text) = self.spacing.render(
+            &Kind::Tools {
+                calls: Vec::new(),
+                nested,
+            },
+            text,
+        ) {
+            done.push(Block::new(Kind::Tools { calls, nested }, text));
         }
         if !diffs.is_empty() {
             done.push(Block::new(
@@ -729,48 +732,20 @@ impl Transcript {
             ..
         } = &kind
         {
-            let (mark, style, status): (_, _, String) = match outcome {
-                JobOutcome::Exit(0) => ("✓", Style::new().fg(theme().success), "finished".into()),
-                JobOutcome::Exit(code) => (
-                    "✗",
-                    Style::new().fg(theme().error),
-                    format!("failed · exit {code}"),
-                ),
-                JobOutcome::Signal(signal) => (
-                    "✗",
-                    Style::new().fg(theme().error),
-                    format!("ended · signal {signal}"),
-                ),
-                JobOutcome::Killed => {
-                    ("■", muted(Style::new()), "stopped · effects unknown".into())
-                }
-                JobOutcome::Unknown => ("?", muted(Style::new()), "ended · status unknown".into()),
+            let nested = self.spacing.under_reasoning;
+            let job = JobRow {
+                detail: sequence,
+                id: *id,
+                outcome: *outcome,
+                command: Clean::new(&clean_job_command(command)),
+                nested,
             };
-            let name = format!("job[{id}]");
-            let room = usize::from(width).saturating_sub(5 + text::width(&name));
-            let status = clip_end(&status, room);
-            let room = room - text::width(&status);
-            let subject = if room > 3 && !command.is_empty() {
-                format!(" · {}", clip_end(&command.replace('\n', " ⏎ "), room - 3))
-            } else {
-                String::new()
-            };
-            let gap = room.saturating_sub(text::width(&subject)) + 2;
-            let quiet = muted(Style::new().italic());
-            self.emit(
-                Kind::Notice,
-                vec![RenderRow::detail(
-                    Line::from(vec![
-                        Span::styled(format!("{mark} "), style),
-                        Span::styled(name, quiet.bold()),
-                        Span::styled(subject, quiet),
-                        Span::raw(" ".repeat(gap)),
-                        Span::styled(status, quiet),
-                    ]),
-                    sequence,
-                )],
-                done,
+            let row = job_row(
+                &job,
+                width,
+                nested && self.reasoning_mode == crate::preferences::ReasoningText::Inline,
             );
+            self.emit(Kind::Job(job), vec![row], done);
         }
         if matches!(
             kind,
@@ -914,6 +889,9 @@ impl Transcript {
     }
 
     pub(super) fn stream_text(&mut self, delta: &str, done: &mut Vec<Block>) {
+        if delta.is_empty() {
+            return;
+        }
         self.start_response(done);
         if self.reasoning_detail.is_some() {
             self.end_reasoning(done);
@@ -1004,8 +982,11 @@ impl Transcript {
                 RenderText::from(indented(self.text.live().to_vec())),
             ),
             (
-                Kind::Tools(Vec::new()),
-                RenderText::from(self.tool_rows(width, tick)),
+                Kind::Tools {
+                    calls: Vec::new(),
+                    nested: spacing.under_reasoning,
+                },
+                RenderText::from(self.tool_rows(width, tick, spacing.under_reasoning)),
             ),
         ] {
             if let Some(text) = spacing.render(&element, text) {
@@ -1033,7 +1014,10 @@ fn reasoning<'a>(
     let mut out = Vec::new();
     let mut emit = |title: &str, heading| {
         if !title.trim().is_empty() && (heading || matches!(*shown, ReasoningPreview::Pending)) {
-            out.push(Line::from(format!("◆ {title}")).style(muted(Style::new())));
+            out.push(Line::from(vec![
+                Span::styled("◈ ", Style::new().fg(theme().brand)),
+                Span::styled(title.to_owned(), muted(Style::new().italic())),
+            ]));
             *shown = ReasoningPreview::Shown;
         }
     };
@@ -1085,24 +1069,96 @@ fn user(text: &str, steer: bool, pastes: &super::paste::Previews) -> RenderText 
                 .push(Span::styled(line.to_owned(), style));
         }
     }
-    let background = theme().band;
-    let accent = Style::new().fg(brand()).bold();
-    let style = background.map_or(Style::new().bold(), |color| Style::new().bg(color));
+    let t = theme();
+    let background = t.band;
+    let bar_color = if steer { t.brand_alt } else { t.brand };
+    let accent = Style::new().fg(bar_color).bold();
+    let style = background.map_or(Style::new().bold(), |color| {
+        Style::new().fg(t.text).bg(color)
+    });
+    let bar = Span::styled("┃ ", background.map_or(accent, |color| accent.bg(color)));
     let mut lines = Vec::new();
     for (index, line) in body.into_iter().enumerate() {
         let mut row = RenderRow::literal(line.style(style));
         let first = if index == 0 {
-            Span::styled(marker, accent)
+            Span::styled(marker, background.map_or(accent, |color| accent.bg(color)))
         } else {
-            Span::raw("  ")
+            Span::styled("  ", style)
         };
-        row.prefixes(first, Span::raw("  "));
-        if background.is_none() {
-            row.prefix(Span::styled("▌ ", accent));
-        }
+        row.prefixes(first, Span::styled("  ", style));
+        row.prefix(bar.clone());
         lines.push(row);
     }
     lines.into()
+}
+
+fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {
+    let t = theme();
+    let (mark, style, status): (_, _, String) = match job.outcome {
+        JobOutcome::Exit(0) => ("✓", Style::new().fg(t.success), String::new()),
+        JobOutcome::Exit(code) => ("✗", Style::new().fg(t.error), format!("exit {code}")),
+        JobOutcome::Signal(signal) => ("✗", Style::new().fg(t.error), format!("signal {signal}")),
+        JobOutcome::Killed => ("■", muted(Style::new()), "stopped · effects unknown".into()),
+        JobOutcome::Unknown => ("?", muted(Style::new()), "status unknown".into()),
+    };
+    let lead_w = if nested { 4 } else { 0 };
+    let name = format!("job[{}]", job.id);
+    let room = usize::from(width).saturating_sub(lead_w + 3 + text::width(&name));
+    let status = if status.is_empty() {
+        status
+    } else {
+        clip_end(&status, room.saturating_sub(2))
+    };
+    let reserved = if status.is_empty() {
+        0
+    } else {
+        text::width(&status) + 2
+    };
+    let room = room.saturating_sub(reserved);
+    let subject = if room > 3 && !job.command.is_empty() {
+        format!(
+            " · {}",
+            clip_end(&job.command.replace('\n', " ⏎ "), room - 3)
+        )
+    } else {
+        String::new()
+    };
+    let quiet = muted(Style::new().italic());
+    let mut spans = Vec::with_capacity(6);
+    if nested {
+        spans.push(Span::styled("  ↳ ", Style::new().fg(t.border)));
+    }
+    spans.extend([
+        Span::styled(format!("{mark} "), style),
+        Span::styled(name, quiet),
+        Span::styled(subject.clone(), quiet),
+    ]);
+    if !status.is_empty() {
+        let gap = room.saturating_sub(text::width(&subject)) + 2;
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(status, quiet));
+    }
+    RenderRow::detail(Line::from(spans), job.detail)
+}
+
+fn clean_job_command(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim();
+    let argv = if trimmed.starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|value| value.get("argv").cloned())
+    } else if trimmed.starts_with('[') {
+        serde_json::from_str::<serde_json::Value>(trimmed).ok()
+    } else {
+        None
+    };
+    if let Some(serde_json::Value::Array(items)) = argv {
+        let parts: Vec<&str> = items.iter().filter_map(serde_json::Value::as_str).collect();
+        if !parts.is_empty() {
+            return parts.join(" ").into();
+        }
+    }
+    raw.into()
 }
 
 pub(super) fn muted(style: Style) -> Style {

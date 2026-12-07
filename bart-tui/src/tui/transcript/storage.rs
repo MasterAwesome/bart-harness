@@ -43,8 +43,8 @@ impl Transcript {
     pub(in crate::tui) fn next(&self) -> u64 {
         self.next
     }
-    pub(in crate::tui) fn ui(&self) -> crate::preferences::Ui {
-        self.ui
+    pub(in crate::tui) fn reasoning_mode(&self) -> crate::preferences::ReasoningText {
+        self.reasoning_mode
     }
     pub(in crate::tui) fn revision(&self) -> u64 {
         self.revision

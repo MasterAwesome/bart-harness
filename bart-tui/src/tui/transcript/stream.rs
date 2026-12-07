@@ -98,7 +98,6 @@ impl Transcript {
                     },
                     jobs: result.jobs.clone(),
                     diffs: result.diffs.clone(),
-                    activities: result.activities.clone(),
                     elapsed: None,
                 },
                 width,
@@ -292,8 +291,27 @@ mod tests {
         );
         assert_answers(&live, "AB");
         assert_answers(&replayed, "AB");
-        assert_eq!(rendered(&live), ["code", "A", "◆ r", "B"]);
-        assert_eq!(rendered(&replayed), ["code", "◆ r", "AB"]);
+        assert_eq!(rendered(&live), ["code", "A", "◈ r", "B"]);
+        assert_eq!(rendered(&replayed), ["code", "◈ r", "AB"]);
+    }
+
+    #[test]
+    fn empty_text_deltas_do_not_split_reasoning_tokens() {
+        let mut live = live_with_earlier_answer();
+        feed(
+            &mut live,
+            [
+                UiEvent::Reasoning("Let".into()),
+                UiEvent::Text(String::new()),
+                UiEvent::Reasoning(" me".into()),
+                UiEvent::Text(String::new()),
+                UiEvent::Reasoning(" check.".into()),
+                UiEvent::Text("Done.".into()),
+                UiEvent::Responded,
+            ],
+        );
+        finish(&mut live, None);
+        assert_eq!(rendered(&live), ["code", "◈ Let me check.", "Done."]);
     }
 
     #[test]

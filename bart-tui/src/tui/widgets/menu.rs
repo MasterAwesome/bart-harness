@@ -1,4 +1,6 @@
+use crate::tui::palette::{gradient_spans, hint_spans};
 use crate::tui::text::{self, Clean, Item};
+use crate::tui::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
@@ -195,28 +197,65 @@ impl Menu {
         area: Rect,
         feedback: Option<(&str, ratatui::style::Color)>,
     ) {
+        let t = theme();
         let width = usize::from(area.width);
         let height = usize::from(area.height);
         if width == 0 || height == 0 {
             return;
         }
-        let title = if self.filter.is_empty() {
-            self.title.clone()
+        let ruled = height >= 6;
+        let pad_x = usize::from(width >= 20);
+        let content_w = width.saturating_sub(pad_x * 2);
+        let pad_str = " ".repeat(pad_x);
+
+        let mut title_spans = vec![Span::raw(pad_str.clone())];
+        title_spans.extend(gradient_spans(
+            "▚▞",
+            t.brand,
+            t.brand_alt,
+            Style::new().bold(),
+        ));
+        title_spans.push(Span::raw(" "));
+        let title_room = content_w.saturating_sub(3);
+        if self.filter.is_empty() {
+            title_spans.push(Span::styled(
+                text::clip_end(&self.title, title_room),
+                Style::new().fg(t.text).bold(),
+            ));
         } else {
-            format!("{} · filter: {}", self.title, self.filter)
-        };
-        let mut lines = vec![Line::from(text::clip_end(&title, width)).bold()];
+            let full = format!("{} · filter: {}", self.title, self.filter);
+            if text::width(&full) <= title_room {
+                title_spans.push(Span::styled(
+                    self.title.clone(),
+                    Style::new().fg(t.text).bold(),
+                ));
+                title_spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+                title_spans.push(Span::styled(
+                    format!("filter: {}", self.filter),
+                    Style::new().fg(t.accent),
+                ));
+            } else {
+                title_spans.push(Span::styled(
+                    text::clip_end(&full, title_room),
+                    Style::new().fg(t.text).bold(),
+                ));
+            }
+        }
+        let mut lines = vec![Line::from(title_spans)];
+        if ruled {
+            lines.push(Line::styled("─".repeat(width), Style::new().fg(t.border)));
+        }
+
         let (value, color) = feedback.map_or((self.feedback.as_str(), None), |(value, color)| {
             (value, Some(color))
         });
-        let span = Span::raw(value.to_owned());
-        let span = if let Some(color) = color {
-            span.fg(color)
-        } else {
-            span
-        };
-        let limit = height.saturating_sub(2).min(3);
-        let (feedback, _) = text::wrap(&[span], [width; 2], limit, text::Wrap::Prose);
+        let span = Span::styled(
+            value.to_owned(),
+            Style::new().fg(color.unwrap_or_else(|| t.muted_color())),
+        );
+        let limit = height.saturating_sub(if ruled { 4 } else { 2 }).min(3);
+        let (feedback, _) = text::wrap(&[span], [content_w; 2], limit, text::Wrap::Prose);
+        let feedback_y = area.y.saturating_add(lines.len() as u16);
         let feedback_rows = if value.is_empty() {
             limit.min(1)
         } else {
@@ -225,19 +264,24 @@ impl Menu {
         for _ in 0..feedback_rows {
             lines.push(Line::default());
         }
+        let footer_rows = 1 + usize::from(ruled);
         if let Some(body) = &self.body {
             for line in body.lines() {
-                let remaining = height.saturating_sub(lines.len() + 1);
+                let remaining = height.saturating_sub(lines.len() + footer_rows);
                 let (wrapped, _) = text::wrap(
-                    &[Span::raw(line.to_owned())],
-                    [width; 2],
+                    &[Span::styled(line.to_owned(), Style::new().fg(t.text))],
+                    [content_w; 2],
                     remaining,
                     text::Wrap::Prose,
                 );
-                lines.extend(wrapped.into_iter().map(|row| row.line));
+                lines.extend(wrapped.into_iter().map(|row| {
+                    let mut spans = vec![Span::raw(pad_str.clone())];
+                    spans.extend(row.line.spans);
+                    Line::from(spans)
+                }));
             }
         }
-        let room = height.saturating_sub(lines.len() + 1);
+        let room = height.saturating_sub(lines.len() + footer_rows);
         let mut first = self.selected;
         let mut used = 0;
         for (i, (s, r)) in self
@@ -257,41 +301,85 @@ impl Menu {
         }
         let label_width = self
             .label_width
-            .min(width.saturating_sub(10).min(width / 2));
+            .min(content_w.saturating_sub(10).min(content_w / 2));
         let indent = if self.sections.iter().any(|s| !s.title.is_empty()) {
             "  "
         } else {
             ""
         };
         for (i, (s, r)) in self.visible.iter().enumerate().skip(first) {
-            if lines.len() >= height.saturating_sub(1) {
+            if lines.len() >= height.saturating_sub(footer_rows) {
                 break;
             }
             let section = &self.sections[*s];
             let Some(r) = r else {
-                lines.push(
-                    Line::from(text::clip_end(&section.title, width)).fg(crate::tui::brand()),
-                );
+                lines.push(Line::from(vec![
+                    Span::raw(pad_str.clone()),
+                    Span::styled("▸ ", Style::new().fg(t.brand_alt).bold()),
+                    Span::styled(
+                        text::clip_end(&section.title, content_w.saturating_sub(2)),
+                        Style::new().fg(t.brand).bold(),
+                    ),
+                ]));
                 continue;
             };
             let row = &section.rows[*r];
             let selected = i == self.selected;
+            let row_bg = if selected {
+                if t.surface_hi == ratatui::style::Color::Reset {
+                    Style::new().reversed()
+                } else {
+                    Style::new().bg(t.surface_hi)
+                }
+            } else {
+                Style::new()
+            };
             let label_width = if row.options.is_empty() && row.note.is_empty() {
-                width.saturating_sub(6)
+                content_w.saturating_sub(6)
             } else {
                 label_width
             };
             let label = text::clip_end(&row.label, label_width);
-            let prefix = format!(
-                "{indent}{}{}{}  ",
-                if selected { "❯ " } else { "  " },
-                label,
-                " ".repeat(label_width.saturating_sub(text::width(&label)))
-            );
-            let value = if row.options.is_empty() {
-                row.note.to_string()
+            let pad = " ".repeat(label_width.saturating_sub(text::width(&label)));
+            let prefix_len = text::width(indent) + 2 + text::width(&label) + pad.len() + 2;
+            let room = content_w.saturating_sub(prefix_len);
+
+            let label_style = if row.state == State::Unavailable {
+                row_bg.fg(t.muted_color())
+            } else if selected {
+                row_bg.fg(t.text).bold()
             } else {
-                row.options
+                row_bg.fg(t.text)
+            };
+            let mut spans = vec![
+                Span::styled(pad_str.clone(), row_bg),
+                Span::styled(indent.to_owned(), row_bg),
+                Span::styled(
+                    if selected { "❯ " } else { "  " },
+                    if selected {
+                        row_bg.fg(t.brand).bold()
+                    } else {
+                        row_bg
+                    },
+                ),
+                Span::styled(format!("{label}{pad}  "), label_style),
+            ];
+
+            if row.options.is_empty() {
+                let value = if self.clip_note_start {
+                    text::clip_start(&row.note, room)
+                } else {
+                    text::clip_end(&row.note, room)
+                };
+                let note_style = if row.note_style == Style::new() {
+                    row_bg.fg(t.muted_color())
+                } else {
+                    row_bg.patch(row.note_style)
+                };
+                spans.push(Span::styled(value, note_style));
+            } else {
+                let full_text = row
+                    .options
                     .iter()
                     .map(|(v, active)| {
                         if *active {
@@ -301,52 +389,68 @@ impl Menu {
                         }
                     })
                     .collect::<Vec<_>>()
-                    .join("  ")
-            };
-            let room = width.saturating_sub(text::width(&prefix));
-            let value = if text::width(&value) > room {
-                row.options
-                    .iter()
-                    .find(|(_, active)| *active)
-                    .map_or(value, |(v, _)| {
-                        format!("[{}]", text::clip_end(v, room.saturating_sub(2)))
-                    })
-            } else {
-                value
-            };
-            let value = if self.clip_note_start {
-                text::clip_start(&value, room)
-            } else {
-                text::clip_end(&value, room)
-            };
-            let mut line = Line::from(vec![Span::raw(prefix), Span::styled(value, row.note_style)]);
+                    .join("  ");
+                if text::width(&full_text) > room {
+                    if let Some((v, _)) = row.options.iter().find(|(_, active)| *active) {
+                        let clipped = text::clip_end(v, room.saturating_sub(2));
+                        spans.push(Span::styled(
+                            format!("[{clipped}]"),
+                            row_bg.fg(t.accent).bold(),
+                        ));
+                    }
+                } else {
+                    for (idx, (v, active)) in row.options.iter().enumerate() {
+                        if idx > 0 {
+                            spans.push(Span::styled("  ", row_bg));
+                        }
+                        if *active {
+                            spans.push(Span::styled(format!("[{v}]"), row_bg.fg(t.accent).bold()));
+                        } else {
+                            spans.push(Span::styled(v.to_string(), row_bg.fg(t.muted_color())));
+                        }
+                    }
+                }
+            }
+            let row_w: usize = spans.iter().map(Span::width).sum();
+            let fill = width.saturating_sub(row_w);
+            if fill > 0 && selected {
+                spans.push(Span::styled(" ".repeat(fill), row_bg));
+            }
+            let mut line = Line::from(spans).style(row_bg);
             if let Some(spans) = crate::tui::links::annotated(&line.spans) {
                 line.spans = spans;
             }
             lines.push(if row.state == State::Unavailable {
                 line.dim()
-            } else if selected {
-                line.bold()
             } else {
                 line
             });
-            if !row.detail.is_empty() && lines.len() < height.saturating_sub(1) {
-                let detail = format!("{indent}    └─ {}", row.detail);
-                lines.push(Line::from(text::clip_end(&detail, width)).dim());
+            if !row.detail.is_empty() && lines.len() < height.saturating_sub(footer_rows) {
+                let detail = format!("{pad_str}{indent}    └─ {}", row.detail);
+                lines.push(Line::from(Span::styled(
+                    text::clip_end(&detail, width),
+                    Style::new().fg(t.muted_color()),
+                )));
             }
         }
         if self.visible.is_empty()
             && room > 0
             && (!self.filter.is_empty() || self.feedback.is_empty())
         {
-            lines.push(Line::from(if self.filter.is_empty() {
-                "  No items"
-            } else {
-                "  No matches"
-            }));
+            lines.push(Line::from(Span::styled(
+                if self.filter.is_empty() {
+                    format!("{pad_str}  No items")
+                } else {
+                    format!("{pad_str}  No matches")
+                },
+                Style::new().fg(t.muted_color()).italic(),
+            )));
         }
-        while lines.len() < height.saturating_sub(1) {
+        while lines.len() < height.saturating_sub(footer_rows) {
             lines.push(Line::default());
+        }
+        if ruled {
+            lines.push(Line::styled("─".repeat(width), Style::new().fg(t.border)));
         }
         let selected = self.selected_row().is_some();
         let hints = self.hints.iter().filter_map(|hint| match hint {
@@ -364,18 +468,20 @@ impl Menu {
                 short: None,
                 priority: usize::MAX - i,
             }),
-            width,
+            content_w,
         );
         if height > 1 {
-            lines.push(Line::from(hint).dim());
+            let mut spans = vec![Span::raw(pad_str)];
+            spans.extend(hint_spans(hint.split(" · ").map(str::to_owned), t, None));
+            lines.push(Line::from(spans));
         }
         frame.render_widget(Paragraph::new(lines), area);
         frame.render_widget(
             Paragraph::new(feedback.into_iter().map(|row| row.line).collect::<Vec<_>>()),
             Rect::new(
-                area.x,
-                area.y.saturating_add(1),
-                area.width,
+                area.x.saturating_add(pad_x as u16),
+                feedback_y,
+                content_w as u16,
                 feedback_rows as u16,
             ),
         );

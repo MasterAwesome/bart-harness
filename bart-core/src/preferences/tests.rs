@@ -6,13 +6,13 @@ fn invalid_settings_are_reported_not_silently_replaced() {
     let dir = TempDir::new("preferences-input");
     for bytes in [
         b"{broken".as_slice(),
-        br#"{"service_tier":"flex"}"#,
         b"{\"wait_for_reset\":\"no\"}",
         b"{\"diffs\":\"off\"}",
         b"{\"compaction_threshold\":39}",
         b"{\"compaction_threshold\":86}",
         b"{\"models\":{\"p\":{\"m\":{\"context_window\":9999}}}}",
-        b"{\"permissions\":{\"approval\":{\"mode\":\"auto\"}}}",
+        br#"{"permissions":{"approval":{"mode":"auto"}}}"#,
+        br#"{"permissions":{"sandbox":{"enabld":true}}}"#,
         &vec![b' '; 4097],
     ] {
         std::fs::write(dir.path().join("settings.json"), bytes).unwrap();
@@ -21,9 +21,29 @@ fn invalid_settings_are_reported_not_silently_replaced() {
 }
 
 #[test]
+fn settings_ignore_unknown_top_level_keys_and_save_as_readable_json() {
+    let dir = TempDir::new("preferences-format");
+    let path = dir.path().join("settings.json");
+    std::fs::write(&path, br#"{"future_setting":true,"diffs":false}"#).unwrap();
+
+    let settings = Preferences::load(dir.path()).unwrap();
+    assert!(!settings.diffs);
+    settings.save(dir.path()).unwrap();
+
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.contains("\n  \"diffs\": false"));
+    assert!(saved.ends_with("\n}\n"));
+    assert_eq!(Preferences::load(dir.path()).unwrap(), settings);
+}
+
+#[test]
 fn service_tier_is_ephemeral_and_not_saved() {
     let dir = TempDir::new("tier-settings");
-    std::fs::write(dir.path().join("settings.json"), b"{}").unwrap();
+    std::fs::write(
+        dir.path().join("settings.json"),
+        br#"{"service_tier":"flex"}"#,
+    )
+    .unwrap();
     let mut current = Current::load(dir.path()).unwrap();
     assert_eq!(current.effective.service_tier, None);
     current
