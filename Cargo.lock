@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "bart"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "bart-core",
  "base64 0.23.1",
