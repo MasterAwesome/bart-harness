@@ -34,8 +34,16 @@ pub(super) struct RenderRow {
 #[derive(Clone, Debug, PartialEq)]
 enum RowKind {
     Text(Line<'static>, Wrap),
+    Grid(Box<GridRow>),
     Table(Box<TableRow>),
     TableClipped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct GridRow {
+    aligned: Line<'static>,
+    compact: Line<'static>,
+    width: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +96,7 @@ impl RenderRow {
     pub(super) fn source(&self) -> String {
         match &self.kind {
             RowKind::Text(line, _) => span_text(&line.spans),
+            RowKind::Grid(grid) => span_text(&grid.aligned.spans),
             RowKind::Table(_) if self.table_clipped() => TABLE_BYTES_NOTICE.into(),
             RowKind::Table(row) => row.source(0).markdown(true),
             RowKind::TableClipped => TABLE_BYTES_NOTICE.into(),
@@ -96,6 +105,7 @@ impl RenderRow {
     pub(super) fn logical_line(&self) -> Cow<'_, Line<'static>> {
         match &self.kind {
             RowKind::Text(line, _) => Cow::Borrowed(line),
+            RowKind::Grid(grid) => Cow::Borrowed(&grid.aligned),
             RowKind::Table(_) | RowKind::TableClipped => {
                 Cow::Owned(Line::from(Span::raw(self.source())))
             }
@@ -112,13 +122,18 @@ impl RenderRow {
         match &self.kind {
             RowKind::Table(_) => self.bytes() > MAX_TABLE_ROW_BYTES,
             RowKind::TableClipped => true,
-            RowKind::Text(..) => false,
+            RowKind::Text(..) | RowKind::Grid(_) => false,
         }
     }
     pub(super) fn source_extent(&self) -> usize {
         let len = match &self.kind {
             RowKind::Text(line, _) => line.spans.iter().map(|span| span.content.len()).sum(),
             RowKind::Table(_) if self.table_clipped() => TABLE_BYTES_NOTICE.len(),
+            RowKind::Grid(grid) => [&grid.aligned, &grid.compact]
+                .map(|l| l.spans.iter().map(|s| s.content.len()).sum::<usize>())
+                .into_iter()
+                .max()
+                .unwrap_or(0),
             RowKind::Table(row) => row.source_len(),
             RowKind::TableClipped => TABLE_BYTES_NOTICE.len(),
         };
@@ -128,6 +143,20 @@ impl RenderRow {
         let rows = match &self.kind {
             RowKind::Text(line, mode) => {
                 selection::wrap_prefixed(line, &self.prefix, &self.wrap_prefix, at, width, *mode)
+            }
+            RowKind::Grid(grid) => {
+                let prefix = self
+                    .prefix
+                    .iter()
+                    .map(text::span_width)
+                    .sum::<usize>()
+                    .max(self.wrap_prefix.iter().map(text::span_width).sum());
+                let line = if grid.width <= width.saturating_sub(prefix) {
+                    &grid.aligned
+                } else {
+                    &grid.compact
+                };
+                selection::wrap_prefixed(line, &self.prefix, &self.wrap_prefix, at, width, Plain)
             }
             RowKind::Table(_) | RowKind::TableClipped if self.table_clipped() => {
                 if budget.remaining() > 0 {
@@ -172,6 +201,9 @@ impl RenderRow {
             + spans(&self.wrap_prefix)
             + match &self.kind {
                 RowKind::Text(line, _) => spans(&line.spans),
+                RowKind::Grid(grid) => {
+                    size_of::<GridRow>() + spans(&grid.aligned.spans) + spans(&grid.compact.spans)
+                }
                 RowKind::TableClipped => 0,
                 RowKind::Table(row) => {
                     let labels: usize = row
@@ -527,10 +559,20 @@ fn prose(tag: &Tag<'_>, children: &[Node<'_>]) -> Vec<RenderRow> {
         if let Node::Leaf(Event::DisplayMath(text)) = child {
             push_prose(&mut lines, &mut spans);
             let style = super::theme().style(Ink::Code);
-            let mut row = RenderRow::text(
-                Line::from(Span::styled(math::present(text.trim_matches('\n')), style)),
-                Plain,
-            );
+            let source = text.trim_matches('\n');
+            let mut row = if let Some((compact, aligned)) = math::display_grid(source) {
+                let width = aligned.lines().map(text::width).max().unwrap_or(0);
+                RenderRow::new(RowKind::Grid(Box::new(GridRow {
+                    aligned: Line::from(Span::styled(aligned, style)),
+                    compact: Line::from(Span::styled(compact, style)),
+                    width,
+                })))
+            } else {
+                RenderRow::text(
+                    Line::from(Span::styled(math::present(source), style)),
+                    Plain,
+                )
+            };
             row.prefix(Span::styled("  ", style));
             lines.push(row);
         } else {
