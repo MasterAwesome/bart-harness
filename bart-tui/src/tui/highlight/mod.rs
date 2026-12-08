@@ -1,3 +1,4 @@
+use crate::tui::palette::Ink;
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -107,10 +108,10 @@ fn scope_style(stack: &ScopeStack, theme: super::palette::Theme) -> Style {
         .unwrap_or(Kind::Plain);
     match kind {
         Kind::Comment => super::transcript::muted(Style::new().italic()),
-        Kind::String => Style::new().fg(theme.success),
-        Kind::Literal => Style::new().fg(theme.literal),
-        Kind::Keyword => Style::new().fg(theme.keyword).bold(),
-        Kind::Call => Style::new().fg(theme.code),
+        Kind::String => theme.style(Ink::Success),
+        Kind::Literal => theme.style(Ink::Literal),
+        Kind::Keyword => theme.style(Ink::Keyword).bold(),
+        Kind::Call => theme.style(Ink::Code),
         Kind::Plain => Style::new(),
     }
 }

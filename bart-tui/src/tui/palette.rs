@@ -23,30 +23,73 @@ pub(super) enum ColorMode {
     TrueColor,
 }
 
+impl ColorMode {
+    pub(super) fn detect() -> Self {
+        let term = std::env::var("TERM").ok();
+        if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+            || term
+                .as_deref()
+                .is_none_or(|term| term.is_empty() || term == "dumb")
+        {
+            Self::Mono
+        } else if std::env::var("COLORTERM")
+            .is_ok_and(|hint| matches!(hint.as_str(), "truecolor" | "24bit"))
+            || term.is_some_and(|term| term.ends_with("-direct"))
+        {
+            Self::TrueColor
+        } else {
+            Self::Ansi
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Ink {
+    Brand,
+    BrandAlt,
+    Accent,
+    Success,
+    Error,
+    Code,
+    Keyword,
+    Literal,
+    Primary,
+    Decoration,
+    Secondary,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Surface {
+    Base,
+    Panel,
+    Selected,
+    Prompt,
+    Added,
+    Removed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Theme {
-    pub(super) brand: Color,
-    pub(super) brand_alt: Color,
-    pub(super) accent: Color,
-    pub(super) success: Color,
-    pub(super) error: Color,
-    pub(super) code: Color,
-    pub(super) keyword: Color,
-    pub(super) literal: Color,
-    pub(super) text: Color,
-    pub(super) border: Color,
-    pub(super) surface: Color,
-    pub(super) surface_hi: Color,
-    pub(super) band: Option<Color>,
-    pub(super) muted: Option<Color>,
-    pub(super) added: Option<Color>,
-    pub(super) removed: Option<Color>,
+    brand: Color,
+    brand_alt: Color,
+    accent: Color,
+    success: Color,
+    error: Color,
+    code: Color,
+    keyword: Color,
+    literal: Color,
+    text: Color,
+    border: Color,
+    surface: Color,
+    surface_hi: Color,
+    band: Color,
+    muted: Color,
+    added: Color,
+    removed: Color,
     truecolor: bool,
 }
 
 impl Theme {
-    pub(super) const DARK: Self = Self::dark_from((20, 20, 24), (228, 224, 218));
-
     pub(super) const ANSI: Self = Self {
         brand: Color::Yellow,
         brand_alt: Color::Magenta,
@@ -60,10 +103,10 @@ impl Theme {
         border: Color::DarkGray,
         surface: Color::Reset,
         surface_hi: Color::Reset,
-        band: None,
-        muted: None,
-        added: None,
-        removed: None,
+        band: Color::Reset,
+        muted: Color::Reset,
+        added: Color::Reset,
+        removed: Color::Reset,
         truecolor: false,
     };
 
@@ -80,46 +123,58 @@ impl Theme {
         border: Color::Reset,
         surface: Color::Reset,
         surface_hi: Color::Reset,
-        band: None,
-        muted: None,
-        added: None,
-        removed: None,
+        band: Color::Reset,
+        muted: Color::Reset,
+        added: Color::Reset,
+        removed: Color::Reset,
         truecolor: false,
     };
-
-    const fn dark_from(bg: Rgb, fg: Rgb) -> Self {
-        let brand = (232, 168, 124);
-        let brand_alt = (218, 132, 162);
-        let accent = (138, 188, 224);
-        let success = (132, 204, 158);
-        let error = (232, 122, 132);
-        Self {
-            brand: rgb(brand),
-            brand_alt: rgb(brand_alt),
-            accent: rgb(accent),
-            success: rgb(success),
-            error: rgb(error),
-            code: rgb((148, 202, 218)),
-            keyword: rgb((168, 154, 228)),
-            literal: rgb((228, 192, 122)),
-            text: rgb(fg),
-            border: rgb(mix_rgb(bg, fg, 18)),
-            surface: rgb(mix_rgb(bg, fg, 6)),
-            surface_hi: rgb(mix_rgb(bg, fg, 12)),
-            band: Some(rgb(mix_rgb(mix_rgb(bg, fg, 6), brand, 6))),
-            muted: Some(rgb(mix_rgb(bg, fg, 48))),
-            added: Some(rgb(mix_rgb(bg, success, 15))),
-            removed: Some(rgb(mix_rgb(bg, error, 16))),
-            truecolor: true,
-        }
-    }
 
     pub(super) fn is_truecolor(&self) -> bool {
         self.truecolor
     }
 
-    pub(super) fn muted_color(&self) -> Color {
-        self.muted.unwrap_or(self.border)
+    pub(super) fn color(self, ink: Ink) -> Color {
+        match ink {
+            Ink::Brand => self.brand,
+            Ink::BrandAlt => self.brand_alt,
+            Ink::Accent => self.accent,
+            Ink::Success => self.success,
+            Ink::Error => self.error,
+            Ink::Code => self.code,
+            Ink::Keyword => self.keyword,
+            Ink::Literal => self.literal,
+            Ink::Primary => self.text,
+            Ink::Decoration => self.border,
+            Ink::Secondary => self.muted,
+        }
+    }
+
+    pub(super) fn background(self, surface: Surface) -> Color {
+        match surface {
+            Surface::Base => Color::Reset,
+            Surface::Panel => self.surface,
+            Surface::Selected => self.surface_hi,
+            Surface::Prompt => self.band,
+            Surface::Added => self.added,
+            Surface::Removed => self.removed,
+        }
+    }
+
+    pub(super) fn style(self, ink: Ink) -> Style {
+        Style::new().fg(self.color(ink))
+    }
+
+    pub(super) fn on(self, ink: Ink, surface: Surface) -> Style {
+        self.style(ink).bg(self.background(surface))
+    }
+
+    pub(super) fn selection(self) -> Style {
+        if self.is_truecolor() {
+            Style::new().bg(self.background(Surface::Selected))
+        } else {
+            self.style(Ink::Primary).reversed()
+        }
     }
 
     pub(super) fn prism(&self, step: usize) -> Color {
@@ -138,7 +193,7 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::DARK
+        Self::ANSI
     }
 }
 
@@ -202,9 +257,9 @@ pub(super) fn hint_spans(
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let base = bg.map_or_else(Style::new, |color| Style::new().bg(color));
-    let sep_style = base.fg(theme.border);
-    let key_style = base.fg(theme.text);
-    let desc_style = base.fg(theme.muted_color());
+    let sep_style = base.fg(theme.color(Ink::Decoration));
+    let key_style = base.fg(theme.color(Ink::Primary));
+    let desc_style = base.fg(theme.color(Ink::Secondary));
     for (index, item) in items.into_iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(" · ", sep_style));
@@ -227,6 +282,19 @@ struct Palette {
 }
 
 const READABLE: f64 = 4.5;
+const TEXT_TARGET: f64 = 5.5;
+const SECONDARY_TARGET: f64 = 7.0;
+
+fn toward_readable(from: Rgb, to: Rgb, surfaces: &[Rgb], target: f64) -> Rgb {
+    (0..=100)
+        .map(|step| mix_rgb(from, to, step))
+        .find(|&color| {
+            surfaces
+                .iter()
+                .all(|&surface| contrast(color, surface) >= target)
+        })
+        .unwrap_or(to)
+}
 
 fn contrast(a: Rgb, b: Rgb) -> f64 {
     let luminance = |(r, g, b): Rgb| {
@@ -251,32 +319,20 @@ impl Palette {
         };
         let luma = 299 * u32::from(bg.0) + 587 * u32::from(bg.1) + 114 * u32::from(bg.2);
         let light = luma >= 128 * 1000;
-        let fg = self
-            .foreground
-            .unwrap_or(if light { (32, 30, 28) } else { (228, 224, 218) });
-        let pick = |slot: usize, fallback: Rgb| -> Rgb {
-            let Some(normal) = self.slots[slot] else {
-                return fallback;
-            };
-            let candidate = if contrast(normal, bg) >= READABLE {
-                normal
-            } else if let Some(bright) = self.slots[slot + 8]
-                && contrast(bright, bg) >= READABLE
-            {
-                bright
-            } else {
-                (1..=6)
-                    .map(|step| mix_rgb(normal, fg, step * 10))
-                    .find(|&candidate| contrast(candidate, bg) >= READABLE)
-                    .unwrap_or(fallback)
-            };
-            let softened = mix_rgb(candidate, fg, 14);
-            if contrast(softened, bg) >= READABLE {
-                softened
-            } else {
-                candidate
-            }
+        let preferred =
+            self.foreground
+                .unwrap_or(if light { (32, 30, 28) } else { (228, 224, 218) });
+        let ends = [(0, 0, 0), (255, 255, 255)];
+        let strongest = ends
+            .into_iter()
+            .max_by(|&a, &b| contrast(a, bg).total_cmp(&contrast(b, bg)))
+            .expect("black and white are available");
+        let target = if contrast(strongest, bg) >= TEXT_TARGET {
+            TEXT_TARGET
+        } else {
+            READABLE
         };
+        let fg = toward_readable(preferred, strongest, &[bg], target);
         let (d_brand, d_alt, d_accent, d_success, d_error, d_code, d_keyword, d_literal) = if light
         {
             (
@@ -301,38 +357,56 @@ impl Palette {
                 (228, 192, 122),
             )
         };
-        let brand = pick(3, d_brand);
-        let brand_alt = pick(5, d_alt);
-        let accent = pick(6, d_accent);
-        let success = pick(2, d_success);
-        let error = pick(1, d_error);
-        let code = pick(6, d_code);
-        let keyword = pick(4, d_keyword);
-        let literal = pick(3, d_literal);
-        let muted = (35..=65)
-            .step_by(5)
-            .map(|pct| mix_rgb(bg, fg, pct))
-            .find(|&candidate| contrast(candidate, bg) >= READABLE)
-            .unwrap_or_else(|| mix_rgb(bg, fg, 55));
-        let lift = if light { 5 } else { 6 };
-        let hi_lift = if light { 10 } else { 12 };
+        let base_pick = |slot: usize, fallback: Rgb| {
+            self.slots[slot]
+                .filter(|&color| contrast(color, bg) >= READABLE)
+                .or_else(|| self.slots[slot + 8].filter(|&color| contrast(color, bg) >= READABLE))
+                .or(self.slots[slot])
+                .unwrap_or(fallback)
+        };
+        let wash = |color, amount| {
+            let candidate = mix_rgb(bg, color, amount);
+            toward_readable(candidate, bg, &[strongest], target)
+        };
+        let panel = wash(fg, if light { 5 } else { 6 });
+        let selected = wash(fg, if light { 10 } else { 12 });
+        let band = toward_readable(
+            mix_rgb(panel, base_pick(3, d_brand), 7),
+            bg,
+            &[strongest],
+            target,
+        );
+        let added = wash(base_pick(2, d_success), 14);
+        let removed = wash(base_pick(1, d_error), 15);
+        let surfaces = [bg, panel, selected, band, added, removed];
+        let primary = toward_readable(fg, strongest, &surfaces, target);
+        let pick = |slot, fallback| {
+            let color = mix_rgb(base_pick(slot, fallback), primary, 14);
+            toward_readable(color, primary, &surfaces, READABLE)
+        };
+        let muted = toward_readable(
+            mix_rgb(bg, primary, 35),
+            primary,
+            &surfaces,
+            SECONDARY_TARGET,
+        );
         Theme {
-            brand: rgb(brand),
-            brand_alt: rgb(brand_alt),
-            accent: rgb(accent),
-            success: rgb(success),
-            error: rgb(error),
-            code: rgb(code),
-            keyword: rgb(keyword),
-            literal: rgb(literal),
-            text: rgb(fg),
+            brand: rgb(pick(3, d_brand)),
+            brand_alt: rgb(pick(5, d_alt)),
+            accent: rgb(pick(6, d_accent)),
+            success: rgb(pick(2, d_success)),
+            error: rgb(pick(1, d_error)),
+            code: rgb(pick(6, d_code)),
+            keyword: rgb(pick(4, d_keyword)),
+            literal: rgb(pick(3, d_literal)),
+            text: rgb(primary),
             border: rgb(mix_rgb(bg, fg, 18)),
-            surface: rgb(mix_rgb(bg, fg, lift)),
-            surface_hi: rgb(mix_rgb(bg, fg, hi_lift)),
-            band: Some(rgb(mix_rgb(mix_rgb(bg, fg, lift), brand, 7))),
-            muted: Some(rgb(muted)),
-            added: Some(rgb(mix_rgb(bg, success, 14))),
-            removed: Some(rgb(mix_rgb(bg, error, 15))),
+            surface: rgb(panel),
+            surface_hi: rgb(selected),
+            band: rgb(band),
+            muted: rgb(muted),
+            added: rgb(added),
+            removed: rgb(removed),
             truecolor: true,
         }
     }

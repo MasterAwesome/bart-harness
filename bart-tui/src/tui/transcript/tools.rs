@@ -1,11 +1,12 @@
 use super::{Call, DisplayDiff, Finished, RenderRow, muted};
+use crate::tui::palette::{Ink, Surface};
 use crate::tui::text::{self, Clean};
 use crate::{
     tool::Status,
     tui::{text::clip_end, theme},
 };
 use ratatui::{
-    style::{Color, Style, Stylize},
+    style::{Color, Style},
     text::{Line, Span},
 };
 use std::time::Duration;
@@ -69,12 +70,12 @@ fn live_activities(
 
 fn helper_color(name: &str, t: crate::tui::palette::Theme) -> Color {
     match name {
-        "run" | "bg_run" => t.literal,
-        "read" => t.accent,
-        "edit" | "write" => t.brand_alt,
-        "mcp" => t.brand,
-        "web_search" => t.success,
-        _ => t.code,
+        "run" | "bg_run" => t.color(Ink::Literal),
+        "read" => t.color(Ink::Accent),
+        "edit" | "write" => t.color(Ink::BrandAlt),
+        "mcp" => t.color(Ink::Brand),
+        "web_search" => t.color(Ink::Success),
+        _ => t.color(Ink::Code),
     }
 }
 
@@ -103,8 +104,8 @@ pub(super) fn tools(
                 elapsed,
             }) => {
                 let (glyph, color) = match status {
-                    Status::Succeeded => ("✓", t.success),
-                    Status::Failed => ("✗", t.error),
+                    Status::Succeeded => ("✓", t.color(Ink::Success)),
+                    Status::Failed => ("✗", t.color(Ink::Error)),
                 };
                 (glyph, color, summary(output, &call.jobs), *elapsed)
             }
@@ -122,15 +123,15 @@ pub(super) fn tools(
         let gap = width
             .saturating_sub(left_w + text::width(&right) + 1)
             .max(2);
-        let quiet = muted(Style::new().italic());
+        let quiet = t.style(Ink::Secondary);
         let name_style = if name.is_empty() {
-            quiet.bold()
+            t.style(Ink::Primary).bold()
         } else {
             Style::new().fg(helper_color(name, t)).bold()
         };
         let mut spans = Vec::with_capacity(8);
         if nested {
-            spans.push(Span::styled("  ↳ ", Style::new().fg(t.border)));
+            spans.push(Span::styled("  ↳ ", t.style(Ink::Decoration)));
         }
         spans.extend([
             Span::styled(glyph, Style::new().fg(color).bold()),
@@ -141,7 +142,7 @@ pub(super) fn tools(
         spans.extend([
             Span::raw(" ".repeat(gap)),
             Span::styled(summary, quiet),
-            Span::styled(duration, Style::new().fg(t.muted_color())),
+            Span::styled(duration, t.style(Ink::Secondary)),
         ]);
         lines.push(row(Line::from(spans)));
         if call.result.is_none()
@@ -158,7 +159,7 @@ pub(super) fn tools(
                 lines.push(row(Line::from(crate::tui::links::clipped(
                     &text,
                     clip_end(&text, width),
-                    Style::new().fg(t.accent).italic(),
+                    t.style(Ink::Accent).italic(),
                 ))));
             }
             if running.len() > RUNNING_SHOWN {
@@ -186,7 +187,7 @@ pub(super) fn diff_rows(diffs: &[DisplayDiff], prefix: &str) -> Vec<Line<'static
     let rows = diffs.iter().flat_map(|diff| {
         std::iter::once((
             crate::tui::links::style(
-                Style::new().fg(t.accent).bold(),
+                t.style(Ink::Accent).bold(),
                 crate::tui::links::file(std::path::Path::new(&*diff.path)),
             ),
             &*diff.path,
@@ -201,20 +202,30 @@ pub(super) fn diff_rows(diffs: &[DisplayDiff], prefix: &str) -> Vec<Line<'static
     for (style, text, bar) in rows {
         if lines.len() == MAX_DIFF_ROWS || text.len() > MAX_DIFF_LINE_BYTES {
             lines.push(Line::from(vec![
-                Span::raw(prefix.to_owned()).dim(),
+                Span::raw(prefix.to_owned()),
                 Span::styled("… Diff preview shortened · Ctrl+O for details", quiet),
             ]));
             break;
         }
         let gutter = match text.as_bytes().first() {
-            Some(b'+') if bar => Span::styled("┃ ", Style::new().fg(t.success).bg(Color::Reset)),
-            Some(b'-') if bar => Span::styled("┃ ", Style::new().fg(t.error).bg(Color::Reset)),
-            _ => Span::styled("│ ", Style::new().fg(t.border).bg(Color::Reset)),
+            Some(b'+') if bar => {
+                Span::styled("┃ ", t.style(Ink::Success).bg(t.background(Surface::Base)))
+            }
+            Some(b'-') if bar => {
+                Span::styled("┃ ", t.style(Ink::Error).bg(t.background(Surface::Base)))
+            }
+            _ => Span::styled(
+                "│ ",
+                t.style(Ink::Decoration).bg(t.background(Surface::Base)),
+            ),
         };
         let lead = prefix.strip_suffix("  ").unwrap_or(prefix);
         lines.push(
             Line::from(vec![
-                Span::styled(lead.to_owned(), Style::new().bg(Color::Reset)),
+                Span::styled(
+                    lead.to_owned(),
+                    Style::new().bg(t.background(Surface::Base)),
+                ),
                 gutter,
                 Span::styled(text.to_owned(), style),
             ])
@@ -229,17 +240,11 @@ pub(super) fn diff_rows(diffs: &[DisplayDiff], prefix: &str) -> Vec<Line<'static
 
 pub(super) fn diff_style(line: &str) -> (Style, bool) {
     let t = theme();
-    let bar = |wash: Option<Color>, text: Color| {
-        wash.map_or_else(
-            || Style::new().fg(text),
-            |wash| Style::new().fg(text).bg(wash),
-        )
-    };
     match line.as_bytes().first() {
-        Some(b'-') => (bar(t.removed, t.error), true),
-        Some(b'+') => (bar(t.added, t.success), true),
-        Some(b'@') => (Style::new().fg(t.accent).italic(), false),
+        Some(b'-') => (t.on(Ink::Error, Surface::Removed), true),
+        Some(b'+') => (t.on(Ink::Success, Surface::Added), true),
+        Some(b'@') => (t.style(Ink::Accent).italic(), false),
         Some(b'\\') => (muted(Style::new()), false),
-        _ => (Style::new().fg(t.text), false),
+        _ => (t.style(Ink::Primary), false),
     }
 }

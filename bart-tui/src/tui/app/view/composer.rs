@@ -1,3 +1,4 @@
+use crate::tui::palette::Ink;
 use crate::tui::{composer::Composer, selection, theme};
 use ratatui::{
     Frame,
@@ -29,12 +30,16 @@ pub(super) fn draw_composer(
 ) {
     let t = theme();
     let accent = match mode {
-        ComposerMode::Prompt => t.brand,
-        ComposerMode::Busy => t.accent,
-        ComposerMode::Command => t.literal,
-        ComposerMode::Mention => t.success,
+        ComposerMode::Prompt => t.color(Ink::Brand),
+        ComposerMode::Busy => t.color(Ink::Accent),
+        ComposerMode::Command => t.color(Ink::Literal),
+        ComposerMode::Mention => t.color(Ink::Success),
     };
-    let border_color = if focused { accent } else { t.border };
+    let border_color = if focused {
+        accent
+    } else {
+        t.color(Ink::Decoration)
+    };
 
     let selected = draft.selected_range();
     let room = usize::from(composer.width.saturating_sub(lead + 1)).max(1);
@@ -51,7 +56,7 @@ pub(super) fn draw_composer(
                 let prompt_style = if focused {
                     Style::new().fg(accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::new().fg(t.muted_color())
+                    t.style(Ink::Secondary)
                 };
                 vec![Span::styled("❯ ", prompt_style)]
             } else {
@@ -65,11 +70,9 @@ pub(super) fn draw_composer(
             if focused {
                 spans.extend(line.spans);
             } else {
-                spans.extend(
-                    line.spans
-                        .into_iter()
-                        .map(|span| Span::styled(span.content, span.style.fg(t.muted_color()))),
-                );
+                spans.extend(line.spans.into_iter().map(|span| {
+                    Span::styled(span.content, span.style.fg(t.color(Ink::Secondary)))
+                }));
             }
             Line::from(spans)
         })
@@ -96,7 +99,7 @@ pub(super) fn draw_composer(
         if max_name >= 3 {
             let name = crate::tui::text::clip_end(name, max_name);
             let title = Line::from(vec![
-                Span::styled(format!(" {name} "), Style::new().fg(t.muted_color())),
+                Span::styled(format!(" {name} "), t.style(Ink::Secondary)),
                 Span::styled("─", Style::new().fg(border_color)),
             ]);
             let area = Rect {

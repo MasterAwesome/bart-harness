@@ -7,6 +7,7 @@ use super::{
     transcript::{Detail, DetailSequence, Highlight},
     widgets::confirm::FrameStamp,
 };
+use crate::tui::palette::Ink;
 use crate::{
     detail_excerpt::{self, CODE_BYTES as MAX_CODE_BYTES, OUTPUT_BYTES as MAX_OUTPUT_BYTES},
     tool::{Live, LiveState, Snapshot},
@@ -481,7 +482,12 @@ impl Viewer {
             ));
             let mut code_lines: Vec<_> = content
                 .review
-                .map(|review| Line::styled(review.to_owned(), Style::new().dim().italic()))
+                .map(|review| {
+                    Line::styled(
+                        review.to_owned(),
+                        crate::tui::theme().style(Ink::Secondary).italic(),
+                    )
+                })
                 .into_iter()
                 .chain(super::highlight::python(&super::highlight::statements(
                     code,
@@ -611,28 +617,28 @@ impl Viewer {
         let t = super::theme();
         let mut heading_spans = if !state.is_empty() {
             let state_color = match content.state {
-                Some(LiveState::Running) => t.accent,
-                Some(LiveState::Finished) => t.success,
-                Some(LiveState::Failed | LiveState::Interrupted) => t.error,
-                None => t.muted_color(),
+                Some(LiveState::Running) => t.color(Ink::Accent),
+                Some(LiveState::Finished) => t.color(Ink::Success),
+                Some(LiveState::Failed | LiveState::Interrupted) => t.color(Ink::Error),
+                None => t.color(Ink::Secondary),
             };
             vec![
                 Span::styled(
                     format!("{}/{}", index + 1, entries.len()),
-                    Style::new().fg(t.muted_color()),
+                    t.style(Ink::Secondary),
                 ),
                 Span::styled(state, Style::new().fg(state_color).bold()),
             ]
         } else {
             vec![Span::styled(
                 format!("{}/{}", index + 1, entries.len()),
-                Style::new().fg(t.muted_color()),
+                t.style(Ink::Secondary),
             )]
         };
-        heading_spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+        heading_spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
         heading_spans.push(Span::styled(
             format!("{} ", content.title),
-            Style::new().fg(t.text),
+            t.style(Ink::Primary),
         ));
         self.heading = Line::from(heading_spans);
         self.output_heading = "OUTPUT".to_owned();
@@ -680,13 +686,13 @@ impl Viewer {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
         if self.empty {
             frame.render_widget(
-                Paragraph::new(" No details yet").style(Style::new().fg(t.muted_color()).italic()),
+                Paragraph::new(" No details yet").style(t.style(Ink::Secondary).italic()),
                 body,
             );
         } else {
             let header_area = Rect::new(0, 0, body.width, 1);
             let heading = if self.size.height < 8 {
-                Line::styled(&self.compact_title, Style::new().fg(t.text).bold())
+                Line::styled(&self.compact_title, t.style(Ink::Primary).bold())
             } else {
                 let phase = tick / 4;
                 let (from, to) = (t.prism(phase), t.prism(phase + 9));
@@ -726,8 +732,7 @@ impl Viewer {
             }
             if self.waiting {
                 frame.render_widget(
-                    Paragraph::new("[no output yet]")
-                        .style(Style::new().fg(t.muted_color()).italic()),
+                    Paragraph::new("[no output yet]").style(t.style(Ink::Secondary).italic()),
                     self.output.area,
                 );
             }
@@ -735,7 +740,7 @@ impl Viewer {
         let hint = if let Some(note) = status.text() {
             Line::styled(
                 text::clip_end(&note.replace(['\n', '\r'], " "), usize::from(bar.width)),
-                Style::new().fg(t.accent),
+                t.style(Ink::Accent),
             )
         } else if let Some(prompt) = self.search.prompt_line(bar.width, "Enter search output") {
             prompt
@@ -810,12 +815,9 @@ fn pane_heading(name: &str, pane: &Pane, focused: bool) -> Line<'static> {
     );
     let t = super::theme();
     let (label, rule) = if focused {
-        (Style::new().fg(t.text).bold(), Style::new().fg(brand()))
+        (t.style(Ink::Primary).bold(), Style::new().fg(brand()))
     } else {
-        (
-            Style::new().fg(t.muted_color()).bold(),
-            Style::new().fg(t.border),
-        )
+        (t.style(Ink::Secondary).bold(), t.style(Ink::Decoration))
     };
     let rest = usize::from(pane.label.width).saturating_sub(text::width(&text) + 4);
     Line::from(vec![

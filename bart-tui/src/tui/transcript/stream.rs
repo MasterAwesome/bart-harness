@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::palette::Ink;
 use crate::{
     agent::Session,
     history::{Content, Entry, Message},
@@ -143,7 +144,10 @@ impl Transcript {
             .render(
                 &Kind::Notice,
                 vec![RenderRow::detail(
-                    Line::styled("  Context compacted · Ctrl+O summary", Style::new().dim()),
+                    Line::styled(
+                        "  Context compacted · Ctrl+O summary",
+                        crate::tui::theme().style(Ink::Secondary),
+                    ),
                     detail,
                 )]
                 .into(),

@@ -1,5 +1,5 @@
 use super::{Change, Preferences, Row, row};
-use ratatui::style::Style;
+use crate::tui::palette::Ink;
 
 pub(super) struct Toggle {
     name: &'static str,
@@ -19,7 +19,7 @@ impl Toggle {
     pub(super) fn row(&self) -> Row {
         let mut r = row(self.name, if self.enabled { "[x]" } else { "[ ]" }, true);
         if self.enabled {
-            r.note_style = Style::new().fg(crate::tui::theme().accent).bold();
+            r.note_style = crate::tui::theme().style(Ink::Accent).bold();
         }
         r
     }

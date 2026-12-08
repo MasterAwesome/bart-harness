@@ -1,3 +1,4 @@
+use crate::tui::palette::{Ink, Surface as PaletteSurface};
 use crate::tui::palette::{gradient_spans, hint_spans};
 use crate::tui::text::clip_end;
 use crate::tui::text::{Item, fit, width as text_width};
@@ -52,11 +53,11 @@ fn interpreter_dialog(
     let panel = area.centered(Constraint::Max(66), Constraint::Length(8));
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(t.brand))
-        .style(Style::new().bg(t.surface))
+        .border_style(t.style(Ink::Brand))
+        .style(Style::new().bg(t.background(PaletteSurface::Panel)))
         .title(Span::styled(
             " ▚▞ Custom Python interpreter ",
-            Style::new().fg(t.brand).bold(),
+            t.style(Ink::Brand).bold(),
         ))
         .padding(Padding::horizontal(1));
     let body = block.inner(panel);
@@ -75,7 +76,7 @@ fn interpreter_dialog(
         } else {
             "Absolute path to a Python 3.10+ executable"
         })
-        .style(Style::new().fg(t.muted_color()).bg(t.surface)),
+        .style(t.on(Ink::Secondary, PaletteSurface::Panel)),
         label,
     );
     let input = crate::tui::text::clip_start(
@@ -84,41 +85,45 @@ fn interpreter_dialog(
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("❯ ", Style::new().fg(t.accent).bg(t.surface_hi).bold()),
-            Span::styled(input, Style::new().fg(t.text).bg(t.surface_hi).bold()),
+            Span::styled("❯ ", t.on(Ink::Accent, PaletteSurface::Selected).bold()),
+            Span::styled(input, t.on(Ink::Primary, PaletteSurface::Selected).bold()),
         ]))
-        .style(Style::new().bg(t.surface_hi)),
+        .style(Style::new().bg(t.background(PaletteSurface::Selected))),
         field,
     );
     if let Some((text, color)) = feedback {
         let prefix = if error { "Error: " } else { "" };
         frame.render_widget(
             Paragraph::new(format!("{prefix}{text}"))
-                .style(Style::new().fg(color).bg(t.surface))
+                .style(
+                    Style::new()
+                        .fg(color)
+                        .bg(t.background(PaletteSurface::Panel)),
+                )
                 .wrap(Wrap { trim: true }),
             message,
         );
     } else if path.is_empty() {
         frame.render_widget(
             Paragraph::new("Example: /usr/bin/python3")
-                .style(Style::new().fg(t.muted_color()).bg(t.surface).italic()),
+                .style(t.on(Ink::Secondary, PaletteSurface::Panel).italic()),
             message,
         );
     }
     let footer = if pending {
         Line::from(Span::styled(
             "Checking interpreter…",
-            Style::new().fg(t.accent).bg(t.surface).italic(),
+            t.on(Ink::Accent, PaletteSurface::Panel).italic(),
         ))
     } else {
         Line::from(hint_spans(
             ["Enter save".into(), "Esc cancel".into()],
             t,
-            Some(t.surface),
+            Some(t.background(PaletteSurface::Panel)),
         ))
     };
     frame.render_widget(
-        Paragraph::new(footer).style(Style::new().bg(t.surface)),
+        Paragraph::new(footer).style(Style::new().bg(t.background(PaletteSurface::Panel))),
         actions,
     );
 }
@@ -167,9 +172,9 @@ impl App {
             (
                 text,
                 match self.status.kind() {
-                    super::StatusKind::Info => t.accent,
-                    super::StatusKind::Warning => t.literal,
-                    super::StatusKind::Error => t.error,
+                    super::StatusKind::Info => t.color(Ink::Accent),
+                    super::StatusKind::Warning => t.color(Ink::Literal),
+                    super::StatusKind::Error => t.color(Ink::Error),
                 },
             )
         });
@@ -198,11 +203,11 @@ impl App {
                     let panel = area.centered(Constraint::Max(62), Constraint::Length(8));
                     let block = Block::bordered()
                         .border_type(BorderType::Rounded)
-                        .border_style(Style::new().fg(t.literal))
-                        .style(Style::new().bg(t.surface))
+                        .border_style(t.style(Ink::Literal))
+                        .style(Style::new().bg(t.background(PaletteSurface::Panel)))
                         .title(Span::styled(
                             " Restart required ",
-                            Style::new().fg(t.literal).bold(),
+                            t.style(Ink::Literal).bold(),
                         ));
                     let inner = block.inner(panel);
                     frame.render_widget(Clear, panel);
@@ -361,9 +366,9 @@ impl App {
         let t = theme();
         self.status.text().map(|text| {
             let (glyph, color) = match self.status.kind() {
-                super::StatusKind::Info => ("◆ ", t.accent),
-                super::StatusKind::Warning => ("▲ ", t.literal),
-                super::StatusKind::Error => ("✗ ", t.error),
+                super::StatusKind::Info => ("◆ ", t.color(Ink::Accent)),
+                super::StatusKind::Warning => ("▲ ", t.color(Ink::Literal)),
+                super::StatusKind::Error => ("✗ ", t.color(Ink::Error)),
             };
             let body = clip_end(text, usize::from(width).saturating_sub(3));
             let mut spans = vec![
@@ -458,18 +463,15 @@ impl App {
         let version = concat!(" ", env!("CARGO_PKG_VERSION"));
         let mut left_len: usize = left.iter().map(Span::width).sum();
         if left_len + version.len() + 2 + right_width <= width {
-            left.push(Span::styled(version, Style::new().fg(t.muted_color())));
+            left.push(Span::styled(version, t.style(Ink::Secondary)));
             left_len += version.len();
         }
         let dir = &*self.shared.directory;
         if !dir.is_empty() {
             let dir_badge_len = 3 + text_width(dir);
             if left_len + dir_badge_len + 2 + right_width <= width {
-                left.push(Span::styled(" · ", Style::new().fg(t.border)));
-                left.push(Span::styled(
-                    dir.to_owned(),
-                    Style::new().fg(t.muted_color()),
-                ));
+                left.push(Span::styled(" · ", t.style(Ink::Decoration)));
+                left.push(Span::styled(dir.to_owned(), t.style(Ink::Secondary)));
             }
         }
         let left = Line::from(left);
@@ -500,7 +502,7 @@ impl App {
             } else {
                 Line::from(Span::styled(
                     clip_end(&model, usize::from(right_area.width)),
-                    Style::new().fg(t.muted_color()),
+                    t.style(Ink::Secondary),
                 ))
             };
             frame.render_widget(Paragraph::new(right_line).right_aligned(), right_area);
@@ -515,7 +517,7 @@ impl App {
             frame.render_widget(
                 Paragraph::new(Line::styled(
                     "─".repeat(usize::from(rule_area.width)),
-                    Style::new().fg(t.border),
+                    t.style(Ink::Decoration),
                 )),
                 rule_area,
             );
@@ -561,7 +563,14 @@ impl App {
         let height = u16::try_from(art.len()).unwrap_or(u16::MAX);
         let lines = art
             .iter()
-            .map(|row| Line::from(gradient_spans(row, t.brand, t.brand_alt, Style::new())))
+            .map(|row| {
+                Line::from(gradient_spans(
+                    row,
+                    t.color(Ink::Brand),
+                    t.color(Ink::BrandAlt),
+                    Style::new(),
+                ))
+            })
             .collect::<Vec<_>>();
         frame.render_widget(
             Paragraph::new(lines),
@@ -681,7 +690,7 @@ impl App {
         let marker_color = if self.turn.is_some() {
             t.prism(self.animation().tick)
         } else {
-            t.success
+            t.color(Ink::Success)
         };
         Line::from(
             text.split(" · ")
@@ -689,34 +698,28 @@ impl App {
                 .flat_map(|(i, part)| {
                     let mut spans = Vec::new();
                     if i > 0 {
-                        spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+                        spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
                     }
                     if !marker.is_empty()
                         && let Some(rest) = part.strip_prefix(marker)
                     {
                         spans.push(Span::styled(marker, Style::new().fg(marker_color)));
                         let text_style = if self.turn.is_some() {
-                            Style::new().fg(t.text).bold()
+                            t.style(Ink::Primary).bold()
                         } else {
-                            Style::new().fg(t.muted_color())
+                            t.style(Ink::Primary)
                         };
                         spans.push(Span::styled(rest.to_owned(), text_style));
                     } else if part.contains("REC") || part == "!" {
-                        spans.push(Span::styled(
-                            part.to_owned(),
-                            Style::new().fg(t.error).bold(),
-                        ));
+                        spans.push(Span::styled(part.to_owned(), t.style(Ink::Error).bold()));
                     } else if part == "history" {
-                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.literal)));
+                        spans.push(Span::styled(part.to_owned(), t.style(Ink::Literal)));
                     } else if part.ends_with("job") || part.ends_with("jobs") {
-                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.accent)));
+                        spans.push(Span::styled(part.to_owned(), t.style(Ink::Accent)));
                     } else if part.contains("pend") {
-                        spans.push(Span::styled(part.to_owned(), Style::new().fg(t.brand_alt)));
+                        spans.push(Span::styled(part.to_owned(), t.style(Ink::BrandAlt)));
                     } else {
-                        spans.push(Span::styled(
-                            part.to_owned(),
-                            Style::new().fg(t.muted_color()),
-                        ));
+                        spans.push(Span::styled(part.to_owned(), t.style(Ink::Secondary)));
                     }
                     spans
                 })
@@ -786,24 +789,18 @@ impl App {
         let danger = self.turn.is_some();
         for (i, item) in fitted.split(" · ").enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+                spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
             }
             if let Some((key, desc)) = item.split_once(' ') {
                 let key_style = if danger && key == "Esc" {
-                    Style::new().fg(t.error).bold()
+                    t.style(Ink::Error).bold()
                 } else {
-                    Style::new().fg(t.text)
+                    t.style(Ink::Primary)
                 };
                 spans.push(Span::styled(key.to_owned(), key_style));
-                spans.push(Span::styled(
-                    format!(" {desc}"),
-                    Style::new().fg(t.muted_color()),
-                ));
+                spans.push(Span::styled(format!(" {desc}"), t.style(Ink::Secondary)));
             } else {
-                spans.push(Span::styled(
-                    item.to_owned(),
-                    Style::new().fg(t.muted_color()),
-                ));
+                spans.push(Span::styled(item.to_owned(), t.style(Ink::Secondary)));
             }
         }
         Line::from(spans)
@@ -826,12 +823,12 @@ impl App {
             .drafts
             .steers
             .iter()
-            .map(|pending| (" ↳ steer ", t.brand_alt, &pending.display))
+            .map(|pending| (" ↳ steer ", t.color(Ink::BrandAlt), &pending.display))
             .chain(
                 self.drafts
                     .queued
                     .iter()
-                    .map(|pending| (" ⋯ queue ", t.accent, &pending.display)),
+                    .map(|pending| (" ⋯ queue ", t.color(Ink::Accent), &pending.display)),
             )
             .take(shown)
             .map(|(badge, color, text)| {
@@ -839,7 +836,13 @@ impl App {
                 let prefix: String = text.chars().take(usize::from(width)).collect();
                 let more = prefix.len() < text.len();
                 Line::from(vec![
-                    Span::styled(badge, Style::new().fg(color).bg(t.surface_hi).bold()),
+                    Span::styled(
+                        badge,
+                        Style::new()
+                            .fg(color)
+                            .bg(t.background(PaletteSurface::Selected))
+                            .bold(),
+                    ),
                     Span::raw(" "),
                     Span::styled(
                         clip_end(
@@ -850,7 +853,7 @@ impl App {
                             ),
                             usize::from(width).saturating_sub(badge_w + 1),
                         ),
-                        Style::new().fg(t.text),
+                        t.style(Ink::Primary),
                     ),
                 ])
             })
@@ -861,7 +864,7 @@ impl App {
                     &format!("  +{} more pending messages", count - shown),
                     usize::from(width),
                 ),
-                Style::new().fg(t.muted_color()).italic(),
+                t.style(Ink::Secondary).italic(),
             )));
         }
         lines
@@ -905,6 +908,7 @@ impl App {
             && !in_history
             && self.turn.is_none()
             && self.surface.is_none()
+            && self.drafts.composer.text().is_empty()
             && !find_mode
         {
             self.draw_welcome(frame, conversation);
@@ -937,11 +941,11 @@ impl App {
         let rule_rest = usize::from(header_area.width).saturating_sub(title_w + 4);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("─ ", Style::new().fg(t.border)),
-                Span::styled(popup_title, Style::new().fg(t.brand).bold()),
+                Span::styled("─ ", t.style(Ink::Decoration)),
+                Span::styled(popup_title, t.style(Ink::Brand).bold()),
                 Span::styled(
                     format!(" {}", "─".repeat(rule_rest)),
-                    Style::new().fg(t.border),
+                    t.style(Ink::Decoration),
                 ),
             ])),
             header_area,
@@ -955,23 +959,17 @@ impl App {
             .take(usize::from(inner.height))
             .map(|(index, mut row)| {
                 let active = index == selected;
-                let row_style = if active {
-                    if t.surface_hi == Color::Reset {
-                        Style::new().reversed()
-                    } else {
-                        Style::new().bg(t.surface_hi)
-                    }
-                } else {
-                    Style::new()
-                };
+                let row_style = if active { t.selection() } else { Style::new() };
                 let marker = if active {
-                    Span::styled(" ❯ ", row_style.fg(t.brand).bold())
+                    Span::styled(" ❯ ", row_style.fg(t.color(Ink::Brand)).bold())
                 } else {
                     Span::styled("   ", row_style)
                 };
                 for (col, span) in row.iter_mut().enumerate() {
                     span.style = span.style.patch(if active && col == 0 {
-                        row_style.fg(t.brand).bold()
+                        row_style.fg(t.color(Ink::Brand)).bold()
+                    } else if active && popup_title == "commands" {
+                        row_style.fg(t.color(Ink::Primary))
                     } else {
                         row_style
                     });
@@ -1002,7 +1000,7 @@ impl App {
                     .into_iter()
                     .map(|found| {
                         let style = crate::tui::links::style(
-                            Style::new().fg(t.text),
+                            t.style(Ink::Primary),
                             crate::tui::links::file(&self.shared.opener.cwd.join(&found.path)),
                         );
                         found
@@ -1012,7 +1010,7 @@ impl App {
                             .map(|(at, c)| {
                                 let span = Span::styled(c.to_string(), style);
                                 if found.matched.contains(&at) {
-                                    span.fg(t.accent).bold()
+                                    span.fg(t.color(Ink::Accent)).bold()
                                 } else {
                                     span
                                 }
@@ -1055,12 +1053,10 @@ impl App {
                         .saturating_sub(label_width)
                         .max(1)
                         .min(width.saturating_sub(label_width));
-                    let name = Span::styled(
-                        format!("{label}{}", " ".repeat(gap)),
-                        Style::new().fg(t.text),
-                    );
+                    let name =
+                        Span::styled(format!("{label}{}", " ".repeat(gap)), t.style(Ink::Primary));
                     let about = clip_end(about, width.saturating_sub(name.width()));
-                    vec![name, Span::styled(about, Style::new().fg(t.muted_color()))]
+                    vec![name, Span::styled(about, t.style(Ink::Secondary))]
                 })
                 .collect(),
             context,
@@ -1074,17 +1070,17 @@ impl App {
             let Some(budget) = accounting.context_budget else {
                 return Span::styled(
                     format!("~{}", compact_tokens(accounting.context_tokens)),
-                    Style::new().fg(t.text),
+                    t.style(Ink::Primary),
                 );
             };
             let used = u128::from(accounting.context_tokens) * 100;
             let threshold = u128::from(budget.compaction_threshold());
             let color = if used >= threshold * 95 {
-                t.error
+                t.color(Ink::Error)
             } else if used >= threshold * 80 {
-                t.literal
+                t.color(Ink::Literal)
             } else {
-                t.success
+                t.color(Ink::Success)
             };
             let style = if used >= threshold * 80 {
                 Style::new().fg(color).bold()
@@ -1108,12 +1104,12 @@ impl App {
             .usage
             .cost
             .filter(|cost| cost.usd().is_finite() && cost.usd() >= 0.0)
-            .map(|cost| Span::styled(format_cost(cost), Style::new().fg(t.literal)));
+            .map(|cost| Span::styled(format_cost(cost), t.style(Ink::Literal)));
         let confinement_label = self.info.confinement.label();
         let confinement_style = if confinement_label.starts_with("sandbox on") {
-            Style::new().fg(t.success).bold()
+            t.style(Ink::Success).bold()
         } else {
-            Style::new().fg(t.muted_color()).bold()
+            t.style(Ink::Primary).bold()
         };
         [
             Some(Span::styled(confinement_label, confinement_style)),
@@ -1130,13 +1126,13 @@ impl App {
             let percent = (cached * 100).checked_div(u128::from(last.input_tokens))?;
             Some(Span::styled(
                 format!("{percent}% cached"),
-                Style::new().fg(t.success),
+                t.style(Ink::Success),
             ))
         });
         let output = usage.output_tokens.map(|tokens| {
             Span::styled(
                 format!("{} out", compact_tokens(tokens)),
-                Style::new().fg(t.muted_color()),
+                t.style(Ink::Secondary),
             )
         });
         let limits = self
@@ -1155,11 +1151,11 @@ impl App {
                     None => "limit".to_owned(),
                 };
                 let color = if window.used_percent >= 90.0 {
-                    t.error
+                    t.color(Ink::Error)
                 } else if window.used_percent >= 70.0 {
-                    t.literal
+                    t.color(Ink::Literal)
                 } else {
-                    t.muted_color()
+                    t.color(Ink::Secondary)
                 };
                 Span::styled(
                     format!("{span} {:.0}% used", window.used_percent),
@@ -1177,19 +1173,13 @@ fn top_bar_right(
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if !model.is_empty() {
-        spans.push(Span::styled(
-            model.to_owned(),
-            Style::new().fg(t.muted_color()),
-        ));
+        spans.push(Span::styled(model.to_owned(), t.style(Ink::Primary)));
     }
     if let Some(effort) = effort {
         if !spans.is_empty() {
-            spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+            spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
         }
-        spans.push(Span::styled(
-            effort.to_owned(),
-            Style::new().fg(t.muted_color()),
-        ));
+        spans.push(Span::styled(effort.to_owned(), t.style(Ink::Secondary)));
     }
     spans.push(Span::raw(" "));
     spans
@@ -1207,7 +1197,7 @@ fn usage_line(
     room: usize,
     t: crate::tui::palette::Theme,
 ) -> Line<'static> {
-    let separator = Span::styled(STATUS_SEPARATOR, Style::new().fg(t.border));
+    let separator = Span::styled(STATUS_SEPARATOR, t.style(Ink::Decoration));
     let mut spans = Vec::new();
     let mut remaining = room;
     for item in items {

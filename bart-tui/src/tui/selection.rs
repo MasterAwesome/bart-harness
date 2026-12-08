@@ -697,7 +697,7 @@ pub(super) fn fit_prefix<'a>(
 ) -> &'a [Span<'static>] {
     const COLLAPSED: &[Span<'static>] = &[Span {
         content: std::borrow::Cow::Borrowed("…"),
-        style: Style::new().dim(),
+        style: Style::new(),
     }];
     let spare = width.saturating_sub(room);
     if prefix.iter().map(text::span_width).sum::<usize>() <= spare {

@@ -1,3 +1,4 @@
+use crate::tui::palette::Ink;
 use crate::tui::text::Clean;
 use crate::{
     agent::Settings,
@@ -60,16 +61,7 @@ type ScreenBackend = ratatui::backend::CrosstermBackend<Stdout>;
 type Screen = Terminal<ScreenBackend>;
 
 fn color_mode() -> palette::ColorMode {
-    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
-        || std::env::var_os("TERM").is_some_and(|term| term == "dumb")
-    {
-        palette::ColorMode::Mono
-    } else if std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit")
-    {
-        palette::ColorMode::TrueColor
-    } else {
-        palette::ColorMode::Ansi
-    }
+    palette::ColorMode::detect()
 }
 
 static THEME: std::sync::OnceLock<palette::Theme> = std::sync::OnceLock::new();
@@ -79,7 +71,7 @@ fn theme() -> palette::Theme {
 }
 
 fn brand() -> Color {
-    theme().brand
+    theme().color(Ink::Brand)
 }
 
 pub(crate) struct Launch {

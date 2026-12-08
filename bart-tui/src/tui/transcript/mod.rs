@@ -1,3 +1,4 @@
+use crate::tui::palette::{Ink, Surface};
 use crate::tui::status::Kind as StatusKind;
 use crate::tui::text::clip_end;
 use crate::tui::text::{self, Clean};
@@ -21,7 +22,7 @@ use std::{
 };
 
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
 };
 
@@ -239,7 +240,7 @@ impl Spacing {
                 || matches!(kind, Kind::User | Kind::Notice) && lines.is_empty();
             if self.last.is_some() && (distinct || self.blank) {
                 lines.push(RenderRow::literal(
-                    Line::default().style(Style::new().bg(Color::Reset)),
+                    Line::default().style(Style::new().bg(theme().background(Surface::Base))),
                 ));
             }
             self.blank = false;
@@ -407,7 +408,7 @@ impl Transcript {
         parts.push("Ctrl+O details".into());
         let block = self.notice(Text::from(Line::styled(
             Clean::new(&parts.join(" · ")),
-            Style::new().dim(),
+            theme().style(Ink::Secondary),
         )));
         self.append([block], None);
     }
@@ -505,7 +506,7 @@ impl Transcript {
                         nested: self.spacing.under_reasoning,
                     },
                     Text::from(Line::from(vec![
-                        Span::styled("✓ ", Style::new().fg(theme().success)),
+                        Span::styled("✓ ", theme().style(Ink::Success)),
                         Span::styled("view", quiet.bold()),
                         Span::styled(" · ", quiet),
                         Span::styled(path, quiet.patch(link)),
@@ -837,7 +838,7 @@ impl Transcript {
         if let Some(note) = note {
             done.push(self.notice(Text::from(Line::styled(
                 Clean::new(&format!("  {note}")),
-                Style::new().fg(theme().error),
+                theme().style(Ink::Error),
             ))));
         }
         done
@@ -1015,7 +1016,7 @@ fn reasoning<'a>(
     let mut emit = |title: &str, heading| {
         if !title.trim().is_empty() && (heading || matches!(*shown, ReasoningPreview::Pending)) {
             out.push(Line::from(vec![
-                Span::styled("◈ ", Style::new().fg(theme().brand)),
+                Span::styled("◈ ", theme().style(Ink::Brand)),
                 Span::styled(title.to_owned(), muted(Style::new().italic())),
             ]));
             *shown = ReasoningPreview::Shown;
@@ -1048,7 +1049,6 @@ fn reasoning<'a>(
 
 fn user(text: &str, steer: bool, pastes: &super::paste::Previews) -> RenderText {
     let parts = super::paste::display(text, pastes);
-    let marker = if steer { "↳ " } else { "› " };
     let mut body = vec![Line::default()];
     for (part, dim) in parts {
         for (index, line) in part.split('\n').enumerate() {
@@ -1070,34 +1070,26 @@ fn user(text: &str, steer: bool, pastes: &super::paste::Previews) -> RenderText 
         }
     }
     let t = theme();
-    let background = t.band;
-    let bar_color = if steer { t.brand_alt } else { t.brand };
-    let accent = Style::new().fg(bar_color).bold();
-    let style = background.map_or(Style::new().bold(), |color| {
-        Style::new().fg(t.text).bg(color)
-    });
-    let bar = Span::styled("┃ ", background.map_or(accent, |color| accent.bg(color)));
-    let mut lines = Vec::new();
-    for (index, line) in body.into_iter().enumerate() {
-        let mut row = RenderRow::literal(line.style(style));
-        let first = if index == 0 {
-            Span::styled(marker, background.map_or(accent, |color| accent.bg(color)))
-        } else {
-            Span::styled("  ", style)
-        };
-        row.prefixes(first, Span::styled("  ", style));
-        row.prefix(bar.clone());
-        lines.push(row);
-    }
+    let style = t.on(Ink::Primary, Surface::Prompt);
+    let accent = if steer { Ink::BrandAlt } else { Ink::Brand };
+    let bar = Span::styled("┃ ", t.on(accent, Surface::Prompt).bold());
+    let lines: Vec<_> = body
+        .into_iter()
+        .map(|line| {
+            let mut row = RenderRow::literal(line.style(style));
+            row.prefix(bar.clone());
+            row
+        })
+        .collect();
     lines.into()
 }
 
 fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {
     let t = theme();
     let (mark, style, status): (_, _, String) = match job.outcome {
-        JobOutcome::Exit(0) => ("✓", Style::new().fg(t.success), String::new()),
-        JobOutcome::Exit(code) => ("✗", Style::new().fg(t.error), format!("exit {code}")),
-        JobOutcome::Signal(signal) => ("✗", Style::new().fg(t.error), format!("signal {signal}")),
+        JobOutcome::Exit(0) => ("✓", t.style(Ink::Success), String::new()),
+        JobOutcome::Exit(code) => ("✗", t.style(Ink::Error), format!("exit {code}")),
+        JobOutcome::Signal(signal) => ("✗", t.style(Ink::Error), format!("signal {signal}")),
         JobOutcome::Killed => ("■", muted(Style::new()), "stopped · effects unknown".into()),
         JobOutcome::Unknown => ("?", muted(Style::new()), "status unknown".into()),
     };
@@ -1126,7 +1118,7 @@ fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {
     let quiet = muted(Style::new().italic());
     let mut spans = Vec::with_capacity(6);
     if nested {
-        spans.push(Span::styled("  ↳ ", Style::new().fg(t.border)));
+        spans.push(Span::styled("  ↳ ", t.style(Ink::Decoration)));
     }
     spans.extend([
         Span::styled(format!("{mark} "), style),
@@ -1162,8 +1154,5 @@ fn clean_job_command(raw: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(super) fn muted(style: Style) -> Style {
-    match theme().muted {
-        Some(color) => style.fg(color),
-        None => style.dim(),
-    }
+    style.fg(theme().color(Ink::Secondary))
 }

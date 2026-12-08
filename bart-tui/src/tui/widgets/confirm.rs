@@ -1,3 +1,4 @@
+use crate::tui::palette::{Ink, Surface};
 use std::cell::Cell;
 
 use crate::tui::{
@@ -131,13 +132,13 @@ impl Confirm {
     ) -> bool {
         let t = theme();
         let accent = match self.actions {
-            Actions::Approve => t.brand_alt,
-            Actions::PythonInstall => t.accent,
-            Actions::Accept(_) => t.brand,
+            Actions::Approve => t.color(Ink::BrandAlt),
+            Actions::PythonInstall => t.color(Ink::Accent),
+            Actions::Accept(_) => t.color(Ink::Brand),
         };
         let approval = !matches!(self.actions, Actions::Accept(_));
         let panel_bg = if layout.panel.is_some() {
-            Some(t.surface)
+            Some(t.background(Surface::Panel))
         } else {
             None
         };
@@ -178,7 +179,7 @@ impl Confirm {
                         "├{}┤",
                         "─".repeat(usize::from(panel.width.saturating_sub(2)))
                     ))
-                    .style(bg_style.fg(t.border)),
+                    .style(bg_style.fg(t.color(Ink::Decoration))),
                     Rect::new(panel.x, body.bottom(), panel.width, 1),
                 );
                 (
@@ -250,7 +251,7 @@ impl Confirm {
         if !layout.reviewable && body.height == 0 {
             frame.render_widget(
                 Paragraph::new(text::clip_end(RESIZE_HINT, usize::from(footer.width)))
-                    .style(bg_style.fg(t.muted_color())),
+                    .style(bg_style.fg(t.color(Ink::Secondary))),
                 Rect::new(footer.x, footer.bottom() - 1, footer.width, 1),
             );
             return false;
@@ -298,23 +299,26 @@ impl Confirm {
         let mut spans = Vec::new();
         for (i, item) in hint.split(" · ").enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" · ", bg_style.fg(t.border)));
+                spans.push(Span::styled(" · ", bg_style.fg(t.color(Ink::Decoration))));
             }
             if let Some((key, desc)) = item.split_once(' ') {
                 let key_style = if key == "a" || key == "Enter" {
-                    bg_style.fg(t.success).bold()
+                    bg_style.fg(t.color(Ink::Success)).bold()
                 } else if key.starts_with("n/") || key == "Esc" {
-                    bg_style.fg(t.error).bold()
+                    bg_style.fg(t.color(Ink::Error)).bold()
                 } else {
-                    bg_style.fg(t.text)
+                    bg_style.fg(t.color(Ink::Primary))
                 };
                 spans.push(Span::styled(key.to_owned(), key_style));
                 spans.push(Span::styled(
                     format!(" {desc}"),
-                    bg_style.fg(t.muted_color()),
+                    bg_style.fg(t.color(Ink::Secondary)),
                 ));
             } else {
-                spans.push(Span::styled(item.to_owned(), bg_style.fg(t.muted_color())));
+                spans.push(Span::styled(
+                    item.to_owned(),
+                    bg_style.fg(t.color(Ink::Secondary)),
+                ));
             }
         }
         frame.render_widget(
@@ -358,7 +362,7 @@ mod tests {
                         let reviewable = confirm.draw(
                             frame,
                             area,
-                            feedback.then_some(("status", theme().brand)),
+                            feedback.then_some(("status", theme().color(Ink::Brand))),
                             confirm.layout(area, feedback),
                         );
                         assert_eq!(reviewable, allowed);

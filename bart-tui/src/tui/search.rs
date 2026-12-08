@@ -4,6 +4,7 @@ use super::{
     status::{Kind, Status},
     text::{self, Clean, Item},
 };
+use crate::tui::palette::Ink;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Modifier, Style},
@@ -268,7 +269,7 @@ impl Search {
                 } else {
                     format!(" {hints}")
                 },
-                Style::new().dim(),
+                crate::tui::theme().style(Ink::Secondary),
             ),
         ]))
     }
@@ -316,7 +317,10 @@ impl Search {
             Style::new().fg(brand()).add_modifier(Modifier::BOLD),
         )];
         if !hints.is_empty() {
-            spans.push(Span::styled(format!("  {hints}"), Style::new().dim()));
+            spans.push(Span::styled(
+                format!("  {hints}"),
+                crate::tui::theme().style(Ink::Secondary),
+            ));
         }
         Some(Line::from(spans))
     }
@@ -341,12 +345,24 @@ pub(super) fn paint<'a>(
         None => selection::borrowed(row.line()),
     };
     match search {
-        Some(search) => highlighted(line, &search.marks(row)),
+        Some(search) => {
+            let current = search
+                .target()
+                .filter(|_| search.active())
+                .map_or_else(Vec::new, |hit| {
+                    selection::marks(row, &[hit], search.lower.len())
+                });
+            highlighted(line, &search.marks(row), &current)
+        }
         None => line,
     }
 }
 
-fn highlighted<'a>(mut line: Line<'a>, ranges: &[Range<usize>]) -> Line<'a> {
+fn highlighted<'a>(
+    mut line: Line<'a>,
+    ranges: &[Range<usize>],
+    current: &[Range<usize>],
+) -> Line<'a> {
     if ranges.is_empty() {
         return line;
     }
@@ -359,7 +375,15 @@ fn highlighted<'a>(mut line: Line<'a>, ranges: &[Range<usize>]) -> Line<'a> {
             matches.next();
         }
         if matches.peek().is_some_and(|range| range.start < offset) {
-            style.bold().reversed()
+            let highlight = style.bold().reversed();
+            if current
+                .iter()
+                .any(|range| range.start < offset && start < range.end)
+            {
+                highlight.add_modifier(Modifier::UNDERLINED)
+            } else {
+                highlight
+            }
         } else {
             style
         }

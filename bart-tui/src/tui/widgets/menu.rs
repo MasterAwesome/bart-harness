@@ -1,3 +1,4 @@
+use crate::tui::palette::Ink;
 use crate::tui::palette::{gradient_spans, hint_spans};
 use crate::tui::text::{self, Clean, Item};
 use crate::tui::theme;
@@ -5,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Style, Stylize},
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -211,8 +212,8 @@ impl Menu {
         let mut title_spans = vec![Span::raw(pad_str.clone())];
         title_spans.extend(gradient_spans(
             "▚▞",
-            t.brand,
-            t.brand_alt,
+            t.color(Ink::Brand),
+            t.color(Ink::BrandAlt),
             Style::new().bold(),
         ));
         title_spans.push(Span::raw(" "));
@@ -220,30 +221,30 @@ impl Menu {
         if self.filter.is_empty() {
             title_spans.push(Span::styled(
                 text::clip_end(&self.title, title_room),
-                Style::new().fg(t.text).bold(),
+                t.style(Ink::Primary).bold(),
             ));
         } else {
             let full = format!("{} · filter: {}", self.title, self.filter);
             if text::width(&full) <= title_room {
                 title_spans.push(Span::styled(
                     self.title.clone(),
-                    Style::new().fg(t.text).bold(),
+                    t.style(Ink::Primary).bold(),
                 ));
-                title_spans.push(Span::styled(" · ", Style::new().fg(t.border)));
+                title_spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
                 title_spans.push(Span::styled(
                     format!("filter: {}", self.filter),
-                    Style::new().fg(t.accent),
+                    t.style(Ink::Accent),
                 ));
             } else {
                 title_spans.push(Span::styled(
                     text::clip_end(&full, title_room),
-                    Style::new().fg(t.text).bold(),
+                    t.style(Ink::Primary).bold(),
                 ));
             }
         }
         let mut lines = vec![Line::from(title_spans)];
         if ruled {
-            lines.push(Line::styled("─".repeat(width), Style::new().fg(t.border)));
+            lines.push(Line::styled("─".repeat(width), t.style(Ink::Decoration)));
         }
 
         let (value, color) = feedback.map_or((self.feedback.as_str(), None), |(value, color)| {
@@ -251,7 +252,7 @@ impl Menu {
         });
         let span = Span::styled(
             value.to_owned(),
-            Style::new().fg(color.unwrap_or_else(|| t.muted_color())),
+            Style::new().fg(color.unwrap_or_else(|| t.color(Ink::Secondary))),
         );
         let limit = height.saturating_sub(if ruled { 4 } else { 2 }).min(3);
         let (feedback, _) = text::wrap(&[span], [content_w; 2], limit, text::Wrap::Prose);
@@ -269,7 +270,7 @@ impl Menu {
             for line in body.lines() {
                 let remaining = height.saturating_sub(lines.len() + footer_rows);
                 let (wrapped, _) = text::wrap(
-                    &[Span::styled(line.to_owned(), Style::new().fg(t.text))],
+                    &[Span::styled(line.to_owned(), t.style(Ink::Primary))],
                     [content_w; 2],
                     remaining,
                     text::Wrap::Prose,
@@ -315,10 +316,10 @@ impl Menu {
             let Some(r) = r else {
                 lines.push(Line::from(vec![
                     Span::raw(pad_str.clone()),
-                    Span::styled("▸ ", Style::new().fg(t.brand_alt).bold()),
+                    Span::styled("▸ ", t.style(Ink::BrandAlt).bold()),
                     Span::styled(
                         text::clip_end(&section.title, content_w.saturating_sub(2)),
-                        Style::new().fg(t.brand).bold(),
+                        t.style(Ink::Brand).bold(),
                     ),
                 ]));
                 continue;
@@ -326,11 +327,7 @@ impl Menu {
             let row = &section.rows[*r];
             let selected = i == self.selected;
             let row_bg = if selected {
-                if t.surface_hi == ratatui::style::Color::Reset {
-                    Style::new().reversed()
-                } else {
-                    Style::new().bg(t.surface_hi)
-                }
+                t.selection()
             } else {
                 Style::new()
             };
@@ -345,11 +342,11 @@ impl Menu {
             let room = content_w.saturating_sub(prefix_len);
 
             let label_style = if row.state == State::Unavailable {
-                row_bg.fg(t.muted_color())
+                row_bg.fg(t.color(Ink::Secondary))
             } else if selected {
-                row_bg.fg(t.text).bold()
+                row_bg.fg(t.color(Ink::Primary)).bold()
             } else {
-                row_bg.fg(t.text)
+                row_bg.fg(t.color(Ink::Primary))
             };
             let mut spans = vec![
                 Span::styled(pad_str.clone(), row_bg),
@@ -357,7 +354,7 @@ impl Menu {
                 Span::styled(
                     if selected { "❯ " } else { "  " },
                     if selected {
-                        row_bg.fg(t.brand).bold()
+                        row_bg.fg(t.color(Ink::Brand)).bold()
                     } else {
                         row_bg
                     },
@@ -372,7 +369,7 @@ impl Menu {
                     text::clip_end(&row.note, room)
                 };
                 let note_style = if row.note_style == Style::new() {
-                    row_bg.fg(t.muted_color())
+                    row_bg.fg(t.color(Ink::Secondary))
                 } else {
                     row_bg.patch(row.note_style)
                 };
@@ -395,7 +392,7 @@ impl Menu {
                         let clipped = text::clip_end(v, room.saturating_sub(2));
                         spans.push(Span::styled(
                             format!("[{clipped}]"),
-                            row_bg.fg(t.accent).bold(),
+                            row_bg.fg(t.color(Ink::Accent)).bold(),
                         ));
                     }
                 } else {
@@ -404,9 +401,15 @@ impl Menu {
                             spans.push(Span::styled("  ", row_bg));
                         }
                         if *active {
-                            spans.push(Span::styled(format!("[{v}]"), row_bg.fg(t.accent).bold()));
+                            spans.push(Span::styled(
+                                format!("[{v}]"),
+                                row_bg.fg(t.color(Ink::Accent)).bold(),
+                            ));
                         } else {
-                            spans.push(Span::styled(v.to_string(), row_bg.fg(t.muted_color())));
+                            spans.push(Span::styled(
+                                v.to_string(),
+                                row_bg.fg(t.color(Ink::Secondary)),
+                            ));
                         }
                     }
                 }
@@ -421,7 +424,7 @@ impl Menu {
                 line.spans = spans;
             }
             lines.push(if row.state == State::Unavailable {
-                line.dim()
+                line.style(t.style(Ink::Secondary))
             } else {
                 line
             });
@@ -429,7 +432,7 @@ impl Menu {
                 let detail = format!("{pad_str}{indent}    └─ {}", row.detail);
                 lines.push(Line::from(Span::styled(
                     text::clip_end(&detail, width),
-                    Style::new().fg(t.muted_color()),
+                    t.style(Ink::Secondary),
                 )));
             }
         }
@@ -443,14 +446,14 @@ impl Menu {
                 } else {
                     format!("{pad_str}  No matches")
                 },
-                Style::new().fg(t.muted_color()).italic(),
+                t.style(Ink::Secondary).italic(),
             )));
         }
         while lines.len() < height.saturating_sub(footer_rows) {
             lines.push(Line::default());
         }
         if ruled {
-            lines.push(Line::styled("─".repeat(width), Style::new().fg(t.border)));
+            lines.push(Line::styled("─".repeat(width), t.style(Ink::Decoration)));
         }
         let selected = self.selected_row().is_some();
         let hints = self.hints.iter().filter_map(|hint| match hint {

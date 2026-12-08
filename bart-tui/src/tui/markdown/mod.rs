@@ -1,3 +1,4 @@
+use crate::tui::palette::Ink;
 use crate::tui::text::Clean;
 use crate::tui::text::Wrap::{self, Plain, Table, Verbatim};
 mod math;
@@ -372,19 +373,19 @@ fn inline(nodes: &[Node<'_>], style: Style, out: &mut Vec<Span<'static>>) {
                 }
                 Event::InlineMath(text) => out.push(Span::styled(
                     math::present(text),
-                    style.fg(super::theme().code),
+                    style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::Code(text) => out.push(Span::styled(
                     Clean::new(text),
-                    style.fg(super::theme().code),
+                    style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::DisplayMath(text) => out.push(Span::styled(
                     format!("\n{}\n", math::present(text.trim_matches('\n'))),
-                    style.fg(super::theme().code),
+                    style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::FootnoteReference(label) => out.push(Span::styled(
                     Clean::new(&format!("[^{label}]")),
-                    style.fg(super::theme().code),
+                    style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::SoftBreak | Event::HardBreak => out.push(Span::styled("\n", style)),
                 Event::TaskListMarker(done) => {
@@ -455,7 +456,7 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
                 }
                 out.push(RenderRow::literal(Line::styled(
                     "────────────────",
-                    Style::new().fg(super::theme().border),
+                    super::theme().style(Ink::Decoration),
                 )));
             } else {
                 inline(std::slice::from_ref(node), Style::new(), &mut pending);
@@ -470,7 +471,7 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
             Tag::BlockQuote(_) => {
                 let mut rows = block_lines(children, false);
                 for row in &mut rows {
-                    row.prefix(Span::styled("│ ", Style::new().fg(super::theme().brand)));
+                    row.prefix(Span::styled("│ ", super::theme().style(Ink::Brand)));
                 }
                 rows
             }
@@ -512,12 +513,12 @@ fn prose(tag: &Tag<'_>, children: &[Node<'_>]) -> Vec<RenderRow> {
         Tag::Heading {
             level: pulldown_cmark::HeadingLevel::H1,
             ..
-        } => Style::new().fg(t.brand).bold().underlined(),
+        } => t.style(Ink::Brand).bold().underlined(),
         Tag::Heading {
             level: pulldown_cmark::HeadingLevel::H2,
             ..
-        } => Style::new().fg(t.accent).bold(),
-        Tag::Heading { .. } => Style::new().fg(t.brand_alt).bold(),
+        } => t.style(Ink::Accent).bold(),
+        Tag::Heading { .. } => t.style(Ink::BrandAlt).bold(),
         _ => Style::new(),
     };
     let mut spans = Vec::new();
@@ -525,7 +526,7 @@ fn prose(tag: &Tag<'_>, children: &[Node<'_>]) -> Vec<RenderRow> {
     for child in children {
         if let Node::Leaf(Event::DisplayMath(text)) = child {
             push_prose(&mut lines, &mut spans);
-            let style = Style::new().fg(super::theme().code);
+            let style = super::theme().style(Ink::Code);
             let mut row = RenderRow::text(
                 Line::from(Span::styled(math::present(text.trim_matches('\n')), style)),
                 Plain,
@@ -577,7 +578,7 @@ impl CodeStyle {
         }
         self.0 = None;
         RenderRow::text(
-            Line::styled(text.to_owned(), Style::new().fg(super::theme().code)),
+            Line::styled(text.to_owned(), super::theme().style(Ink::Code)),
             Verbatim,
         )
     }
@@ -590,7 +591,7 @@ fn table_cell(
     limit: usize,
 ) -> (Vec<text::Wrapped>, bool) {
     if header {
-        let accent = super::theme().accent;
+        let accent = super::theme().color(Ink::Accent);
         let spans: Vec<_> = spans
             .iter()
             .cloned()
@@ -603,7 +604,10 @@ fn table_cell(
 }
 
 fn table_notice(text: &str, width: usize) -> Line<'static> {
-    Line::styled(super::text::clip_end(text, width), Style::new().dim())
+    Line::styled(
+        super::text::clip_end(text, width),
+        crate::tui::theme().style(Ink::Secondary),
+    )
 }
 
 fn table(nodes: &[Node<'_>], alignments: &[Alignment]) -> Vec<RenderRow> {
@@ -752,7 +756,7 @@ impl TableGeometry {
     ) -> (&'a [Span<'static>], usize) {
         const COLLAPSED: &[Span<'static>] = &[Span {
             content: Cow::Borrowed("…"),
-            style: Style::new().dim(),
+            style: Style::new(),
         }];
         let room = width.min(min_glyph.max(2));
         let prefix = selection::fit_prefix(prefix, width, room);
@@ -823,7 +827,7 @@ fn table_rule(widths: &[usize]) -> Span<'static> {
             rule.push('─');
         }
     }
-    Span::styled(rule, Style::new().dim())
+    Span::styled(rule, crate::tui::theme().style(Ink::Decoration))
 }
 
 impl TableRow {
@@ -987,7 +991,10 @@ impl TableRow {
             for (column, (lines, width)) in cells.iter_mut().zip(widths).enumerate() {
                 if column > 0 {
                     spans.push(Span::raw(" "));
-                    spans.push(Span::styled("│", Style::new().dim()));
+                    spans.push(Span::styled(
+                        "│",
+                        crate::tui::theme().style(Ink::Decoration),
+                    ));
                     spans.push(Span::raw(" "));
                 }
                 let (start, end) = projection.source.cell(column);

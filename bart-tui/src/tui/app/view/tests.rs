@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::palette::Ink;
 use crate::{
     agent::{Accounting, ContextBudget},
     history::Usage,
@@ -53,7 +54,7 @@ fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Colo
         if index > 0 {
             let end = offset + text_width(STATUS_SEPARATOR);
             for cell in &row[offset..end] {
-                assert_eq!(cell.fg, t.border);
+                assert_eq!(cell.fg, t.color(Ink::Decoration));
                 assert!(!cell.modifier.contains(Modifier::BOLD));
             }
             offset = end;
@@ -66,9 +67,9 @@ fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Colo
             }
         } else if index == 0 {
             let color = if part.starts_with("sandbox on") {
-                t.success
+                t.color(Ink::Success)
             } else {
-                t.muted_color()
+                t.color(Ink::Primary)
             };
             for cell in &row[offset..end] {
                 assert_eq!(cell.fg, color, "{part}");
@@ -114,11 +115,41 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
         80,
     );
     for (tokens, wide_label, narrow_label, color, bold) in [
-        (32_400, "32k/200k", "ctx 16%", theme().success, false),
-        (127_999, "128k/200k", "ctx 64%", theme().success, false),
-        (128_000, "128k/200k", "ctx 64%", theme().literal, true),
-        (151_999, "152k/200k", "ctx 76%", theme().literal, true),
-        (152_000, "152k/200k", "ctx 76%", theme().error, true),
+        (
+            32_400,
+            "32k/200k",
+            "ctx 16%",
+            theme().color(Ink::Success),
+            false,
+        ),
+        (
+            127_999,
+            "128k/200k",
+            "ctx 64%",
+            theme().color(Ink::Success),
+            false,
+        ),
+        (
+            128_000,
+            "128k/200k",
+            "ctx 64%",
+            theme().color(Ink::Literal),
+            true,
+        ),
+        (
+            151_999,
+            "152k/200k",
+            "ctx 76%",
+            theme().color(Ink::Literal),
+            true,
+        ),
+        (
+            152_000,
+            "152k/200k",
+            "ctx 76%",
+            theme().color(Ink::Error),
+            true,
+        ),
     ] {
         app.agent_event(
             UiEvent::Accounting(Accounting {
@@ -149,7 +180,11 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
         (18, "", "ctx 76%"),
     ] {
         let row = paint_status(&mut app, width, "● ready", expected);
-        assert_usage_styles(&row, expected, Some((context, theme().error, true)));
+        assert_usage_styles(
+            &row,
+            expected,
+            Some((context, theme().color(Ink::Error), true)),
+        );
     }
 }
 
@@ -213,10 +248,16 @@ async fn busy_composer_changes_color_without_a_steer_badge() {
     };
     let (bar, border_color, prompt_color) = paint(&mut app);
     let t = theme();
-    assert_eq!((border_color, prompt_color), (t.brand, t.brand));
+    assert_eq!(
+        (border_color, prompt_color),
+        (t.color(Ink::Brand), t.color(Ink::Brand))
+    );
 
     app.agent_event(UiEvent::Started(Vec::new()), 80);
-    assert_eq!(paint(&mut app), (bar, t.accent, t.accent));
+    assert_eq!(
+        paint(&mut app),
+        (bar, t.color(Ink::Accent), t.color(Ink::Accent))
+    );
 }
 
 #[tokio::test]
@@ -249,10 +290,14 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
     let right = "sandbox on, network off · ctx 80% · $0.08";
     let row = paint_status(&mut app, 80, &left, right);
     for cell in &row[.."REC OFF".len()] {
-        assert_eq!(cell.fg, theme().error);
+        assert_eq!(cell.fg, theme().color(Ink::Error));
         assert!(cell.modifier.contains(Modifier::BOLD));
     }
-    assert_usage_styles(&row, right, Some(("ctx 80%", theme().error, true)));
+    assert_usage_styles(
+        &row,
+        right,
+        Some(("ctx 80%", theme().color(Ink::Error), true)),
+    );
 }
 
 mod cell_click_and_hover {
