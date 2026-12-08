@@ -2,10 +2,6 @@ use crate::history::Message;
 
 use super::{Protocol, chat, gemini, messages, responses};
 
-const MAX_SOURCES: usize = 20;
-const MAX_CLAIMS: usize = 3;
-const MAX_SHOWN_CHARS: usize = 200;
-
 pub(crate) struct Source {
     pub(crate) url: String,
     pub(crate) title: String,
@@ -16,16 +12,7 @@ pub(crate) struct Source {
 pub(crate) struct SearchResult {
     pub(crate) answer: String,
     pub(crate) sources: Vec<Source>,
-    pub(crate) more: bool,
     pub(crate) errors: Vec<String>,
-}
-
-fn shown(text: &str) -> String {
-    let text = text.trim();
-    match text.char_indices().nth(MAX_SHOWN_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
 }
 
 impl SearchResult {
@@ -34,26 +21,21 @@ impl SearchResult {
         if let Some(at) = self.sources.iter().position(|source| source.url == url) {
             return Some(&mut self.sources[at]);
         }
-        if self.sources.len() == MAX_SOURCES {
-            self.more = true;
-            return None;
-        }
         self.sources.push(Source {
             url: url.to_owned(),
-            title: shown(title.unwrap_or_default()),
+            title: title.unwrap_or_default().trim().to_owned(),
             claims: Vec::new(),
         });
         self.sources.last_mut()
     }
 
     pub(super) fn cite(&mut self, url: Option<&str>, title: Option<&str>, claim: &str) {
-        let claim = shown(claim);
+        let claim = claim.trim();
         if let Some(source) = self.source(url, title)
             && !claim.is_empty()
-            && source.claims.len() < MAX_CLAIMS
-            && !source.claims.contains(&claim)
+            && !source.claims.iter().any(|stored| stored == claim)
         {
-            source.claims.push(claim);
+            source.claims.push(claim.to_owned());
         }
     }
 }

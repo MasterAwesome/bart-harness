@@ -482,11 +482,8 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             decode(&data, None, label).map(Helped::Image)
         }
         Helper::WebSearch { queries } => {
-            if !(1..=web::MAX_QUERIES).contains(&queries.len()) {
-                return Err(format!(
-                    "web_search requires 1–{} queries",
-                    web::MAX_QUERIES
-                ));
+            if queries.is_empty() {
+                return Err("web_search requires at least one query".into());
             }
             if context.confinement().network() == Network::Off {
                 return Err("web search is off: this session runs with --no-network".into());
@@ -494,9 +491,9 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             let route = context
                 .web_route()
                 .ok_or("web search needs a provider that offers it")?;
-            Ok(Helped::Value(Value::String(
-                web::search(&route, &queries, live).await,
-            )))
+            Ok(Helped::Value(
+                web::search(&route, &queries, live).await.into(),
+            ))
         }
         Helper::McpFind { scope, query } => context
             .mcp()

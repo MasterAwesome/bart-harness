@@ -9,9 +9,8 @@ use crate::{
     provider::{self, Provider, Request},
 };
 
-pub(super) const MAX_QUERIES: usize = 8;
-const INSTRUCTIONS: &str = "Search the web and answer concisely from the results only. \
-    Say so when the results do not answer the question.";
+const SEARCH_CONCURRENCY: usize = 8;
+const INSTRUCTIONS: &str = "Search the web and give resources related to this query.";
 
 #[derive(Clone)]
 pub struct Route {
@@ -30,33 +29,29 @@ pub(super) async fn search(
     route: &Route,
     queries: &[String],
     live: &super::live::Progress,
-) -> String {
+) -> Vec<String> {
     let resolved = resolve_search(route).await;
-    let results = futures_util::future::join_all(queries.iter().map(|query| {
-        let activity = live.scoped_activity(&format!("web_search({query:?})"));
-        let resolved = &resolved;
-        async move {
-            let result = match resolved {
-                Ok(max_output_tokens) => search_with(route, *max_output_tokens, query).await,
-                Err(error) => Err(error.clone()),
-            };
-            activity.finish(result.is_ok());
-            result
-        }
-    }))
-    .await;
-    let mut output = String::new();
-    for (index, (query, result)) in queries.iter().zip(results).enumerate() {
-        if index > 0 {
-            output.push_str("\n\n");
-        }
-        let _ = writeln!(output, "{}", bart!(WebSearch, "{}", query.escape_debug()));
-        match result {
-            Ok(text) => output.push_str(&text),
-            Err(error) => {
-                let _ = write!(output, "{}", bart!(WebSearch, "failed; {error}"));
-            }
-        }
+    let mut output = Vec::with_capacity(queries.len());
+    for batch in queries.chunks(SEARCH_CONCURRENCY) {
+        output.extend(
+            futures_util::future::join_all(batch.iter().map(|query| {
+                let activity = live.scoped_activity(&format!("web_search({query:?})"));
+                let resolved = &resolved;
+                async move {
+                    let result = match resolved {
+                        Ok(max_output_tokens) => {
+                            search_with(route, *max_output_tokens, query).await
+                        }
+                        Err(error) => Err(error.clone()),
+                    };
+                    activity.finish(result.is_ok());
+                    let header = bart!(WebSearch, "{}", query.escape_debug());
+                    let text = result.unwrap_or_else(|error| bart!(WebSearch, "failed; {error}"));
+                    format!("{header}\n{text}")
+                }
+            }))
+            .await,
+        );
     }
     output
 }
@@ -83,18 +78,13 @@ async fn search_with(
     max_output_tokens: Option<u64>,
     query: &str,
 ) -> Result<String, String> {
-    // Without the date, "latest" means the latest the model was trained on.
-    let instructions = format!(
-        "{INSTRUCTIONS} The current time is {}.",
-        httpdate::fmt_http_date(std::time::SystemTime::now())
-    );
     let mut history = vec![Message::User(query.into())];
     let mut attempt = 1u32;
     loop {
         let request = Request {
             provider: &route.provider,
             model: &route.model,
-            instructions: &instructions,
+            instructions: INSTRUCTIONS,
             history: &history,
             tools: provider::Tools::WebSearch,
             tool_input: crate::preferences::InputMode::default(),
@@ -154,9 +144,6 @@ fn render(found: &provider::search::SearchResult) -> String {
             for claim in &source.claims {
                 let _ = write!(text, "\n   supports: \"{claim}\"");
             }
-        }
-        if found.more {
-            text.push_str("\n(more not shown)");
         }
     }
     if !found.errors.is_empty() {

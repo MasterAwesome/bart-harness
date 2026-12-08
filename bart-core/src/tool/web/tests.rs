@@ -276,16 +276,17 @@ async fn batch_runs_concurrently_and_keeps_failures_with_their_queries() {
     .await
     .expect("both requests must be in flight");
     server.await.unwrap();
-    let (first, second) = output
-        .split_once("[Bart web_search: second query]")
-        .unwrap();
+    let [first, second] = output.as_slice() else {
+        panic!("expected two answers: {output:?}")
+    };
     assert!(
         first.contains("[Bart web_search: first query]") && first.contains("first answer"),
-        "{output}"
+        "{first}"
     );
     assert!(
-        second.contains("failed; web search failed: HTTP 500"),
-        "{output}"
+        second.contains("[Bart web_search: second query]")
+            && second.contains("failed; web search failed: HTTP 500"),
+        "{second}"
     );
 }
 
@@ -320,8 +321,8 @@ async fn web_search_reports_missing_credentials_without_contacting_the_provider(
     let run = live.start("python", "", None);
     let result = search(&route, &["q".into()], run.progress()).await;
     assert!(
-        result.contains("failed; no credentials for mock; run `bart login 'mock' < key-file`"),
-        "{result}"
+        result[0].contains("failed; no credentials for mock; run `bart login 'mock' < key-file`"),
+        "{result:?}"
     );
     assert!(requests.lock().unwrap().is_empty());
     assert!(headers.lock().unwrap().is_empty());

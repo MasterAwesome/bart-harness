@@ -766,10 +766,14 @@ if _CONFIG["escape"]:
 
 
 def web_search(*queries):
-    """Search for each query and return its answer and sources."""
+    """Return web resources for each query, in input order."""
     if not all(isinstance(query, str) for query in queries):
         raise BartError("web_search queries must be strings")
-    return Text(_call("web_search", queries=queries))
+    return _call("web_search", queries=queries)
+
+
+def _web_search_view(*queries):
+    return Text("\n\n".join(web_search(*queries)))
 
 
 MAX_FILE_BYTES = _CONFIG["file_bytes"]
@@ -1764,6 +1768,8 @@ _PRINT_OR_DISPLAY_HOOK = "__bart_print_or_display__"
 
 
 def _view_callable(function):
+    if function is web_search:
+        return _web_search_view
     mcp = bart_builtins["mcp"]
     if function is mcp:
         return mcp._view

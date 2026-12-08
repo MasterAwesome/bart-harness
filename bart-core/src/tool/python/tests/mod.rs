@@ -3279,11 +3279,7 @@ async fn web_search_batches_display_and_validate_queries() {
         summaries: true,
         diagnostics: None,
     }));
-    for code in [
-        "web_search()",
-        "web_search(*['q'] * 9)",
-        "web_search('q', 1)",
-    ] {
+    for code in ["web_search()", "web_search('q', 1)"] {
         refused(&context, code).await;
     }
     let output = cell(&context, "web_search('first query', 'second query')").await;

@@ -362,13 +362,17 @@ history: Mapping[int, Path]  # earlier context saved as JSON messages: json.load
 
 const WEB_SEARCH: &str = r#"
 @auto_display
-def web_search(*queries: str) -> Text:
-    """Answer 1-8 independent queries concurrently, each with sources, in input order.
+def web_search(*queries: str) -> list[str]:
+    """Prints when called bare or returns web resources for each query as a separate string, in
+    input order.
 
-        web_search("WHATWG SSE event framing", "RFC 7636 PKCE requirements")
+    web_search("WHATWG SSE event framing", "RFC 7636 PKCE requirements")
 
-    Each answer starts with [Bart web_search: query]. One failed query does not fail the others.
-    Put a query that depends on an answer in a later cell, after reading that answer."""
+    In auto_display mode, each query is automatically shown to you with delimiters `[Bart
+    web_search: query]`. One failed query does not fail the others, batch multiple. Only assign
+    `web_search` calls into a variable if you need to parse it in the python interpreter, you will
+    almost never need this since it's freeform text and just need the output, use bare unless good
+    reason not to"""
 "#;
 
 fn mcp(display: bool) -> String {
