@@ -106,11 +106,6 @@ fn header(surface: &Surface) -> String {
     } else {
         ""
     };
-    let image_note = if surface.display && surface.mcp {
-        " and returned images"
-    } else {
-        ""
-    };
     let mut builtin_names = vec!["read", "edit", "write", "run", "bg_run"];
     if surface.web_search {
         builtin_names.push("web_search");
@@ -138,10 +133,10 @@ fn header(surface: &Surface) -> String {
          syntax, or top-level await). Variables, imports, and functions last until restart=True \
          (importlib.reload(m) after editing an imported module). Already imported: collections, \
          json, os, pathlib, re, sys, time.\n\n\
-         Idiomatic Bart cell (batch independent calls in one cell; every bare @auto_display call \
-         prints its own labeled view—path with numbered lines or exit code with output{image_note}—\
-         even multiple calls per cell or inside loops; assign only when your code processes the \
-         value; use print() for your own values or variables):\n\n\
+         Idiomatic Bart cell (batch independent calls in one cell). To see an @auto_display \
+         result, write the call as a standalone statement: Bart shows its view automatically, \
+         even for multiple calls per cell or calls inside loops. Don't assign or wrap it in print() \
+         just to show the result. Use print() for values your Python code computes.\n\n\
          \x20   read(\"SPEC.md\")\n\
          \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
          \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\
@@ -377,10 +372,15 @@ def web_search(*queries: str) -> list[str]:
 
 fn mcp(display: bool) -> String {
     let bare_images = if display { " and returned images" } else { "" };
-    let assigned_images = if display {
-        "saved as image[N] instead of shown (use display(image[N]) to view one)"
+    let capture_reason = if display {
+        " or to keep returned images out of view"
     } else {
-        "saved as image[N]"
+        ""
+    };
+    let captured_images = if display {
+        " (use display(image[N]) only if you want to view one)"
+    } else {
+        ""
     };
     format!(
         r#"
@@ -397,19 +397,24 @@ class _Mcp:
         list(prefix=[...], rest=...) constrains positions, not length. rules is exact JSON Schema."""
     @auto_display
     def batch(self, entries: list[tuple[str, dict[str, Any]] | list[Any]], /) -> list[dict[str, Any]]:
-        """Call 2+ independent MCP tools concurrently in one turn:
-            mcp.batch([("server/tool_a", {{"x": 1}}), ("server/tool_b", {{}})])
-        Use {{}} for empty arguments. Returns one row per entry in input order,
-        even if some calls fail. A bare call displays the rows as compact JSON{bare_images}. Each row has
-        target, status, and either value (ok) or error (not_sent, tool_error, unknown).
-        Invalid entry shapes reject the batch before dispatch. Invalid targets or
-        arguments can be not_sent while siblings run. Don’t replay a whole batch;
-        check remote state before retrying a call that may have taken effect."""
+        """Run 2+ independent MCP calls concurrently. To inspect the results, call it bare:
+            mcp.batch([("weather/get", {{"city": "Oslo"}}), ("weather/get", {{"city": "Lyon"}})])
+
+        Bart shows a compact JSON array{bare_images}: one row per input, in input order,
+        including failures. Each row has target, status, and either value (ok) or
+        error (not_sent, tool_error, unknown). No print, loop, or custom headings needed.
+        Capture the result only for Python processing (e.g. filtering or passing values
+        to a later call){capture_reason}. Capturing skips the JSON view;
+        notes still appear, and images are saved as image[N]{captured_images}.
+
+        Use {{}} for empty arguments. Invalid entry shapes reject the batch before dispatch.
+        Invalid targets or arguments can be not_sent while siblings run. Don’t replay a whole
+        batch; check remote state before retrying a call that may have taken effect."""
     @auto_display
     def __call__(self, target: str, arguments: dict[str, Any], /) -> Any:
-        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to display the returned value as compact JSON{bare_images}.
-        Assign — r = mcp(...) — to process structured data or a string without printing the value.
-        Notes appear separately, and images are {assigned_images}.
+        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to see the result as compact JSON{bare_images}.
+        Capture the result only for Python processing{capture_reason}. Capturing skips the JSON view;
+        notes still appear, and images are saved as image[N]{captured_images}.
         Use mcp("server/tool", {{}}) for empty arguments, and mcp.batch([...]) for 2+ independent calls.
         A tool error raises BartError. If a call that changes something fails midway, check the remote state before repeating it."""
 
