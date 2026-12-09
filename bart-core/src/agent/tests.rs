@@ -385,9 +385,19 @@ async fn reviewer_requests_are_isolated_from_session_bytes_and_compaction() {
             );
         }
     }
+    let footer =
+        regex::bytes::Regex::new(r"\\n\\n\[Bart cell: [0-9]+(?:\.[0-9]+)? (?:ms|s|min|h|d)\]")
+            .unwrap();
+    let strip_timing = |requests: &[Vec<u8>]| {
+        requests
+            .iter()
+            .map(|request| footer.replace_all(request, &b""[..]).into_owned())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        captured[0], captured[1],
-        "all session request bytes stay identical"
+        strip_timing(&captured[0]),
+        strip_timing(&captured[1]),
+        "all session request bytes other than measured time stay identical"
     );
 }
 
@@ -1144,7 +1154,9 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
         "original transcript entries are unchanged"
     );
     turn(&mut session, "Continue.").await;
-    assert!(session.journal().history().iter().any(|message| matches!(message, Message::ToolResult(result) if result.call_id == "continue" && &*result.output == "42")), "Python state survives");
+    let value = regex::Regex::new(r"\A42\n\n\[Bart cell: [0-9]+(?:\.[0-9]+)? (?:ms|s|min|h|d)\]\z")
+        .unwrap();
+    assert!(session.journal().history().iter().any(|message| matches!(message, Message::ToolResult(result) if result.call_id == "continue" && value.is_match(&result.output))), "Python state survives");
     let next = requests.lock().unwrap()[sent + 1].to_string();
     assert!(
         !next.contains(&"x".repeat(1000)),
@@ -1477,8 +1489,18 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
     }
 }
 
+#[test]
+fn duration_text_uses_readable_units() {
+    let render = super::tools::duration_text;
+    assert_eq!(render(Duration::from_millis(43)), "43 ms");
+    assert_eq!(render(Duration::from_millis(2400)), "2.4 s");
+    assert_eq!(render(Duration::from_secs(90)), "1.5 min");
+    assert_eq!(render(Duration::from_mins(90)), "1.5 h");
+    assert_eq!(render(Duration::from_hours(36)), "1.5 d");
+}
+
 #[tokio::test]
-async fn completed_tool_events_match_the_results_delivered_to_the_model() {
+async fn delivered_cell_timing_preserves_the_bounded_output_body() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("tool-event-delivery");
     let code = json!({"code":"print('x' * 80000)"});
@@ -1500,8 +1522,13 @@ async fn completed_tool_events_match_the_results_delivered_to_the_model() {
     let mut displayed = Vec::new();
     session
         .turn("run twice".to_owned().into(), |event: Event<'_>| {
-            if let Event::ToolFinished { call, output, .. } = event {
-                displayed.push((call.id.clone(), output.text.clone()));
+            if let Event::ToolFinished {
+                call,
+                output,
+                elapsed,
+            } = event
+            {
+                displayed.push((call.id.clone(), output.text.clone(), elapsed));
             }
         })
         .await
@@ -1518,7 +1545,18 @@ async fn completed_tool_events_match_the_results_delivered_to_the_model() {
             }
         })
         .collect();
-    assert_eq!(displayed, delivered);
+    assert_eq!(displayed.len(), delivered.len());
+    for ((displayed_id, body, elapsed), (delivered_id, text)) in displayed.iter().zip(&delivered) {
+        assert_eq!(displayed_id, delivered_id);
+        let suffix = text.strip_prefix(body).unwrap();
+        assert_eq!(
+            suffix,
+            format!(
+                "\n\n{}",
+                bart!(Cell, "{}", super::tools::duration_text(*elapsed))
+            )
+        );
+    }
     assert!(
         delivered[1].1.len() < 5000,
         "the fixture must exercise delivery shaping"

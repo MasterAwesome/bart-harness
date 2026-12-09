@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -8,6 +8,17 @@ use crate::{
     history::{Message, ToolCall, ToolResult},
     tool::{self, Output},
 };
+
+pub(super) fn duration_text(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    match elapsed.as_secs() {
+        0 => format!("{} ms", elapsed.as_millis()),
+        1..=59 => format!("{seconds:.1} s"),
+        60..=3599 => format!("{:.1} min", seconds / 60.0),
+        3600..=86399 => format!("{:.1} h", seconds / 3600.0),
+        _ => format!("{:.1} d", seconds / 86_400.0),
+    }
+}
 
 impl Session {
     /// Returns whether a review stopped the turn. A provider failure leaves the
@@ -83,11 +94,18 @@ impl Session {
             live.result(&output.text);
             live.finish(output.status);
             output.activities = live.activities();
+            let elapsed = started.elapsed();
             on_event.event(Event::ToolFinished {
                 call,
                 output: &output,
-                elapsed: started.elapsed(),
+                elapsed,
             });
+            if output.cell.is_some() {
+                output.text.push_str("\n\n");
+                output
+                    .text
+                    .push_str(&bart!(Cell, "{}", duration_text(elapsed)));
+            }
             let result = ToolResult {
                 diffs: std::mem::take(&mut output.diffs),
                 activities: std::mem::take(&mut output.activities),
