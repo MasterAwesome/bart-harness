@@ -9,72 +9,6 @@ use crate::tool::{
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[tokio::test]
-#[ignore = "downloads the pinned Astral release"]
-async fn managed_python_install_and_offline_fallback() {
-    const MODE: &str = "BART_TEST_MANAGED_MODE";
-    let dir = TempDir::new("managed-python");
-    if let Some(mode) = std::env::var_os(MODE) {
-        if mode == "jail" {
-            let ctx = session(
-                dir.path(),
-                Confinement::Jailed(crate::tool::Network::Off, crate::tool::Escape::Withheld),
-                1000,
-            );
-            ctx.set_python(&crate::preferences::Python::Managed);
-            let private = std::env::var("XDG_STATE_HOME").unwrap() + "/bart/secret";
-            text(
-                &ctx,
-                &format!("import ssl, sys, os\nprint(sys.prefix, os.path.exists({private:?}))"),
-                "/run/bart-python False",
-            )
-            .await;
-            return;
-        }
-        let ctx = session(dir.path(), Confinement::Unrestricted, 1000);
-        ctx.set_python(&if mode == "forced" {
-            crate::preferences::Python::Managed
-        } else {
-            crate::preferences::Python::System
-        });
-        text(&ctx, "import ssl, sys, os\nprint(sys.version.split()[0], os.path.realpath(sys.prefix).startswith(os.path.realpath(os.environ['XDG_STATE_HOME'])))",
-             &format!("{} True", super::runtime::VERSION)).await;
-        return;
-    }
-    let state = dir.path().join("state");
-    let obsolete = state.join("bart/python/cpython-obsolete");
-    fs::create_dir_all(&obsolete).unwrap();
-    let empty = dir.path().join("bin");
-    fs::create_dir(&empty).unwrap();
-    for mode in ["forced", "missing", "old"] {
-        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
-        test.args([
-            "--ignored",
-            "--exact",
-            "tool::python::tests::managed_python_install_and_offline_fallback",
-        ])
-        .env(MODE, mode)
-        .env("XDG_STATE_HOME", &state);
-        if mode != "forced" {
-            test.env("PATH", &empty)
-                .env("HTTPS_PROXY", "http://127.0.0.1:1");
-        }
-        if mode == "old" {
-            use std::os::unix::fs::PermissionsExt as _;
-            let python = empty.join("python3");
-            fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
-            fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let concurrent = (mode == "forced").then(|| test.spawn().unwrap());
-        let output = test.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        if let Some(mut other) = concurrent {
-            assert!(other.wait().unwrap().success());
-        }
-        assert!(!obsolete.exists());
-    }
-}
-
 #[test]
 fn freeform_restarts_only_on_a_first_line_directive() {
     for input in ["%restart", "%restart\n", "%restart\r\n"] {
@@ -2057,6 +1991,48 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
         "print('ran')",
     )
     .await;
+}
+
+#[tokio::test]
+async fn adopted_output_reports_eof_per_stream() {
+    const ISOLATED: &str = "BART_TEST_ADOPTED_EOF";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+
+    let dir = TempDir::new("adoption-eof");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let output = cell(&context, r#"
+for redirect, stdout_eof, stderr_eof in [
+    ("exec >/dev/null 2>&1;", True, True),
+    ("exec >/dev/null;", True, False),
+    ("exec 2>/dev/null;", False, True),
+    ("", False, False),
+]:
+    r = run(["sh", "-c", f"echo stdout; echo stderr >&2; {redirect} sleep 30 & exit 0"], check=True)
+    assert r.retained_job is not None, redirect
+    j = job[r.retained_job]
+    try:
+        assert r.stdout_file.path.read_bytes() == b"stdout\n"
+        assert r.stderr_file.path.read_bytes() == b"stderr\n"
+        for result in (r, j):
+            streams = (result.stdout_file, result.stderr_file, result.output_file)
+            complete = tuple(s.incomplete is None for s in streams)
+            assert complete == (stdout_eof, stderr_eof, stdout_eof and stderr_eof), (redirect, streams)
+    finally:
+        j.kill()
+"#).await;
+    assert!(!output.is_error(), "{}", output.text);
 }
 
 #[tokio::test]

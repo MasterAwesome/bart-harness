@@ -1389,10 +1389,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn attached_fixture(
-        dir: &std::path::Path,
-        provider: Provider,
-    ) -> (App, Runtime) {
+    fn fixture_app(dir: &std::path::Path, provider: Provider) -> App {
         let mut preferences = Current::default();
         preferences
             .apply(&Change::ContextWindow {
@@ -1420,8 +1417,8 @@ mod tests {
         };
         let shared = Shared {
             loader: CatalogLoader {
-                client: client.clone(),
-                store: store.clone(),
+                client,
+                store,
                 config,
             },
             opener,
@@ -1429,11 +1426,19 @@ mod tests {
             state,
             directory: Clean::new("test"),
         };
+        App::new(settings, preferences, shared, Size::new(80, 24), false)
+    }
+
+    pub(super) async fn attached_fixture(
+        dir: &std::path::Path,
+        provider: Provider,
+    ) -> (App, Runtime) {
+        let mut app = fixture_app(dir, provider);
         let session = Session::new_ephemeral(
-            client,
-            store,
-            settings.clone(),
-            preferences.clone(),
+            app.shared.opener.client.clone(),
+            app.shared.opener.store.clone(),
+            app.info.settings.clone(),
+            app.info.preferences.clone(),
             crate::tool::test_support::context_with(
                 dir,
                 crate::bart_exe(),
@@ -1442,7 +1447,6 @@ mod tests {
             ),
             "fixture".into(),
         );
-        let mut app = App::new(settings, preferences, shared, Size::new(80, 24), false);
         let mut runtime = Runtime::new(app.sessions());
         let attached = app.update(Msg::Attached(tasks::opened((session, "s1".into())).await));
         run_runtime_effects(&mut app, &mut runtime, attached);
@@ -1615,7 +1619,8 @@ mod tests {
             ],
         )
         .await;
-        let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+        let mut app = fixture_app(dir.path(), provider);
+        let mut runtime = Runtime::new(app.sessions());
         let (mut source, id) = app
             .shared
             .opener
@@ -1652,7 +1657,8 @@ mod tests {
         .unwrap();
         assert_eq!(app.transcript.answer(0), Ok("original answer"));
         runtime.running.take().unwrap().driver.stop().await.unwrap();
-        assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
+        let failures = runtime.tasks.finish(app.sessions()).await;
+        assert!(failures.is_empty(), "task cleanup failed: {failures:?}");
         assert!(app.sessions().resume(&id).is_ok());
     }
 
