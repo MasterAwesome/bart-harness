@@ -33,7 +33,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
 rustix = { version = "1.1.6", features = ["process"] }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha2 = { version = "0.11.3", default-features = false }
 shlex = "2.0.1"
@@ -41,7 +41,7 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
 unicase = "2.10.0"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 
 [dev-dependencies]
 bart-core = { path = "../bart-core", features = ["test-support"] }
