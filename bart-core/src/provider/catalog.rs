@@ -11,7 +11,7 @@ use tokio::time;
 
 use super::{
     ERROR_BODY_TIMEOUT, Error, Protocol, Provider, Resolved, authorize, chatgpt, credential,
-    gemini, http_error, messages, refresh_command,
+    gemini, http_error, messages, refresh_credential,
 };
 use crate::auth::Store;
 
@@ -107,7 +107,19 @@ impl Owner {
         match credential {
             None => Self::None,
             Some(Resolved::Chatgpt(tokens)) => Self::Account(tokens.account_id.clone()),
-            Some(key) => Self::Key(Sha256::digest(key.secret().expose()).into()),
+            Some(resolved) => match resolved.material() {
+                super::MaterialRef::Key(key) => Self::Key(Sha256::digest(key.expose()).into()),
+                super::MaterialRef::Headers(headers) => {
+                    let mut hash = Sha256::new();
+                    for (name, value) in headers {
+                        hash.update(name);
+                        hash.update([0]);
+                        hash.update(value.expose());
+                        hash.update([0]);
+                    }
+                    Self::Key(hash.finalize().into())
+                }
+            },
         }
     }
 }
@@ -191,11 +203,11 @@ async fn lookup<T>(
                     *models = Some(listed);
                 }
                 Err(error) => {
-                    if let Some(issued) = error.reject_command(credential)
+                    if let Some(issued) = error.reject_credential(credential)
                         && std::mem::take(&mut replay)
                     {
                         drop(models);
-                        if let Some(fresh) = refresh_command(store, provider, issued).await? {
+                        if let Some(fresh) = refresh_credential(store, provider, issued).await? {
                             resolved = Some(fresh);
                             continue;
                         }
@@ -631,10 +643,12 @@ mod tests {
             .update(async |credentials| {
                 credentials.providers.insert(
                     provider.name().into(),
-                    Credential::Command {
+                    Credential::Bound(crate::auth::Binding {
                         endpoint: provider.endpoint().unwrap().to_string(),
-                        argv,
-                    },
+                        source: crate::auth::CredentialSource::Command {
+                            argv: argv.try_into().unwrap(),
+                        },
+                    }),
                 );
                 Ok(())
             })

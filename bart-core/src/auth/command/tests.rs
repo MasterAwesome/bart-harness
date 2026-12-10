@@ -11,6 +11,38 @@ fn sh(script: &str, dir: &Path) -> Vec<String> {
 
 const ENDPOINT: &str = "https://fixture.invalid/v1";
 
+async fn resolve(
+    store: &Store,
+    name: &str,
+    endpoint: &str,
+    argv: &[String],
+    current: impl Fn(&Binding) -> bool,
+) -> Result<Issued, IssueError> {
+    super::resolve(
+        store,
+        name,
+        &Binding {
+            endpoint: endpoint.into(),
+            source: CredentialSource::Command {
+                argv: argv.to_vec().try_into().unwrap(),
+            },
+        },
+        current,
+    )
+    .await
+}
+
+async fn verify(argv: &[String]) -> Result<(), String> {
+    Binding {
+        endpoint: ENDPOINT.into(),
+        source: CredentialSource::Command {
+            argv: argv.to_vec().try_into()?,
+        },
+    }
+    .verify()
+    .await
+}
+
 async fn issue(store: &Store, argv: &[String]) -> Result<Issued, IssueError> {
     resolve(store, "test", ENDPOINT, argv, |_| true).await
 }
@@ -42,16 +74,19 @@ async fn shared_cache_rejects_only_the_issued_generation_even_for_identical_keys
         dir.path(),
     );
     let (first, old) = tokio::try_join!(issue(&store, &argv), issue(&clone, &argv)).unwrap();
-    assert_eq!(first.key().expose(), "same-key");
-    assert_eq!(old.key(), first.key());
+    assert_eq!(first.material(), &Material::Key(Secret("same-key".into())));
+    assert_eq!(old.material(), first.material());
     assert_eq!(runs(dir.path()), 1);
 
     first.reject();
     let fresh = issue(&clone, &argv).await.unwrap();
-    assert_eq!(fresh.key(), first.key());
+    assert_eq!(fresh.material(), first.material());
     assert_eq!(runs(dir.path()), 2);
     old.reject();
-    assert_eq!(issue(&store, &argv).await.unwrap().key(), fresh.key());
+    assert_eq!(
+        issue(&store, &argv).await.unwrap().material(),
+        fresh.material()
+    );
     assert_eq!(runs(dir.path()), 2);
 }
 
@@ -65,7 +100,7 @@ async fn concurrent_resolvers_share_one_failure_but_a_later_call_runs_again() {
     for outcome in outcomes {
         assert_eq!(
             outcome.unwrap_err().to_string(),
-            "key command `sh` exited with status 3"
+            "credential command `sh` exited with status 3"
         );
     }
     assert!(issue(&store, &argv).await.is_err());
@@ -108,8 +143,8 @@ async fn a_stale_flight_never_publishes_or_caches_the_key() {
 
     fs::write(dir.path().join("key"), "fresh-key").unwrap();
     assert_eq!(
-        issue(&store, &argv).await.unwrap().key().expose(),
-        "fresh-key"
+        issue(&store, &argv).await.unwrap().material(),
+        &Material::Key(Secret("fresh-key".into()))
     );
     let cached = resolve(&store, "test", ENDPOINT, &argv, |_| current.get()).await;
     assert!(matches!(cached, Err(IssueError::StaleBinding)));
@@ -123,10 +158,12 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
     let store = Store::new(path.clone());
     let writer = Store::new(path);
     let argv = sh(r#"echo run >> "$1/runs"; echo key"#, dir.path());
-    let command = Credential::Command {
+    let command = Credential::Bound(Binding {
         endpoint: ENDPOINT.into(),
-        argv: argv.clone(),
-    };
+        source: CredentialSource::Command {
+            argv: argv.clone().try_into().unwrap(),
+        },
+    });
     save(&writer, command.clone()).await;
     store.load().unwrap();
     issue(&store, &argv).await.unwrap();
@@ -148,16 +185,18 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
     let changed = sh("echo different-key", dir.path());
     save(
         &writer,
-        Credential::Command {
+        Credential::Bound(Binding {
             endpoint: ENDPOINT.into(),
-            argv: changed.clone(),
-        },
+            source: CredentialSource::Command {
+                argv: changed.clone().try_into().unwrap(),
+            },
+        }),
     )
     .await;
     store.load().unwrap();
     assert_eq!(
-        issue(&store, &changed).await.unwrap().key().expose(),
-        "different-key"
+        issue(&store, &changed).await.unwrap().material(),
+        &Material::Key(Secret("different-key".into()))
     );
 }
 
@@ -168,10 +207,12 @@ async fn saving_a_different_endpoint_evicts_the_cached_key_without_a_read() {
     let writer = store.clone();
     let argv = sh(r#"echo run >> "$1/runs"; echo key"#, dir.path());
     let mut credentials = Credentials::default();
-    let command = Credential::Command {
+    let command = Credential::Bound(Binding {
         endpoint: ENDPOINT.into(),
-        argv: argv.clone(),
-    };
+        source: CredentialSource::Command {
+            argv: argv.clone().try_into().unwrap(),
+        },
+    });
     credentials.providers.insert("test".into(), command.clone());
     writer.lock().await.unwrap().save(&credentials).unwrap();
     issue(&store, &argv).await.unwrap();
@@ -179,10 +220,12 @@ async fn saving_a_different_endpoint_evicts_the_cached_key_without_a_read() {
 
     credentials.providers.insert(
         "test".into(),
-        Credential::Command {
+        Credential::Bound(Binding {
             endpoint: "https://replacement.invalid/v1".into(),
-            argv: argv.clone(),
-        },
+            source: CredentialSource::Command {
+                argv: argv.clone().try_into().unwrap(),
+            },
+        }),
     );
     writer.lock().await.unwrap().save(&credentials).unwrap();
     credentials.providers.insert("test".into(), command);
@@ -204,11 +247,14 @@ async fn neither_login_nor_resolution_discloses_child_diagnostics() {
         dir.path(),
     );
     let login = verify(&argv).await.unwrap_err().to_string();
-    assert_eq!(login, "key command `sh` exited with status 3");
+    assert_eq!(login, "credential command `sh` exited with status 3");
     let runtime = issue(&store, &argv).await.unwrap_err().to_string();
-    assert_eq!(runtime, "key command `sh` exited with status 3");
+    assert_eq!(runtime, "credential command `sh` exited with status 3");
     fs::write(dir.path().join("ready"), "").unwrap();
-    assert_eq!(issue(&store, &argv).await.unwrap().key().expose(), "key");
+    assert_eq!(
+        issue(&store, &argv).await.unwrap().material(),
+        &Material::Key(Secret("key".into()))
+    );
 }
 
 #[tokio::test]
@@ -219,7 +265,16 @@ async fn login_rejects_invalid_commands_and_reports_why_a_helper_produced_no_key
         vec!["./key".into()],
         vec!["sh".into(), "a\0b".into()],
     ] {
-        assert!(matches!(verify(&argv).await, Err(Error::KeyCommand(_))));
+        assert!(Helper::try_from(argv.clone()).is_err());
+        for wire in [
+            serde_json::json!({"type":"command","endpoint":ENDPOINT,"argv":argv}),
+            serde_json::json!({"type":"headers","endpoint":ENDPOINT,"headers":{"x-key":{"command":argv}}}),
+        ] {
+            let Credential::Bound(binding) = serde_json::from_value(wire).unwrap() else {
+                panic!("expected a bound credential");
+            };
+            assert!(binding.verify().await.is_err());
+        }
     }
     let output = verify(&sh("echo empty-vault >&2", dir.path()))
         .await
@@ -256,7 +311,7 @@ async fn runtime_reports_only_known_exec_diagnostics() {
         dir.path(),
     );
     let err = issue(&store, &spoofed).await.unwrap_err().to_string();
-    assert_eq!(err, "key command `sh` exited with status 127");
+    assert_eq!(err, "credential command `sh` exited with status 127");
 }
 
 #[tokio::test]
@@ -330,5 +385,8 @@ async fn cancelling_a_resolution_kills_the_group_and_allows_another_run() {
         assert!(running.await.unwrap_err().is_cancelled());
     },);
     wait_until_dead(&pid).await;
-    assert_eq!(issued.unwrap().key().expose(), "key");
+    assert_eq!(
+        issued.unwrap().material(),
+        &Material::Key(Secret("key".into()))
+    );
 }

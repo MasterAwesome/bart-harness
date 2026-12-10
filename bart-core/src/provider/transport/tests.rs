@@ -56,10 +56,12 @@ impl Fixture {
         let argv = ["sh", "-c", script, "sh", self.dir.path().to_str().unwrap()]
             .map(str::to_owned)
             .to_vec();
-        self.save(Credential::Command {
+        self.save(Credential::Bound(auth::Binding {
             endpoint: self.provider.endpoint().unwrap().to_string(),
-            argv,
-        })
+            source: auth::CredentialSource::Command {
+                argv: argv.try_into().unwrap(),
+            },
+        }))
         .await;
     }
 
@@ -225,10 +227,12 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
         ]
         .map(str::to_owned)
         .to_vec();
-        let command = Credential::Command {
+        let command = Credential::Bound(auth::Binding {
             endpoint: original.endpoint().unwrap().to_string(),
-            argv: argv.clone(),
-        };
+            source: auth::CredentialSource::Command {
+                argv: argv.clone().try_into().unwrap(),
+            },
+        });
         crate::provider::commit_identity(&store, original.name(), Some(command), None)
             .await
             .unwrap();
@@ -261,10 +265,12 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
                             crate::provider::commit_identity(
                                 &store,
                                 original.name(),
-                                Some(Credential::Command {
+                                Some(Credential::Bound(auth::Binding {
                                     endpoint: provider.endpoint().unwrap().to_string(),
-                                    argv,
-                                }),
+                                    source: auth::CredentialSource::Command {
+                                        argv: argv.try_into().unwrap(),
+                                    },
+                                })),
                                 None,
                             )
                             .await
@@ -338,10 +344,12 @@ async fn a_saved_command_for_another_endpoint_fails_before_running_or_sending() 
     .map(str::to_owned)
     .to_vec();
     original
-        .save(Credential::Command {
+        .save(Credential::Bound(auth::Binding {
             endpoint: replacement.provider.endpoint().unwrap().to_string(),
-            argv,
-        })
+            source: auth::CredentialSource::Command {
+                argv: argv.try_into().unwrap(),
+            },
+        }))
         .await;
 
     let result = original.send(None).await;
@@ -379,6 +387,61 @@ async fn second_401_stops_replay_redacts_the_rejected_key_and_forgets_it() {
         fixture.authorizations(),
         ["bearer key-1", "bearer key-2", "bearer key-3"]
     );
+}
+
+#[tokio::test]
+async fn header_rejection_refreshes_only_command_sets() {
+    use auth::{HeaderSource as Source, header_value as value};
+    for dynamic in [false, true] {
+        let denied = || Reply {
+            status: 401,
+            ..Reply::text("")
+        };
+        let fixture = Fixture::new(vec![denied(), denied()]).await;
+        let source = if dynamic {
+            Source::Command {
+                command: [
+                    "sh",
+                    "-c",
+                    ROTATE,
+                    "sh",
+                    fixture.dir.path().to_str().unwrap(),
+                ]
+                .map(str::to_owned)
+                .to_vec()
+                .try_into()
+                .unwrap(),
+            }
+        } else {
+            Source::Literal(value("key-2").unwrap())
+        };
+        fixture
+            .save(Credential::Bound(auth::Binding {
+                endpoint: fixture.provider.endpoint().unwrap().to_string(),
+                source: auth::CredentialSource::Headers {
+                    headers: [("x-key".into(), source)].into(),
+                },
+            }))
+            .await;
+        assert!(matches!(
+            fixture.send(None).await,
+            Err(Error::Http {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                ..
+            })
+        ));
+        assert!(fixture.authorizations().is_empty());
+        let heads = fixture.headers.lock().unwrap();
+        let keys: Vec<_> = heads
+            .iter()
+            .map(|head| head.lines().find_map(|line| line.strip_prefix("x-key: ")))
+            .collect();
+        if dynamic {
+            assert_eq!(keys, [Some("key-1"), Some("key-2")]);
+        } else {
+            assert_eq!(keys, [Some("key-2")]);
+        }
+    }
 }
 
 #[tokio::test]

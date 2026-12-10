@@ -21,8 +21,20 @@ pub(super) fn authorize(
         _ => builder,
     };
     Ok(match (endpoint.auth(), credential) {
-        (HttpAuth::ApiKey, Some(credential @ (Resolved::ApiKey(_) | Resolved::Command(_)))) => {
-            let key = credential.secret().expose();
+        (HttpAuth::ApiKey, Some(credential @ (Resolved::ApiKey(_) | Resolved::Issued(_)))) => {
+            let key = match credential.material() {
+                super::MaterialRef::Key(key) => key.expose(),
+                super::MaterialRef::Headers(headers) => {
+                    let mut builder = builder;
+                    for (name, secret) in headers {
+                        let mut value = header::HeaderValue::from_str(secret.expose())
+                            .map_err(|_| Error::Credential("invalid header value".into()))?;
+                        value.set_sensitive(true);
+                        builder = builder.header(name, value);
+                    }
+                    return Ok(builder);
+                }
+            };
             match endpoint.protocol() {
                 HttpProtocol::Responses | HttpProtocol::Chat => builder.bearer_auth(key),
                 HttpProtocol::Messages => messages::authorize(builder, key),

@@ -202,41 +202,28 @@ async fn login(
     target: Login,
     input: &mut dyn io::Read,
 ) -> Result<(), String> {
-    let (provider, custom, method, command) = match target {
+    let (provider, custom, method, source) = match target {
         Login::Chatgpt(method) => (Provider::named("chatgpt", config)?, None, method, None),
-        Login::Key { name, command } => (
+        Login::Key { name, source } => (
             Provider::named(&name, config)?,
             None,
             LoginMethod::Browser,
-            command,
+            source,
         ),
         Login::Custom {
             name,
             config: custom,
-            command,
+            source,
         } => (
             Provider::custom(&name, &custom)?,
             Some(custom),
             LoginMethod::Browser,
-            command,
+            source,
         ),
     };
-    if let Some(argv) = &command {
-        if provider.auth() != Auth::ApiKey {
-            return Err("--key-command is for providers that take an API key".into());
-        }
-        auth::command::verify(argv)
-            .await
-            .map_err(|error| error.to_string())?;
+    if !matches!(provider.auth(), Auth::ApiKey(_)) {
+        cli::require_stdin(source.as_ref())?;
     }
-    let update = match custom {
-        Some(custom) => Some(
-            provider::CustomUpdate::prepare(config, provider.name(), Some(custom))
-                .await
-                .map_err(|error| format!("cannot prepare the provider: {error}"))?,
-        ),
-        None => None,
-    };
     let credential = match provider.auth() {
         Auth::None => None,
         Auth::External => {
@@ -245,23 +232,26 @@ async fn login(
                     .into(),
             );
         }
-        Auth::ApiKey if let Some(argv) = command => Some(Credential::Command {
-            endpoint: provider
-                .endpoint()
-                .expect("API key providers use HTTP")
-                .to_string(),
-            argv,
+        Auth::ApiKey(endpoint) => Some(match source {
+            Some(source) => {
+                let binding = auth::Binding {
+                    endpoint: endpoint.to_string(),
+                    source,
+                };
+                binding.verify().await?;
+                Credential::Bound(binding)
+            }
+            None => {
+                let mut text = String::new();
+                input
+                    .take(64 * 1024)
+                    .read_to_string(&mut text)
+                    .map_err(|error| format!("cannot read the key from stdin: {error}"))?;
+                Credential::ApiKey {
+                    key: auth::api_key(&text).map_err(|error| error.to_string())?,
+                }
+            }
         }),
-        Auth::ApiKey => {
-            let mut text = String::new();
-            input
-                .take(64 * 1024)
-                .read_to_string(&mut text)
-                .map_err(|error| format!("cannot read the key from stdin: {error}"))?;
-            Some(Credential::ApiKey {
-                key: auth::api_key(&text).map_err(|error| error.to_string())?,
-            })
-        }
         Auth::Chatgpt => {
             let client = crate::http_client::new();
             let tokens = match method {
@@ -275,8 +265,22 @@ async fn login(
             Some(Credential::Chatgpt(tokens))
         }
     };
+    let update = match custom {
+        Some(custom) => Some(
+            provider::CustomUpdate::prepare(config, provider.name(), Some(custom))
+                .await
+                .map_err(|error| format!("cannot prepare the provider: {error}"))?,
+        ),
+        None => None,
+    };
     let saved = match (&credential, provider.auth()) {
-        (Some(Credential::Command { .. }), _) => "key command",
+        (
+            Some(Credential::Bound(auth::Binding {
+                source: auth::CredentialSource::Command { .. },
+                ..
+            })),
+            _,
+        ) => "key command",
         (_, Auth::None) => "keyless provider",
         _ => "credentials",
     };

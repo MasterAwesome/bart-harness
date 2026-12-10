@@ -17,6 +17,29 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
         &["--surprise"],
         &["login", "chatgpt", "--url", "http://x"],
         &["login", "chat:local"],
+        &[
+            "login",
+            "work",
+            "--header",
+            "x-tenant: a",
+            "--header-command",
+            "X-Tenant",
+            "date",
+        ],
+        &["login", "work", "--header", "x-key: one\ntwo"],
+        &["login", "work", "--header", "Host: example.com"],
+        &["login", "work", "--header", "missing-colon"],
+        &["login", "work", "--header-command", "x-key", "echo '"],
+        &[
+            "login",
+            "work",
+            "--header",
+            "x-key: a",
+            "--key-command",
+            "--",
+            "date",
+        ],
+        &["login", "chatgpt", "--header", "x-key: a"],
         &["login", "work", "--device"],
         &["login", "work", "--key-command"],
         &["login", "work", "--key-command", "--"],
@@ -125,7 +148,7 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
                 url: "http://h/v1".into(),
                 key: false,
             },
-            command: None,
+            source: None,
         })
     );
     assert_eq!(
@@ -142,12 +165,16 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
         .unwrap(),
         Invocation::Login(Login::Key {
             name: "work".into(),
-            command: Some(vec![
-                "op".into(),
-                "read".into(),
-                "--no-newline".into(),
-                "op://v/k".into()
-            ]),
+            source: Some(CredentialSource::Command {
+                argv: vec![
+                    "op".into(),
+                    "read".into(),
+                    "--no-newline".into(),
+                    "op://v/k".into()
+                ]
+                .try_into()
+                .unwrap()
+            }),
         })
     );
     assert_eq!(
@@ -168,14 +195,16 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
                 url: "http://h/v1".into(),
                 key: true,
             },
-            command: Some(vec!["get-token".into()]),
+            source: Some(CredentialSource::Command {
+                argv: vec!["get-token".into()].try_into().unwrap()
+            }),
         })
     );
     assert_eq!(
         parsed(&["login", "work"]).unwrap(),
         Invocation::Login(Login::Key {
             name: "work".into(),
-            command: None
+            source: None
         })
     );
 }

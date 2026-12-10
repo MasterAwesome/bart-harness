@@ -2,6 +2,7 @@ use clap::{Args, CommandFactory as _, Parser, Subcommand, builder::NonEmptyStrin
 
 use crate::{
     approval::Mode,
+    auth::{self, CredentialSource, HeaderSource, HeaderSources},
     confinement::Network,
     provider::{Custom, HttpProtocol},
 };
@@ -247,6 +248,21 @@ struct LoginArgs {
     )]
     key_command: bool,
     #[arg(
+        long,
+        value_name = "NAME: VALUE",
+        conflicts_with_all = ["key_command", "no_key", "device"],
+        help = "Use this header instead of protocol authentication (repeatable)"
+    )]
+    header: Vec<String>,
+    #[arg(
+        long,
+        num_args = 2,
+        value_names = ["NAME", "COMMAND"],
+        conflicts_with_all = ["key_command", "no_key", "device"],
+        help = "Get an HTTP header value from a quoted program and arguments (repeatable; no shell)"
+    )]
+    header_command: Vec<String>,
+    #[arg(
         last = true,
         value_name = "COMMAND",
         requires = "key_command",
@@ -270,13 +286,25 @@ pub(crate) enum Login {
     Chatgpt(LoginMethod),
     Key {
         name: String,
-        command: Option<Vec<String>>,
+        source: Option<CredentialSource>,
     },
     Custom {
         name: String,
         config: Custom,
-        command: Option<Vec<String>>,
+        source: Option<CredentialSource>,
     },
+}
+
+pub(crate) fn require_stdin(source: Option<&CredentialSource>) -> Result<(), String> {
+    match source {
+        None => Ok(()),
+        Some(CredentialSource::Command { .. }) => {
+            Err("--key-command is for providers that take an API key".into())
+        }
+        Some(CredentialSource::Headers { .. }) => {
+            Err("custom headers are for API key providers".into())
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -369,9 +397,40 @@ fn login_target(login: LoginArgs) -> Result<Login, String> {
         no_key,
         device,
         key_command,
+        header,
+        header_command,
         command,
     } = login;
-    let command = key_command.then_some(command);
+    let mut headers = HeaderSources::new();
+    let mut insert = |key, source| {
+        let name = auth::header_name(key)?;
+        if headers.insert(name.clone(), source).is_some() {
+            return Err(format!("duplicate header {name}"));
+        }
+        Ok(())
+    };
+    for line in &header {
+        let (key, text) = line.split_once(':').ok_or("--header takes 'Name: value'")?;
+        insert(key, HeaderSource::Literal(auth::header_value(text)?))?;
+    }
+    for [key, text] in header_command.as_chunks::<2>().0 {
+        let command = shlex::split(text).ok_or("invalid quoting in --header-command")?;
+        insert(
+            key,
+            HeaderSource::Command {
+                command: command.try_into()?,
+            },
+        )?;
+    }
+    let source = if key_command {
+        Some(CredentialSource::Command {
+            argv: command.try_into()?,
+        })
+    } else if headers.is_empty() {
+        None
+    } else {
+        Some(CredentialSource::Headers { headers })
+    };
     if let Some((protocol, name)) = target.split_once(':') {
         if device {
             return Err("--device is for chatgpt".into());
@@ -394,16 +453,14 @@ fn login_target(login: LoginArgs) -> Result<Login, String> {
                 url,
                 key: !no_key,
             },
-            command,
+            source,
         });
     }
     if url.is_some() || no_key {
         return Err("--url and --no-key are for a new `<protocol>:<name>` provider".into());
     }
     Ok(if target == "chatgpt" {
-        if command.is_some() {
-            return Err("--key-command is for providers that take an API key".into());
-        }
+        require_stdin(source.as_ref())?;
         Login::Chatgpt(if device {
             LoginMethod::Device
         } else {
@@ -414,7 +471,7 @@ fn login_target(login: LoginArgs) -> Result<Login, String> {
     } else {
         Login::Key {
             name: target,
-            command,
+            source,
         }
     })
 }

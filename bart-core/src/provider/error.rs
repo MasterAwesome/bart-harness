@@ -62,11 +62,12 @@ impl Error {
         Self::Credential("the credential does not belong to this provider".into())
     }
 
-    pub(super) fn reject_command<'a>(
+    pub(super) fn reject_credential<'a>(
         &self,
         credential: Option<&'a Resolved>,
     ) -> Option<&'a crate::auth::command::Issued> {
-        if let Some(Resolved::Command(issued)) = credential
+        if let Some(Resolved::Issued(issued)) = credential
+            && issued.refreshable()
             && matches!(
                 self,
                 Self::Http {
@@ -86,7 +87,10 @@ impl Error {
         if let Self::Transport(error) = self {
             return Self::Transport(error.without_url());
         }
-        let secret = credential.map_or("", |credential| credential.secret().expose());
+        let secret = match credential.map(Resolved::material) {
+            Some(super::MaterialRef::Key(key)) => key.expose(),
+            _ => "",
+        };
         let clean = |text: &mut String| *text = crate::terminal_text::printable(text, &[secret]);
         match &mut self {
             Self::Http { message, .. }

@@ -76,6 +76,14 @@ bart login openai --key-command -- secret-tool lookup service openai
 
 The first example adds a provider; the second updates an existing one. Bart stores the command and arguments, not the key. Use a trusted helper that runs non-interactively on the host and prints only the key. Keep secrets out of its arguments.
 
+Use custom headers instead of the provider’s default authentication:
+
+```sh
+bart login chat:work --url https://gateway.example/v1 \
+  --header 'X-Tenant: finance' \
+  --header-command X-Gateway-Token 'op read "op://Work/Gateway Service/token"'
+```
+
 Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** / **Alt+-** while typing), and list available `provider/model` pairs with `bart models`. Use `bart models <provider>` for model names and supported effort levels.
 
 ## CLI and scripting

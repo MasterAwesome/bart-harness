@@ -2,7 +2,7 @@ use reqwest::Client;
 
 use super::{
     Error, HttpEndpoint, Observer, Request, Tools, chatgpt, claude_code, credential, finish, http,
-    refresh_command,
+    refresh_credential,
 };
 use crate::{
     auth::Store,
@@ -139,9 +139,9 @@ impl Transport {
             if let Some(issued) = result
                 .as_ref()
                 .err()
-                .and_then(|error| error.reject_command(credential))
+                .and_then(|error| error.reject_credential(credential))
                 && std::mem::take(&mut replay)
-                && let Some(fresh) = refresh_command(store, request.provider, issued).await?
+                && let Some(fresh) = refresh_credential(store, request.provider, issued).await?
             {
                 resolved = Some(fresh);
                 continue;

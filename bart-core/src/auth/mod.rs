@@ -39,9 +39,72 @@ impl fmt::Debug for Secret {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Credential {
-    ApiKey { key: Secret },
+    ApiKey {
+        key: Secret,
+    },
     Chatgpt(chatgpt::Tokens),
-    Command { endpoint: String, argv: Vec<String> },
+    #[serde(untagged)]
+    Bound(Binding),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub endpoint: String,
+    #[serde(flatten)]
+    pub source: CredentialSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CredentialSource {
+    Command { argv: command::Helper },
+    Headers { headers: HeaderSources },
+}
+
+pub type HeaderSources = BTreeMap<String, HeaderSource>;
+pub(crate) type HeaderValues = BTreeMap<String, Secret>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum HeaderSource {
+    Literal(Secret),
+    Command { command: command::Helper },
+}
+
+pub fn header_name(input: &str) -> Result<String, String> {
+    let name = reqwest::header::HeaderName::from_bytes(input.as_bytes())
+        .map_err(|_| "invalid HTTP header name")?;
+    match name.as_str() {
+        "accept"
+        | "accept-encoding"
+        | "anthropic-version"
+        | "connection"
+        | "content-length"
+        | "content-type"
+        | "host"
+        | "keep-alive"
+        | "proxy-authorization"
+        | "proxy-connection"
+        | "te"
+        | "trailer"
+        | "transfer-encoding"
+        | "upgrade" => Err(format!("Bart manages header {name}")),
+        _ => Ok(name.to_string()),
+    }
+}
+
+pub fn header_value(text: &str) -> Result<Secret, String> {
+    let text = text.trim_matches([' ', '\t']);
+    if text.is_empty()
+        || text.len() > 4096
+        || !text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    {
+        return Err(
+            "a header value must be one nonempty line of printable ASCII of at most 4096 bytes"
+                .into(),
+        );
+    }
+    Ok(Secret(text.into()))
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +135,6 @@ pub enum Error {
         column: usize,
     },
     InvalidApiKey,
-    KeyCommand(String),
     Login(String),
     Http {
         status: reqwest::StatusCode,
@@ -106,7 +168,6 @@ impl fmt::Display for Error {
                 )
             }
             Self::InvalidApiKey => f.write_str("an API key must be one token of printable ASCII"),
-            Self::KeyCommand(problem) => f.write_str(problem),
             Self::Login(problem) => write!(f, "login failed: {problem}"),
             Self::Http { status, message } => {
                 write!(f, "authorization server returned {status}: {message}")
@@ -145,7 +206,7 @@ pub fn api_key(input: &str) -> Result<Secret, Error> {
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,
-    commands: Arc<command::Cache>,
+    bindings: Arc<command::Cache>,
 }
 
 impl Store {
@@ -158,13 +219,13 @@ impl Store {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            commands: Arc::default(),
+            bindings: Arc::default(),
         }
     }
 
     pub fn load(&self) -> Result<Credentials, Error> {
         let credentials = self.read()?;
-        self.commands.retain(&credentials);
+        self.bindings.retain(&credentials);
         Ok(credentials)
     }
 
@@ -233,7 +294,7 @@ impl Locked {
             )));
         }
         persist::replace(&self.store.path, &text).map_err(Error::Replace)?;
-        self.store.commands.retain(credentials);
+        self.store.bindings.retain(credentials);
         Ok(())
     }
 }

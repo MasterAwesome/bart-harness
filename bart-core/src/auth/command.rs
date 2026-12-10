@@ -9,7 +9,9 @@ use std::{
 
 use tokio::{io::AsyncReadExt as _, sync::watch};
 
-use super::{Credential, Credentials, Error, Secret, Store};
+use super::{
+    Binding, Credential, CredentialSource, Credentials, HeaderSource, HeaderValues, Secret, Store,
+};
 use crate::{NOT_POISONED, supervise, terminal_text};
 
 const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
@@ -21,21 +23,18 @@ pub(super) struct Cache(Mutex<HashMap<String, Arc<Slot>>>);
 
 impl Cache {
     pub(super) fn retain(&self, credentials: &Credentials) {
-        self.0.lock().expect(NOT_POISONED).retain(|name, slot| {
-            matches!(credentials.providers.get(name), Some(Credential::Command { endpoint, argv })
-                if slot.endpoint == *endpoint && slot.argv == *argv)
-        });
+        self.0
+            .lock()
+            .expect(NOT_POISONED)
+            .retain(|name, slot| matches!(credentials.providers.get(name), Some(Credential::Bound(current)) if current == &slot.binding));
     }
 
-    fn slot(&self, name: &str, endpoint: &str, argv: &[String]) -> Arc<Slot> {
+    fn slot(&self, name: &str, binding: &Binding) -> Arc<Slot> {
         let mut slots = self.0.lock().expect(NOT_POISONED);
-        if let Some(slot) = slots
-            .get(name)
-            .filter(|slot| slot.endpoint == endpoint && slot.argv == argv)
-        {
+        if let Some(slot) = slots.get(name).filter(|slot| slot.binding == *binding) {
             return Arc::clone(slot);
         }
-        let slot = Arc::new(Slot::new(endpoint, argv));
+        let slot = Arc::new(Slot::new(binding));
         slots.insert(name.to_owned(), Arc::clone(&slot));
         slot
     }
@@ -44,22 +43,28 @@ impl Cache {
 #[derive(Clone, Debug)]
 pub(crate) enum IssueError {
     StaleBinding,
-    Command(Arc<str>),
+    Resolution(Arc<str>),
 }
 
 impl std::fmt::Display for IssueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::StaleBinding => f.write_str("the saved provider or key command changed"),
-            Self::Command(problem) => f.write_str(problem),
+            Self::StaleBinding => f.write_str("the saved provider or credential binding changed"),
+            Self::Resolution(problem) => f.write_str(problem),
         }
     }
 }
 
-type Outcome = Result<Arc<Secret>, IssueError>;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Material {
+    Key(Secret),
+    Headers(HeaderValues),
+}
+
+type Outcome = Result<Arc<Material>, IssueError>;
 
 enum Flight {
-    Ready(Arc<Secret>),
+    Ready(Arc<Material>),
     Run(watch::Sender<Option<Outcome>>),
     Wait(watch::Receiver<Option<Outcome>>),
 }
@@ -69,37 +74,35 @@ enum State {
     #[default]
     Idle,
     Running(watch::Receiver<Option<Outcome>>),
-    Ready(Arc<Secret>),
+    Ready(Arc<Material>),
 }
 
 struct Slot {
-    endpoint: String,
-    argv: Vec<String>,
+    binding: Binding,
     state: Mutex<State>,
 }
 
 impl Slot {
-    fn new(endpoint: &str, argv: &[String]) -> Self {
+    fn new(binding: &Binding) -> Self {
         Self {
-            endpoint: endpoint.to_owned(),
-            argv: argv.to_vec(),
+            binding: binding.clone(),
             state: Mutex::default(),
         }
     }
 
     async fn issue(
         self: &Arc<Self>,
-        current: impl Fn(&[String]) -> bool,
+        current: impl Fn(&Binding) -> bool,
     ) -> Result<Issued, IssueError> {
-        let issued = |key| Issued {
-            key,
+        let issued = |material| Issued {
+            material,
             slot: Arc::clone(self),
         };
         loop {
             let flight = {
                 let mut state = self.state.lock().expect(NOT_POISONED);
                 match &*state {
-                    State::Ready(key) => Flight::Ready(Arc::clone(key)),
+                    State::Ready(material) => Flight::Ready(Arc::clone(material)),
                     State::Running(receiver) if !receiver.is_closed() => {
                         Flight::Wait(receiver.clone())
                     }
@@ -111,14 +114,14 @@ impl Slot {
                 }
             };
             let outcome = match flight {
-                Flight::Ready(key) => Ok(key),
+                Flight::Ready(material) => Ok(material),
                 Flight::Run(sender) => {
-                    let outcome = if current(&self.argv) {
-                        let result = run(&self.argv).await;
-                        if current(&self.argv) {
+                    let outcome = if current(&self.binding) {
+                        let result = self.binding.material().await;
+                        if current(&self.binding) {
                             result
                                 .map(Arc::new)
-                                .map_err(|error| IssueError::Command(error.into()))
+                                .map_err(|error| IssueError::Resolution(error.into()))
                         } else {
                             Err(IssueError::StaleBinding)
                         }
@@ -127,7 +130,7 @@ impl Slot {
                     };
                     let mut state = self.state.lock().expect(NOT_POISONED);
                     *state = match &outcome {
-                        Ok(key) => State::Ready(Arc::clone(key)),
+                        Ok(material) => State::Ready(Arc::clone(material)),
                         Err(_) => State::Idle,
                     };
                     sender.send_replace(Some(outcome.clone()));
@@ -140,7 +143,7 @@ impl Slot {
                     outcome.as_ref().expect("completed flight").clone()
                 }
             };
-            if !current(&self.argv) {
+            if !current(&self.binding) {
                 return Err(IssueError::StaleBinding);
             }
             return outcome.map(issued);
@@ -149,25 +152,34 @@ impl Slot {
 }
 
 pub(crate) struct Issued {
-    key: Arc<Secret>,
+    material: Arc<Material>,
     slot: Arc<Slot>,
 }
 
 impl Issued {
-    pub(crate) fn key(&self) -> &Secret {
-        &self.key
+    pub(crate) fn material(&self) -> &Material {
+        &self.material
+    }
+
+    pub(crate) fn refreshable(&self) -> bool {
+        match &self.slot.binding.source {
+            CredentialSource::Headers { headers } => headers
+                .values()
+                .any(|s| matches!(s, HeaderSource::Command { .. })),
+            CredentialSource::Command { .. } => true,
+        }
     }
 
     pub(crate) fn reject(&self) {
         let mut state = self.slot.state.lock().expect(NOT_POISONED);
-        if matches!(&*state, State::Ready(key) if Arc::ptr_eq(key, &self.key)) {
+        if matches!(&*state, State::Ready(material) if Arc::ptr_eq(material, &self.material)) {
             *state = State::Idle;
         }
     }
 
     pub(crate) async fn refresh(
         &self,
-        current: impl Fn(&[String]) -> bool,
+        current: impl Fn(&Binding) -> bool,
     ) -> Result<Self, IssueError> {
         self.slot.issue(current).await
     }
@@ -179,40 +191,68 @@ impl std::fmt::Debug for Issued {
     }
 }
 
-pub async fn verify(argv: &[String]) -> Result<(), Error> {
-    run(argv).await.map(drop).map_err(Error::KeyCommand)
-}
-
 pub(crate) async fn resolve(
     store: &Store,
     name: &str,
-    endpoint: &str,
-    argv: &[String],
-    current: impl Fn(&[String]) -> bool,
+    binding: &Binding,
+    current: impl Fn(&Binding) -> bool,
 ) -> Result<Issued, IssueError> {
-    store
-        .commands
-        .slot(name, endpoint, argv)
-        .issue(current)
-        .await
+    store.bindings.slot(name, binding).issue(current).await
 }
 
-fn validate(argv: &[String]) -> Result<(&str, &[String]), String> {
-    let Some((program, arguments)) = argv
-        .split_first()
-        .filter(|(program, _)| !program.is_empty())
-    else {
-        return Err("a key command needs a program".into());
-    };
-    if argv.iter().any(|arg| arg.contains('\0')) {
-        return Err("a key command cannot contain NUL bytes".into());
+impl Binding {
+    async fn material(&self) -> Result<Material, String> {
+        match &self.source {
+            CredentialSource::Command { argv } => argv.key().await.map(Material::Key),
+            CredentialSource::Headers { headers } => {
+                resolve_headers(headers).await.map(Material::Headers)
+            }
+        }
     }
-    if program.contains('/') && !Path::new(program).is_absolute() {
-        return Err(
-            "a key command's program must be a name found on PATH or an absolute path".into(),
-        );
+
+    pub async fn verify(&self) -> Result<(), String> {
+        self.material().await.map(drop)
     }
-    Ok((program, arguments))
+}
+
+async fn resolve_headers(headers: &super::HeaderSources) -> Result<HeaderValues, String> {
+    if headers.is_empty() {
+        return Err("no credential headers supplied".into());
+    }
+    let mut values = HeaderValues::new();
+    for (key, source) in headers {
+        let key = super::header_name(key)?;
+        if values.contains_key(&key) {
+            return Err(format!("duplicate header {key}"));
+        }
+        let resolved = match source {
+            HeaderSource::Literal(secret) => super::header_value(secret.expose())?,
+            HeaderSource::Command { command } => {
+                let (program, arguments) = command.parts()?;
+                let output = output(program, arguments).await?;
+                let line = output
+                    .strip_suffix("\r\n")
+                    .or_else(|| output.strip_suffix('\n'))
+                    .unwrap_or(&output);
+                super::header_value(line)?
+            }
+        };
+        values.insert(key, resolved);
+    }
+    Ok(values)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Helper(Vec<String>);
+
+impl TryFrom<Vec<String>> for Helper {
+    type Error = String;
+
+    fn try_from(argv: Vec<String>) -> Result<Self, String> {
+        let helper = Self(argv);
+        helper.parts()?;
+        Ok(helper)
+    }
 }
 
 struct Group(tokio::process::Child);
@@ -223,10 +263,45 @@ impl Drop for Group {
     }
 }
 
-async fn run(argv: &[String]) -> Result<Secret, String> {
-    let (program, arguments) = validate(argv)?;
+impl Helper {
+    fn parts(&self) -> Result<(&str, &[String]), String> {
+        let (program, arguments) = self
+            .0
+            .split_first()
+            .filter(|(p, _)| !p.is_empty())
+            .ok_or("a credential command needs a program")?;
+        if self.0.iter().any(|arg| arg.contains('\0')) {
+            return Err("a credential command cannot contain NUL bytes".into());
+        }
+        if program.contains('/') && !Path::new(program).is_absolute() {
+            return Err(
+                "a credential command's program must be a name found on PATH or an absolute path"
+                    .into(),
+            );
+        }
+        Ok((program, arguments))
+    }
+
+    async fn key(&self) -> Result<Secret, String> {
+        let (program, arguments) = self.parts()?;
+        let output = output(program, arguments).await?;
+        super::api_key(&output).map_err(|_| {
+            format!(
+                "credential command `{}` {}",
+                terminal_text::printable(program, &[]),
+                if output.trim_ascii().is_empty() {
+                    "printed no key"
+                } else {
+                    "did not print one token of printable ASCII of at most 4096 bytes"
+                }
+            )
+        })
+    }
+}
+
+async fn output(program: &str, arguments: &[String]) -> Result<String, String> {
     let shown = terminal_text::printable(program, &[]);
-    let failed = |problem: &str| format!("key command `{shown}` {problem}");
+    let failed = |problem: &str| format!("credential command `{shown}` {problem}");
     #[cfg(not(test))]
     let launcher =
         supervise::detached(program).map_err(|error| failed(&format!("cannot start: {error}")))?;
@@ -282,14 +357,7 @@ async fn run(argv: &[String]) -> Result<Secret, String> {
     if !status.success() {
         return Err(failed(&exit_problem(status, &errors)));
     }
-    let output = String::from_utf8_lossy(&output);
-    super::api_key(&output).map_err(|_| {
-        failed(if output.trim_ascii().is_empty() {
-            "printed no key"
-        } else {
-            "did not print one token of printable ASCII of at most 4096 bytes"
-        })
-    })
+    String::from_utf8(output).map_err(|_| failed("did not print valid UTF-8"))
 }
 
 async fn stderr_prefix(mut stderr: tokio::process::ChildStderr) -> io::Result<Vec<u8>> {

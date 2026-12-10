@@ -99,13 +99,49 @@ fn key_command_login_verifies_before_writing_and_stores_the_binding_not_the_key(
     assert_eq!(std::fs::read_to_string(&auth).unwrap(), saved_auth);
     assert_eq!(std::fs::read(&providers).unwrap(), saved_providers);
 
+    let (ok, stderr) = bart(&[
+        "login",
+        "gw",
+        "--header",
+        "X-Tenant: --example:finance",
+        "--header-command",
+        "X-Token",
+        &format!("cat '{key_file}'"),
+    ]);
+    assert!(ok && !stderr.contains(secret), "{stderr}");
+    let saved_headers = std::fs::read_to_string(&auth).unwrap();
+    assert!(!saved_headers.contains(secret));
+    let stored: serde_json::Value = serde_json::from_str(&saved_headers).unwrap();
+    assert_eq!(
+        stored["providers"]["gw"]["headers"]["x-tenant"],
+        "--example:finance"
+    );
+    let (ok, stderr) = bart(&[
+        "login",
+        "gw",
+        "--header-command",
+        "X-Token",
+        "printf 'first\\nsecond'",
+    ]);
+    assert!(!ok && !stderr.contains("first"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&auth).unwrap(), saved_headers);
+
+    for args in [
+        &["login", "gw", "--header", "X-Token:  \t "][..],
+        &["login", "gw", "--header-command", "X-Token", "printf '   '"],
+    ] {
+        let (ok, stderr) = bart(args);
+        assert!(!ok && stderr.contains("nonempty"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), saved_headers);
+    }
+
     let (ok, stderr) = login("gw", "", &["cat", key_file]);
     assert!(ok, "{stderr}");
     assert!(!std::fs::read_to_string(&auth).unwrap().contains(secret));
     std::fs::remove_file(&secret_path).unwrap();
     let (ok, stderr) = bart(&["models", "gw"]);
     assert!(
-        !ok && stderr.contains("key command `cat` exited with status 1"),
+        !ok && stderr.contains("credential command `cat` exited with status 1"),
         "{stderr}"
     );
     assert!(!stderr.contains(key_file), "{stderr}");

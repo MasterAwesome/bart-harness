@@ -137,10 +137,10 @@ impl<'a> HttpEndpoint<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Auth {
+pub enum Auth<'a> {
     Chatgpt,
     External,
-    ApiKey,
+    ApiKey(&'a Url),
     None,
 }
 
@@ -184,11 +184,15 @@ impl Provider {
         }
     }
 
-    pub fn auth(&self) -> Auth {
-        match self.kind {
+    pub fn auth(&self) -> Auth<'_> {
+        match &self.kind {
             Kind::Chatgpt(_) => Auth::Chatgpt,
             Kind::Claude => Auth::External,
-            Kind::Custom { key: true, .. } => Auth::ApiKey,
+            Kind::Custom {
+                endpoint,
+                key: true,
+                ..
+            } => Auth::ApiKey(endpoint),
             Kind::Custom { key: false, .. } => Auth::None,
         }
     }
@@ -603,47 +607,54 @@ fn unix_now() -> i64 {
 
 enum Resolved {
     ApiKey(Secret),
-    Command(auth::command::Issued),
+    Issued(auth::command::Issued),
     Chatgpt(auth::chatgpt::Tokens),
 }
 
 impl Resolved {
-    fn secret(&self) -> &Secret {
+    fn material(&self) -> MaterialRef<'_> {
+        use auth::command::Material;
         match self {
-            Self::ApiKey(key) => key,
-            Self::Command(issued) => issued.key(),
-            Self::Chatgpt(tokens) => &tokens.access,
+            Self::ApiKey(key) => MaterialRef::Key(key),
+            Self::Issued(issued) => match issued.material() {
+                Material::Key(key) => MaterialRef::Key(key),
+                Material::Headers(headers) => MaterialRef::Headers(headers),
+            },
+            Self::Chatgpt(tokens) => MaterialRef::Key(&tokens.access),
         }
     }
 }
 
-fn command_is_current(store: &Store, provider: &Provider, argv: &[String]) -> bool {
-    let name = provider.name();
-    let endpoint = provider.endpoint().expect("API key providers use HTTP");
-    Provider::named(name, store.config_dir()).is_ok_and(|saved| saved == *provider)
-        && store.load().is_ok_and(|saved| {
-            matches!(saved.providers.get(name), Some(Credential::Command { endpoint: saved_endpoint, argv: saved_argv })
-                if saved_endpoint == endpoint.as_str() && saved_argv == argv)
-        })
+enum MaterialRef<'a> {
+    Key(&'a Secret),
+    Headers(&'a auth::HeaderValues),
 }
 
-async fn refresh_command(
+fn binding_is_current(store: &Store, provider: &Provider, binding: &auth::Binding) -> bool {
+    let name = provider.name();
+    Provider::named(name, store.config_dir()).is_ok_and(|saved| saved == *provider)
+        && store
+            .load()
+            .is_ok_and(|saved| matches!(saved.providers.get(name), Some(Credential::Bound(current)) if current == binding))
+}
+
+async fn refresh_credential(
     store: &Store,
     provider: &Provider,
     issued: &auth::command::Issued,
 ) -> Result<Option<Resolved>, Error> {
     match issued
-        .refresh(|argv| command_is_current(store, provider, argv))
+        .refresh(|binding| binding_is_current(store, provider, binding))
         .await
     {
-        Ok(fresh) => Ok(Some(Resolved::Command(fresh))),
+        Ok(fresh) => Ok(Some(Resolved::Issued(fresh))),
         Err(auth::command::IssueError::StaleBinding) => Ok(None),
-        Err(error) => Err(command_error(provider.name(), &error)),
+        Err(error) => Err(binding_error(provider.name(), &error)),
     }
 }
 
-fn command_error(name: &str, error: &auth::command::IssueError) -> Error {
-    Error::Credential(format!("cannot get the key for {name}: {error}"))
+fn binding_error(name: &str, error: &auth::command::IssueError) -> Error {
+    Error::Credential(format!("cannot resolve credentials for {name}: {error}"))
 }
 
 async fn credential(
@@ -667,24 +678,17 @@ async fn credential(
                 .map_err(|error| Error::Credential(error.to_string()))
         }
         (Auth::Chatgpt, Some(Credential::Chatgpt(tokens))) => Ok(Resolved::Chatgpt(tokens.clone())),
-        (Auth::ApiKey, Some(Credential::ApiKey { key })) => Ok(Resolved::ApiKey(key.clone())),
-        (
-            Auth::ApiKey,
-            Some(Credential::Command {
-                endpoint: saved_endpoint,
-                argv,
-            }),
-        ) => {
-            let endpoint = provider.endpoint().expect("API key providers use HTTP");
-            if saved_endpoint != endpoint.as_str() {
-                return Err(command_error(key, &auth::command::IssueError::StaleBinding));
+        (Auth::ApiKey(_), Some(Credential::ApiKey { key })) => Ok(Resolved::ApiKey(key.clone())),
+        (Auth::ApiKey(endpoint), Some(Credential::Bound(binding))) => {
+            if binding.endpoint != endpoint.as_str() {
+                return Err(binding_error(key, &auth::command::IssueError::StaleBinding));
             }
-            auth::command::resolve(store, key, endpoint.as_str(), argv, |argv| {
-                command_is_current(store, provider, argv)
+            auth::command::resolve(store, key, binding, |binding| {
+                binding_is_current(store, provider, binding)
             })
             .await
-            .map(Resolved::Command)
-            .map_err(|error| command_error(key, &error))
+            .map(Resolved::Issued)
+            .map_err(|error| binding_error(key, &error))
         }
         _ => Err(Error::Credential(missing())),
     };
