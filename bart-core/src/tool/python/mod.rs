@@ -128,37 +128,29 @@ fn header(surface: &Surface) -> String {
         ""
     };
     format!(
-        "python is your only tool; call {builtin_list} directly inside Python code (already in \
-         scope). Plain synchronous Python 3 (not Jupyter or IPython: no !cmd, %magic, ? \
-         syntax, or top-level await). Variables, imports, and functions last until restart=True \
-         (importlib.reload(m) after editing an imported module). Already imported: collections, \
-         json, os, pathlib, re, sys, time.\n\n\
-         Idiomatic Bart cell (batch independent calls in one cell). To see an @auto_display \
-         result, write the call as a standalone statement: Bart shows its view automatically, \
-         even for multiple calls per cell or calls inside loops. Don't assign or wrap it in print() \
-         just to show the result. Use print() for values your Python code computes.\n\n\
-         \x20   read(\"SPEC.md\")\n\
-         \x20   read(\"src/ledger.py\", offset=40, limit=30)\n\
-         \x20   run([\"git\", \"status\", \"--short\"], check=True)\n\
-         \x20   edit(\"cfg.py\", [(\"RETRIES = 2\", \"RETRIES = 3\"), (\"TIMEOUT = 10\", \"TIMEOUT = 20\")]){web_example}{mcp_example}\n\n\
-         Split cells only when an observation decides the next step. Use read() for files (prefer \
-         over open().read() or cat), write()/edit() for changes, and Python directly for \
-         parsing/computation (not python -c); reserve run() for CLI tools, builds, and tests.\n\n\
-         A cell is not transactional: writes, edits, commands and MCP calls that finished before \
-         an exception stay in effect. Do not call os.chdir(): read, write, edit and open follow \
-         it, but run and bg_run keep resolving from the session directory; pass paths or cwd=. \
-         Do not rebind cell, image, paste or history; they stay hidden until you del the name.\n\n\
-         Size: a cell shows up to {output_kib} KiB. A longer one ends with how much was \
-         shown and the call that shows the next part, cell[N].remaining().\n\n\
-         Timeout: {cell_secs}s of Python execution per cell; waiting inside run(){wait_note} \
-         pauses this timer up to that call's timeout (use bg_run for unbounded work). The result \
-         says whether a timed-out cell stopped; a cell that is still running makes the next call \
-         wait for it unless restart is true.\n\n\
-         cell[N].output and cell[N].run[M] are the saved files, usable without printing: \
-         for line in open(cell[N].output) reads large JSONL; read(path, offset, limit) shows a slice.\n\n\
-         The stub below documents the built-in helpers. Call them; do not redeclare them.\n\n\
-         ```python\n# builtins.pyi: Bart additions. @auto_display marks helpers that print a view when called bare.\n",
-        output_kib = super::OUTPUT_BUDGET_BYTES / 1024,
+        r#"Your only tool is a persistent Python 3 interpreter. Call {builtin_list} directly.
+Use synchronous Python without IPython syntax or top-level await. Variables, functions and imports persist until the interpreter restarts.
+Already available: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
+
+Call @auto_display helpers as standalone statements to see their formatted results, including inside loops. Assign a result to process it in Python or keep large data out of context. Use print() for computed values.
+
+Group independent work when practical. Inspect results before dependent steps.
+For unfamiliar data, check sizes, keys and a small sample first. Filter or summarize large files and logs in Python before printing.
+
+    read("SPEC.md", limit=80)
+    read("src/ledger.py", offset=40, limit=30)
+    run(["rg", "-n", r"retry|timeout", "src"], check=False, head=30){web_example}{mcp_example}
+
+Use Python directly for computation and parsing, edit() or write() for changes, and run() for external programs. For uncertain dependencies, check shutil.which("cmd") or importlib.util.find_spec("module"). After editing an imported module, use importlib.reload(m) or test in a fresh process with run([sys.executable, ...], check=True).
+
+Earlier effects survive runtime errors. Pass paths or cwd= instead of changing directory. Avoid shadowing cell, image, paste or history.
+When output is clipped, follow the continuation notice or use the saved files directly, e.g. read(cell[N].output, offset=-30).
+The {cell_secs}s cell timer pauses during run(){wait_note} up to the call's timeout. If a cell is still running after timeout, the next call waits for it unless you restart the interpreter.
+
+The stub below documents built-ins. Call them directly.
+
+```python
+"#,
         cell_secs = CELL_TIMEOUT.as_secs(),
     )
 }
@@ -389,7 +381,8 @@ class _Mcp:
         """Search by action first: mcp.find(query="search issues") displays call-ready
         matches. Scope to a server you know with mcp.find("github", query="search issues").
         Browse with mcp.find("github") only if you don't know what to search for.
-        Use mcp.find("github/search_issues") for an exact tool or mcp.find() for servers.
+        Check unfamiliar tools with mcp.find("github", query=...) instead of guessing arguments;
+        mcp.find("github/search_issues") requires a known exact tool name (raises BartError if absent), and mcp.find() lists servers.
         All forms print results and return None. In contracts, ? marks optional keys,
         = shows a default, format is a hint, extra keys are allowed unless restricted,
         and omitted -> means Any (inspect result before indexing).
@@ -397,14 +390,14 @@ class _Mcp:
         list(prefix=[...], rest=...) constrains positions, not length. rules is exact JSON Schema."""
     @auto_display
     def batch(self, entries: list[tuple[str, dict[str, Any]] | list[Any]], /) -> list[dict[str, Any]]:
-        """Run 2+ independent MCP calls concurrently. To inspect the results, call it bare:
+        """Run 2+ independent MCP calls concurrently (prefer over a loop of mcp() calls; one error will not abort siblings). Call bare:
             mcp.batch([("weather/get", {{"city": "Oslo"}}), ("weather/get", {{"city": "Lyon"}})])
 
         Bart shows a compact JSON array{bare_images}: one row per input, in input order,
         including failures. Each row has target, status, and either value (ok) or
         error (not_sent, tool_error, unknown). No print, loop, or custom headings needed.
-        Capture the result only for Python processing (e.g. filtering or passing values
-        to a later call){capture_reason}. Capturing skips the JSON view;
+        Assign only when Python filters or passes values to a later call{capture_reason}.
+        Assigning skips the JSON view{bare_images};
         notes still appear, and images are saved as image[N]{captured_images}.
 
         Use {{}} for empty arguments. Invalid entry shapes reject the batch before dispatch.
@@ -413,8 +406,9 @@ class _Mcp:
     @auto_display
     def __call__(self, target: str, arguments: dict[str, Any], /) -> Any:
         """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to see the result as compact JSON{bare_images}.
-        Capture the result only for Python processing{capture_reason}. Capturing skips the JSON view;
-        notes still appear, and images are saved as image[N]{captured_images}.
+        Returns structured data when the tool provides it, otherwise a str (parse with json.loads if the text is JSON).
+        Assign only when Python parses or branches on it{capture_reason}; assigning skips the JSON view{bare_images},
+        while notes still appear and images are saved as image[N]{captured_images}.
         Use mcp("server/tool", {{}}) for empty arguments, and mcp.batch([...]) for 2+ independent calls.
         A tool error raises BartError. If a call that changes something fails midway, check the remote state before repeating it."""
 

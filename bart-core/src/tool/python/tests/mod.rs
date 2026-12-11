@@ -1655,16 +1655,20 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                     assert_eq!(text.contains("web_search"), web_search, "{case}");
                     assert_eq!(text.contains("def find("), mcp, "{case}");
                     assert_eq!(text.contains("def batch("), mcp, "{case}");
-                    let stub = text
-                        .split_once("```python\n")
-                        .and_then(|(_, rest)| rest.split_once("```"))
-                        .expect("one Python block")
-                        .0;
+                    assert_eq!(text.contains("mcp.batch("), mcp, "{case}");
+                    let (intro, block) = text.split_once("```python\n").expect("Python stub");
+                    let examples = intro
+                        .lines()
+                        .filter(|line| line.starts_with("    "))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let (stub, _) = block.split_once("```").expect("closed Python stub");
                     let mut parse = std::process::Command::new("python3")
                         .args([
                             "-I",
                             "-c",
-                            "import ast, sys; ast.parse(sys.stdin.read(), feature_version=(3, 10))",
+                            "import ast, sys, textwrap; ast.parse(textwrap.dedent(sys.argv[1]), feature_version=(3, 10)); ast.parse(sys.stdin.read(), feature_version=(3, 10))",
+                            &examples,
                         ])
                         .stdin(std::process::Stdio::piped())
                         .spawn()
@@ -3435,6 +3439,18 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
         assert!(text.contains("build.wait() instead"));
         assert!(text.contains("def wait(self"));
     }
+}
+
+#[tokio::test]
+async fn missing_module_identifies_the_interpreter_and_allows_a_dependency_probe() {
+    let dir = TempDir::new("missing-module");
+    let context = files(dir.path());
+    let python = Box::pin(cell(&context, "print(sys.executable)")).await;
+    let failure = Box::pin(cell(&context, "import bart_missing_fixture")).await;
+    assert!(failure.is_error());
+    assert!(failure.text.contains(&python.text));
+    assert!(failure.text.contains("bart_missing_fixture"));
+    Box::pin(text(&context, "print(importlib.util.find_spec('bart_missing_fixture'), shutil.which('bart_missing_fixture'))", "None None")).await;
 }
 
 #[tokio::test]

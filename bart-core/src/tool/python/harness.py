@@ -7,14 +7,16 @@ import codecs
 import functools
 import itertools
 import io
-import importlib
+import importlib.util
 import json
 import linecache
+import math
 import os
 import pathlib
 import re
 import signal
 import shlex
+import shutil
 import site
 import stat
 import sys
@@ -1866,14 +1868,15 @@ class _ExpressionDisplay(ast.NodeTransformer):
 
 helpers = dict(vars(builtins), **bart_builtins)
 # Common words: a cell's own binding of one of these wins instead of being removed.
-helpers.update(cell=cell, image=image, paste=paste, history=history)
+helpers.update(cell=cell, image=image, paste=paste, history=history, Path=pathlib.Path)
 helpers.update({
     _DISPLAY_HOOK: _display_value,
     _VIEW_CALLABLE_HOOK: _view_callable,
     _PRINT_OR_DISPLAY_HOOK: _print_or_display,
 })
-namespace = {"__name__": "__main__", "__builtins__": helpers, "collections": collections, "json": json,
-             "os": os, "pathlib": pathlib, "re": re, "sys": sys, "time": time}
+namespace = {"__name__": "__main__", "__builtins__": helpers, "collections": collections,
+             "importlib": importlib, "json": json,
+             "math": math, "os": os, "pathlib": pathlib, "re": re, "shutil": shutil, "sys": sys, "time": time}
 
 
 def restore():
@@ -1987,6 +1990,8 @@ def execute_cell(code, diffs, cell_number):
         if (sys.version_info < (3, 12) and isinstance(failure, NameError)
                 and failure.name in sys.stdlib_module_names):
             text = f"{text.rstrip()}. Did you forget to import '{failure.name}'?\n"
+        if isinstance(failure, ModuleNotFoundError) and failure.name:
+            text += _bart("Python", f"{sys.executable} ({sys.version.split()[0]}). Check optional modules with importlib.util.find_spec(name).") + "\n"
         if not attributed:
             _diagnostic(_bart("cell", f"cell[{cell_number}] failed"))
         _diagnostic(text)
