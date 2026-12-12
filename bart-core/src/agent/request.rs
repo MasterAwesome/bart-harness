@@ -113,7 +113,7 @@ pub(super) async fn name(
     request.service_tier = Default::default();
     request.reasoning_effort = routing
         .cached()
-        .filter(|model| model.efforts.iter().any(|effort| effort == "low"))
+        .filter(|model| model.supports_effort("low") == Some(true))
         .map(|_| "low");
     request.summaries = false;
     request.verbosity = None;

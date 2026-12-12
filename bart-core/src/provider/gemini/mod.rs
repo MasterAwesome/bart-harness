@@ -82,11 +82,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
                 id: model.name.strip_prefix("models/")?.to_owned(),
                 visibility: super::Visibility::Listed,
                 name: model.display_name,
-                efforts: if model.thinking {
-                    EFFORTS.map(String::from).to_vec()
-                } else {
-                    Vec::new()
-                },
+                efforts: model.thinking.then(|| EFFORTS.map(String::from).to_vec()),
                 default_effort: None,
                 summaries: None,
                 verbosity: None,

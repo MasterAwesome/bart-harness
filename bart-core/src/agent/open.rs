@@ -27,12 +27,15 @@ impl Opener {
         preferences: Current,
         resumed: Option<Resumed>,
     ) -> Result<(Session, String), String> {
+        let catalog =
+            super::routing::Catalog::prepare(&self.client, &self.store, &settings).await?;
         let meta = resumed.as_ref().map(|_| settings.meta(&self.cwd));
         let opener = self.clone();
         let (mut session, id, restored) =
             tokio::task::spawn_blocking(move || opener.construct(settings, preferences, resumed))
                 .await
                 .map_err(|error| format!("session opening worker failed: {error}"))??;
+        session.routing.catalog = catalog;
         session.resume(meta.as_ref(), restored).await;
         Ok((session, id))
     }

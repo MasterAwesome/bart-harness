@@ -1177,7 +1177,7 @@ mod tests {
             id: "m".into(),
             visibility: crate::provider::Visibility::Listed,
             name: None,
-            efforts: Vec::new(),
+            efforts: None,
             default_effort: None,
             summaries: None,
             verbosity: None,

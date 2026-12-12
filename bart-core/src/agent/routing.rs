@@ -19,13 +19,60 @@ pub(super) struct Routing {
     pub(super) store: Store,
     settings: Settings,
     preferences: Current,
-    catalog: Catalog,
+    pub(super) catalog: Catalog,
 }
 
-enum Catalog {
+pub(super) enum Catalog {
     NotLooked,
     Failed { retry_at: Instant, reason: String },
     Looked(Option<Model>),
+}
+
+impl Catalog {
+    async fn load(client: &Client, store: &Store, settings: &Settings) -> Self {
+        match provider::model(client, store, &settings.provider, &settings.model).await {
+            Ok(model) => Self::Looked(model),
+            Err(error) => Self::Failed {
+                reason: error.to_string(),
+                retry_at: Instant::now() + CATALOG_RETRY_INTERVAL,
+            },
+        }
+    }
+
+    pub(super) async fn prepare(
+        client: &Client,
+        store: &Store,
+        settings: &Settings,
+    ) -> Result<Self, String> {
+        if settings.reasoning_effort.as_deref() != Some(provider::PERSISTENT) {
+            return Ok(Self::NotLooked);
+        }
+        if settings.provider.protocol() != provider::Protocol::Responses {
+            return Err("persistent reasoning requires a Responses provider".into());
+        }
+        let catalog = Self::load(client, store, settings).await;
+        catalog.validate(settings)?;
+        Ok(catalog)
+    }
+
+    fn validate(&self, settings: &Settings) -> Result<(), String> {
+        if settings.reasoning_effort.as_deref() != Some(provider::PERSISTENT) {
+            return Ok(());
+        }
+        if settings.provider.protocol() != provider::Protocol::Responses {
+            return Err("persistent reasoning requires a Responses provider".into());
+        }
+        if let Self::Looked(Some(model)) = self
+            && model.supports_effort(provider::PERSISTENT) == Some(false)
+        {
+            return Err(format!(
+                "{} on {} does not support persistent reasoning",
+                settings.model,
+                settings.provider.name()
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Preferred {
@@ -59,28 +106,19 @@ impl Routing {
         &self.preferences
     }
 
-    pub(super) fn select(&mut self, settings: Settings) {
+    pub(super) fn select(&mut self, settings: Settings, catalog: Catalog) {
         if self.settings.provider != settings.provider || self.settings.model != settings.model {
             self.preferences.effective.service_tier = None;
         }
         self.settings = settings;
-        self.catalog = Catalog::NotLooked;
+        self.catalog = catalog;
     }
 
     pub(super) async fn entry(&mut self) -> Option<&Model> {
         if matches!(self.catalog, Catalog::NotLooked)
             || matches!(self.catalog, Catalog::Failed { retry_at, .. } if Instant::now() >= retry_at)
         {
-            let provider = &self.settings.provider;
-            let lookup =
-                provider::model(&self.client, &self.store, provider, &self.settings.model).await;
-            self.catalog = match lookup {
-                Ok(model) => Catalog::Looked(model),
-                Err(error) => Catalog::Failed {
-                    reason: error.to_string(),
-                    retry_at: Instant::now() + CATALOG_RETRY_INTERVAL,
-                },
-            };
+            self.catalog = Catalog::load(&self.client, &self.store, &self.settings).await;
         }
         self.cached()
     }
@@ -90,6 +128,12 @@ impl Routing {
             Catalog::Looked(entry) => entry.as_ref(),
             Catalog::NotLooked | Catalog::Failed { .. } => None,
         }
+    }
+
+    pub(super) fn validate_effort(&self) -> Result<(), super::Error> {
+        self.catalog
+            .validate(&self.settings)
+            .map_err(super::Error::Unsupported)
     }
 
     pub(super) fn modalities(&self) -> provider::Modalities {
@@ -173,7 +217,7 @@ impl Routing {
                     self.settings.provider.protocol() != provider::Protocol::Responses
                         || self.settings.reasoning_effort.is_some()
                         || entry.is_some_and(|model| {
-                            model.default_effort.is_some() || !model.efforts.is_empty()
+                            model.default_effort.is_some() || !model.efforts().is_empty()
                         })
                 }),
             verbosity: entry.and_then(|model| model.verbosity.as_deref()),
@@ -316,21 +360,27 @@ mod tests {
         );
         assert!(!dir.path().join("settings.json").exists());
 
-        routing.select(Settings {
-            provider: p.clone(),
-            model: "m1".into(),
-            reasoning_effort: Some("high".into()),
-        });
+        routing.select(
+            Settings {
+                provider: p.clone(),
+                model: "m1".into(),
+                reasoning_effort: Some("high".into()),
+            },
+            Catalog::NotLooked,
+        );
         assert_eq!(
             routing.preferences().effective.service_tier.as_deref(),
             Some("flex")
         );
 
-        routing.select(Settings {
-            provider: p,
-            model: "m2".into(),
-            reasoning_effort: None,
-        });
+        routing.select(
+            Settings {
+                provider: p,
+                model: "m2".into(),
+                reasoning_effort: None,
+            },
+            Catalog::NotLooked,
+        );
         assert_eq!(routing.preferences().effective.service_tier, None);
     }
 }

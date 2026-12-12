@@ -75,8 +75,7 @@ struct CodexModel {
     visibility: Value,
     context_window: Option<u64>,
     max_context_window: Option<u64>,
-    #[serde(default)]
-    supported_reasoning_levels: Vec<Level>,
+    supported_reasoning_levels: Option<Vec<Level>>,
     default_reasoning_level: Option<String>,
     supports_reasoning_summary_parameter: Option<bool>,
     #[serde(default)]
@@ -112,9 +111,7 @@ pub(in crate::provider) fn models(list: &Value) -> Result<Vec<Model>, Error> {
                         .map_or_else(Vec::new, service_tiers),
                     efforts: model
                         .supported_reasoning_levels
-                        .into_iter()
-                        .map(|level| level.effort)
-                        .collect(),
+                        .map(|levels| levels.into_iter().map(|level| level.effort).collect()),
                     default_effort: model.default_reasoning_level,
                     summaries: model.supports_reasoning_summary_parameter,
                     verbosity: model.default_verbosity.filter(|_| model.support_verbosity),

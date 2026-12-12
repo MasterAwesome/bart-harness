@@ -42,7 +42,7 @@ pub struct Model {
     pub id: String,
     pub visibility: Visibility,
     pub name: Option<String>,
-    pub efforts: Vec<String>,
+    pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
     pub summaries: Option<bool>,
     pub verbosity: Option<String>,
@@ -51,6 +51,20 @@ pub struct Model {
     pub service_tiers: Vec<ServiceTier>,
     pub max_context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
+}
+
+impl Model {
+    #[must_use]
+    pub fn efforts(&self) -> &[String] {
+        self.efforts.as_deref().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn supports_effort(&self, effort: &str) -> Option<bool> {
+        self.efforts
+            .as_ref()
+            .map(|levels| levels.iter().any(|level| level == effort))
+    }
 }
 
 const MAX_MODELS_BYTES: usize = 8 * 1024 * 1024;
@@ -167,7 +181,16 @@ async fn lookup<T>(
             match result {
                 Ok(mut listed) => {
                     for model in &mut listed {
-                        sort_efforts(&mut model.efforts);
+                        if let Some(efforts) = &mut model.efforts {
+                            if provider.protocol() != Protocol::Responses {
+                                efforts.retain(|effort| effort != super::PERSISTENT);
+                            }
+                            sort_efforts(efforts);
+                            efforts.dedup();
+                        }
+                        if model.default_effort.as_deref() == Some(super::PERSISTENT) {
+                            model.default_effort = None;
+                        }
                     }
                     *models = Some(listed);
                 }
@@ -198,6 +221,7 @@ fn sort_efforts(efforts: &mut [String]) {
         "high" => 4,
         "xhigh" => 5,
         "max" => 6,
+        super::PERSISTENT => 8,
         _ => 7,
     });
 }
@@ -341,11 +365,12 @@ pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
                 .reasoning
                 .as_ref()
                 .and_then(|reasoning| reasoning["supported_efforts"].as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
+                .and_then(|levels| {
+                    levels
+                        .iter()
+                        .map(|level| level.as_str().map(str::to_owned))
+                        .collect()
+                }),
             default_effort: model
                 .reasoning
                 .as_ref()

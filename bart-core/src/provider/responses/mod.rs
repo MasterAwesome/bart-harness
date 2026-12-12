@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Delta, Error, Request};
+use super::{Delta, Error, Request, persistent::ReasoningMode};
 use crate::history::{
     Assistant, Content, Message, Part, ToolCall, ToolDefinition as Definition, Usage,
 };
@@ -47,11 +47,17 @@ pub(super) struct Options {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Reasoning {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<&'static str>,
+#[serde(untagged)]
+enum Reasoning {
+    Fixed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<&'static str>,
+    },
+    Persistent {
+        experimental: Value,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -80,6 +86,7 @@ impl Options {
 
     pub(super) fn input(&self, request: &Request, start: usize) -> std::io::Result<Vec<Value>> {
         let mut items = Vec::new();
+        let persistent = matches!(self.rest.reasoning, Some(Reasoning::Persistent { .. }));
         for (index, message) in request.history.iter().enumerate().skip(start) {
             match message {
                 Message::User(_)
@@ -108,6 +115,7 @@ impl Options {
                         match &part.replay {
                             Some(item)
                                 if same_model
+                                    && (persistent || !super::persistent::timing_item(item))
                                     && (self.tool_input == InputMode::Custom
                                         || item["type"] != "custom_tool_call") =>
                             {
@@ -153,7 +161,7 @@ pub(super) fn options(request: &Request) -> Options {
     let tool_input = request.tool_input;
     let service_tier = request.service_tier.map(str::to_owned);
     let mut include = vec!["reasoning.encrypted_content"];
-    let (tools, tool_choice, parallel_tool_calls) = match request.tools {
+    let (mut tools, tool_choice, parallel_tool_calls) = match request.tools {
         super::Tools::WebSearch => {
             include.push("web_search_call.action.sources");
             (
@@ -179,6 +187,24 @@ pub(super) fn options(request: &Request) -> Options {
         super::Tools::Disabled(_) => (None, Some("none"), None),
         super::Tools::Functions(_) => (None, None, None),
     };
+    let fixed = |effort: Option<&str>| {
+        (effort.is_some() || request.summaries).then(|| Reasoning::Fixed {
+            effort: effort.map(str::to_owned),
+            summary: request.summaries.then_some("auto"),
+        })
+    };
+    let reasoning = match request.reasoning_mode() {
+        ReasoningMode::Fixed(effort) => fixed(effort),
+        ReasoningMode::CodexPersistent => fixed(Some("disabled")),
+        ReasoningMode::HostedPersistent => {
+            tools
+                .get_or_insert_with(Vec::new)
+                .push(json!({"type": "clock"}));
+            Some(Reasoning::Persistent {
+                experimental: json!({"persistent": {"deadline": "24h"}}),
+            })
+        }
+    };
     Options {
         routing: Routing {
             model: request.model.to_owned(),
@@ -192,12 +218,7 @@ pub(super) fn options(request: &Request) -> Options {
             tools,
             tool_choice,
             parallel_tool_calls,
-            reasoning: (request.reasoning_effort.is_some() || request.summaries).then(|| {
-                Reasoning {
-                    effort: request.reasoning_effort.map(str::to_owned),
-                    summary: request.summaries.then_some("auto"),
-                }
-            }),
+            reasoning,
             store: false,
             include,
             prompt_cache_key: request.cache.map(|cache| cache.key.to_owned()),
@@ -403,6 +424,10 @@ enum Item {
         input: String,
     },
     WebSearchCall {},
+    ReasoningDeadline {},
+    CurrentTimeReminder {},
+    ClockCall {},
+    ClockCallOutput {},
 }
 
 #[derive(Deserialize)]
@@ -809,7 +834,11 @@ fn part(item: Value, mode: InputMode, allow_incomplete: bool) -> Result<Part, Er
                 arguments: (format.arguments)(&input).into(),
             })
         }
-        Item::WebSearchCall {} => Content::Other,
+        Item::WebSearchCall {}
+        | Item::ReasoningDeadline {}
+        | Item::CurrentTimeReminder {}
+        | Item::ClockCall {}
+        | Item::ClockCallOutput {} => Content::Other,
     };
     Ok(Part {
         content,

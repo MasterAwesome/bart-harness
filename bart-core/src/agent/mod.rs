@@ -415,14 +415,21 @@ impl Session {
         &self.journal
     }
 
-    pub async fn switch(&mut self, settings: Settings, mut on_event: impl Reporter) {
+    pub async fn switch(
+        &mut self,
+        settings: Settings,
+        mut on_event: impl Reporter,
+    ) -> Result<(), String> {
+        let catalog =
+            routing::Catalog::prepare(&self.routing.client, &self.routing.store, &settings).await?;
         self.journal
             .describe(&settings.meta(&self.context.cwd))
             .await;
-        self.apply_switch(settings);
+        self.apply_switch(settings, catalog);
         self.resolve_model().await;
         on_event.event(Event::Accounting(self.accounting()));
         self.settle_recording_with(&mut on_event).await;
+        Ok(())
     }
 
     fn sync_modalities(&self) {
@@ -468,8 +475,8 @@ impl Session {
         self.context_tokens = compact::tokens(self.route_context(), self.instructions.as_str());
     }
 
-    fn apply_switch(&mut self, settings: Settings) {
-        self.routing.select(settings);
+    fn apply_switch(&mut self, settings: Settings, catalog: routing::Catalog) {
+        self.routing.select(settings, catalog);
         self.sync_modalities();
         self.context.identify(
             self.routing.settings().provider.name(),
@@ -666,7 +673,11 @@ impl Session {
             }
         };
         self.refresh_model(&mut on_event).await;
-        if let Err(error) = self.routing.context_budget().map(drop) {
+        if let Err(error) = self
+            .routing
+            .validate_effort()
+            .and_then(|()| self.routing.context_budget().map(drop))
+        {
             let rejected = held.release();
             on_event.event(Event::InputRejected(&rejected));
             on_event.flush().await;
@@ -913,6 +924,9 @@ impl Session {
 
     pub async fn prewarm(&mut self, mut on_event: impl Reporter) {
         self.resolve_model().await;
+        if self.routing.validate_effort().is_err() {
+            return;
+        }
         self.refresh_instructions();
         on_event.event(Event::Accounting(self.accounting()));
         on_event.flush().await;
@@ -941,6 +955,7 @@ impl Session {
             self.recover(on_event).await;
             self.report_jobs(on_event).await;
             self.refresh_model(on_event).await;
+            self.routing.validate_effort()?;
             while let Some(held) = self.inbox.next() {
                 self.add_input(held, true, on_event).await?;
             }

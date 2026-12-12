@@ -605,7 +605,12 @@ impl App {
             self.set_status(StatusKind::Info, "wait for settings to finish saving");
             return;
         }
-        if argument.is_some() && !matches!(command, Slash::Rename | Slash::Copy | Slash::Attach) {
+        if argument.is_some()
+            && !matches!(
+                command,
+                Slash::Rename | Slash::Copy | Slash::Attach | Slash::Effort
+            )
+        {
             self.set_status(StatusKind::Info, "this command takes no argument");
             return;
         }
@@ -683,9 +688,26 @@ impl App {
                 ));
             }
             Slash::Model => self.load_providers(None),
-            Slash::Effort => {
-                self.load_models(self.info.settings.provider.clone(), CatalogUse::Effort);
-            }
+            Slash::Effort => match argument.as_deref().map(str::trim) {
+                None => self.load_models(self.info.settings.provider.clone(), CatalogUse::Effort),
+                Some("default") => self.switch(Settings {
+                    reasoning_effort: None,
+                    ..self.info.settings.clone()
+                }),
+                Some(crate::provider::PERSISTENT)
+                    if self.info.settings.provider.protocol()
+                        == crate::provider::Protocol::Responses =>
+                {
+                    self.switch(Settings {
+                        reasoning_effort: Some(crate::provider::PERSISTENT.to_owned()),
+                        ..self.info.settings.clone()
+                    });
+                }
+                Some(_) => self.set_status(
+                    StatusKind::Info,
+                    "use /effort to choose a supported mode or /effort default to reset",
+                ),
+            },
         }
     }
 

@@ -181,10 +181,10 @@ async fn list_models(
             terminal_text::stdout_line(format_args!("{}/{}", provider.name(), model.id));
             continue;
         }
-        let efforts = if model.efforts.is_empty() {
+        let efforts = if model.efforts().is_empty() {
             String::new()
         } else {
-            format!("  (effort: {})", model.efforts.join(", "))
+            format!("  (effort: {})", model.efforts().join(", "))
         };
         crate::terminal_text::stdout_line(format_args!(
             "{}{}{efforts}{}",
@@ -370,14 +370,27 @@ async fn chat(
         .or_else(|| carried.as_ref().map(|c| c.choice.model.clone()))
         .or_else(|| previous.map(|meta| meta.model.clone()))
         .or_else(|| last.as_ref().map(|last| last.model.clone()));
-    let reasoning_effort = if let Some(carried) = carried {
-        reasoning_effort.or(carried.choice.effort)
-    } else {
-        reasoning_effort.or_else(|| match previous {
-            Some(meta) => meta.effort.clone(),
-            None => last.and_then(|last| last.effort),
-        })
-    };
+    let reasoning_effort = reasoning_effort.or_else(|| {
+        let (source, selected, effort) = if let Some(carried) = &carried {
+            (
+                &carried.choice.provider,
+                &carried.choice.model,
+                &carried.choice.effort,
+            )
+        } else if let Some(meta) = previous {
+            (&meta.provider, &meta.model, &meta.effort)
+        } else {
+            let last = last.as_ref()?;
+            (&last.provider, &last.model, &last.effort)
+        };
+        effort
+            .as_ref()
+            .filter(|value| {
+                value.as_str() != provider::PERSISTENT
+                    || (provider.as_ref() == Some(source) && model.as_ref() == Some(selected))
+            })
+            .cloned()
+    });
     let settings = chosen(provider, explicit, model, reasoning_effort, config)?;
     let opener = agent::Opener {
         executable: env::current_exe().map_err(|error| error.to_string())?,

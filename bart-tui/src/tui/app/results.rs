@@ -240,7 +240,7 @@ impl App {
         }
         let current = &self.info.settings;
         match result.map(|models| models.into_iter().find(|model| model.id == current.model)) {
-            Ok(Some(model)) if !model.efforts.is_empty() => match purpose {
+            Ok(Some(model)) if !model.efforts().is_empty() => match purpose {
                 CatalogUse::Step { up } => self.step_effort(&model, up),
                 _ => self.set_picker(Some(Picker::efforts(
                     current.provider.clone(),
@@ -386,20 +386,31 @@ impl App {
 
     fn step_effort(&mut self, model: &crate::provider::Model, up: bool) {
         let current = &self.info.settings;
+        if current.reasoning_effort.as_deref() == Some(crate::provider::PERSISTENT) {
+            self.set_status(
+                StatusKind::Info,
+                "use /effort default to leave persistent mode",
+            );
+            return;
+        }
+        let mut efforts = model
+            .efforts()
+            .iter()
+            .filter(|value| value.as_str() != crate::provider::PERSISTENT);
         let at = current
             .reasoning_effort
             .as_ref()
             .or(model.default_effort.as_ref())
-            .and_then(|effort| model.efforts.iter().position(|known| known == effort));
+            .and_then(|effort| efforts.clone().position(|known| known == effort));
         let next = match (at, up) {
             (None, _) => Some(0),
-            (Some(at), true) => Some(at + 1).filter(|&next| next < model.efforts.len()),
+            (Some(at), true) => Some(at + 1),
             (Some(at), false) => at.checked_sub(1),
         };
-        match next {
-            Some(next) => {
+        match next.and_then(|index| efforts.nth(index)) {
+            Some(effort) => {
                 let settings = Settings {
-                    reasoning_effort: Some(model.efforts[next].clone()),
+                    reasoning_effort: Some(effort.clone()),
                     ..current.clone()
                 };
                 self.switch(settings);

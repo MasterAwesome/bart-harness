@@ -193,6 +193,7 @@ fn partition(
         .enumerate()
         .filter(|(_, m)| preflight.retention.retains(m))
         .map(|(index, m)| as_source(index, archive, m))
+        .chain(provider::retained_deadline(history, tail_start))
         .collect();
     Partition {
         retained,

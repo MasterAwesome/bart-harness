@@ -554,7 +554,10 @@ async fn switch(
     state: &std::path::Path,
 ) {
     let mut report = Reporter::new(updates);
-    session.switch(settings.clone(), &mut report).await;
+    if let Err(error) = session.switch(settings.clone(), &mut report).await {
+        let () = updates.send(UiEvent::Switched(Err(error))).await;
+        return;
+    }
     (&mut report).flush().await;
     if let Err(warning) = super::remember(state, &settings).await {
         let () = updates.send(UiEvent::Notice(warning)).await;

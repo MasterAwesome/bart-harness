@@ -16,7 +16,16 @@ def sse(events):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
 
 
-def responses(called, text, custom):
+PERSISTENT_ITEMS = [
+    {"id": "deadline", "type": "reasoning_deadline", "reason": "activated", "deadline": "2026-12-08T14:00:00Z"},
+    {"id": "reminder", "type": "current_time_reminder", "current_time": "2026-12-07T14:00:00Z"},
+    {"id": "rs", "type": "reasoning", "summary": [], "encrypted_content": "opaque"},
+    {"id": "clock", "type": "clock_call", "call_id": "clock_1"},
+    {"id": "time", "type": "clock_call_output", "call_id": "clock_1", "output": "2026-12-07T14:20:00Z"},
+]
+
+
+def responses(called, text, custom, persistent):
     response = {"id": "resp", "object": "response", "created_at": 1, "model": "fixture", "status": "in_progress",
                 "error": None, "incomplete_details": None, "output": []}
     if called:
@@ -49,7 +58,13 @@ def responses(called, text, custom):
             {"type": "response.function_call_arguments.done", "output_index": 0, "item_id": "fc", "name": "python", "arguments": arguments},
             {"type": "response.output_item.done", "output_index": 0, "item": item},
         ]
-    done = {**response, "status": "completed", "output": [item],
+    prefix = PERSISTENT_ITEMS if persistent and not called else []
+    if prefix:
+        for event in events:
+            event["output_index"] += len(prefix)
+        events = [{"type": "response.output_item.done", "output_index": i, "item": value}
+                  for i, value in enumerate(prefix)] + events
+    done = {**response, "status": "completed", "output": [*prefix, item],
             "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7, "cost_in_usd_ticks": "2500000000"}}
     events = [{"type": "response.created", "response": response}, *events,
               {"type": "response.completed", "response": done}]
@@ -107,7 +122,12 @@ class Server(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b'{"data":[],"models":[],"has_more":false}')
+        self.wfile.write(json.dumps({"data": [
+            {"id": "fixture"},
+            {"id": "empty", "reasoning": {"supported_efforts": []}},
+            {"id": "fixed", "reasoning": {"supported_efforts": ["high"]}},
+            {"id": "extended", "reasoning": {"supported_efforts": ["persistent", "max"]}},
+        ], "models": [], "has_more": False}).encode())
 
     def do_POST(self):
         protocol = self.path.split("/")[1]
@@ -118,8 +138,9 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if protocol == "responses":
-            tool = next(t for t in json.loads(body)["tools"] if t["name"] == "python")
-            self.wfile.write(responses(called, "responses-done", tool["type"] == "custom"))
+            tools = json.loads(body)["tools"]
+            tool = next(t for t in tools if t.get("name") == "python")
+            self.wfile.write(responses(called, "responses-done", tool["type"] == "custom", {"type": "clock"} in tools))
         else:
             self.wfile.write(PROTOCOLS[protocol](called, f"{protocol}-done"))
 
@@ -141,6 +162,17 @@ def check(binary):
             {"models": {name: {"fixture": {"context_window": 100000}} for name in names.values()}}))
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"), XDG_STATE_HOME=str(root / "state"))
         try:
+            for protocol in ("responses", "chat"):
+                models = subprocess.check_output([binary, "models", names[protocol]], cwd=root, env=env, text=True)
+                offered = [line.split()[0] for line in models.splitlines() if "persistent" in line]
+                assert offered == (["extended"] if protocol == "responses" else []), models
+            for model in ("fixed", "empty"):
+                run = subprocess.run([binary, "--temporary", "--provider", names["responses"], "--model", model,
+                                      "--effort", "persistent", "--prompt", "go"],
+                                     cwd=root, env=env, capture_output=True, timeout=60)
+                assert run.returncode != 0 and b"does not support persistent" in run.stderr, run
+                assert not requests, requests
+            base_instructions = None
             for i, protocol in enumerate([*PROTOCOLS, "responses"]):
                 functions = i == len(PROTOCOLS)
                 if functions:
@@ -150,7 +182,8 @@ def check(binary):
                     path.write_text(json.dumps(settings))
                 requests.clear()
                 run = subprocess.run([binary, "--temporary", "--approval", "none", "--provider", names[protocol],
-                                      "--model", "fixture", "--prompt", "go"],
+                                      "--model", "fixture", "--prompt", "go",
+                                      *(["--effort", "persistent"] if functions else [])],
                                      cwd=root, env=env, capture_output=True, timeout=60)
                 assert run.returncode == 0 and run.stdout.split() == [f"{protocol}-done".encode()], (protocol, run)
                 assert [called for _, called, _ in requests] == [False, True], (protocol, requests)
@@ -161,6 +194,18 @@ def check(binary):
                     kind = "function_call" if functions else "custom_tool_call"
                     types = [item["type"] for item in requests[-1][2]["input"]]
                     assert kind in types and f"{kind}_output" in types, types
+                    for _, _, body in requests:
+                        assert ({"type": "clock"} in body["tools"]) == functions
+                        if functions:
+                            assert body["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}}
+                            assert body["store"] is False and "reasoning.encrypted_content" in body["include"]
+                            assert body["instructions"] == base_instructions
+                        else:
+                            base_instructions = body["instructions"]
+                    if functions:
+                        replay = requests[-1][2]["input"]
+                        assert replay[1:-2] == PERSISTENT_ITEMS, replay
+                        assert types[-2:] == ["function_call", "function_call_output"], types
                 else:
                     assert b"cost:" not in run.stderr, run.stderr
         finally:

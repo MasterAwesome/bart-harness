@@ -90,6 +90,8 @@ Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** /
 
 Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`.
 
+On supported Responses models, `/effort persistent` enables persistent reasoning. The picker shows it only when advertised. Use `/effort default` to reset.
+
 ## CLI and scripting
 
 ```sh

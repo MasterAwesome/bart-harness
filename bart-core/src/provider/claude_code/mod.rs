@@ -597,16 +597,13 @@ fn listing(started: wire::Started, selected: Option<&str>) -> Result<Vec<Model>,
         let mut model = if let Some(model) = models.iter().find(|model| model.id == id) {
             model.clone()
         } else {
-            let efforts = entry["supportedEffortLevels"]
-                .as_array()
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let efforts = entry["supportedEffortLevels"].as_array().map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
             let model = Model {
                 id: id.into(),
                 visibility: Visibility::Listed,

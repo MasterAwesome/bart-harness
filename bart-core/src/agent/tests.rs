@@ -131,8 +131,14 @@ async fn accounting_tracks_catalog_budgets_before_the_next_turn() {
         }
     };
     session.prewarm(&mut report).await;
-    session.switch(settings("large"), &mut report).await;
-    session.switch(settings("unlisted"), &mut report).await;
+    session
+        .switch(settings("large"), &mut report)
+        .await
+        .unwrap();
+    session
+        .switch(settings("unlisted"), &mut report)
+        .await
+        .unwrap();
 
     assert_eq!(
         snapshots,
@@ -299,7 +305,7 @@ fn model(window: u64) -> crate::provider::Model {
         visibility: crate::provider::Visibility::Listed,
         id: "m".into(),
         name: None,
-        efforts: Vec::new(),
+        efforts: None,
         default_effort: None,
         summaries: None,
         verbosity: None,
@@ -765,7 +771,8 @@ async fn a_model_switch_does_not_resend_old_attachments_even_when_both_models_ac
             },
             |_: Event<'_>| {},
         )
-        .await;
+        .await
+        .unwrap();
     turn(&mut session, "continue").await;
     let sent = requests.lock().unwrap();
     let png = crate::history::test_support::PNG_BASE64;
@@ -1418,22 +1425,113 @@ async fn mid_turn_summary_preserves_the_task_and_live_python_state() {
     assert!(output.text.trim().ends_with('7'));
 }
 
-#[tokio::test]
-async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compaction() {
-    use crate::provider::mock::{Reply, completed, serve_chatgpt_catalog};
-    let dir = TempDir::new("main-cache-wire");
-    let text = json!({"type":"message", "id":"msg", "role":"assistant", "status":"completed", "content":[{"type":"output_text", "text":"done"}]});
-    let call = json!({"type":"function_call", "id":"fc", "call_id":"seed", "name":"python", "arguments":json!({"code":"print('x' * 80000)"}).to_string(), "status":"completed"});
-    let reply = |item: &serde_json::Value| Reply {
+fn responses_reply(model: &str, item: &serde_json::Value) -> crate::provider::mock::Reply {
+    crate::provider::mock::Reply {
         status: 200,
         authorization: None,
         delay: Duration::ZERO,
         ends: true,
         chunks: vec![
             json!({"type":"response.output_item.done", "sequence_number":1, "output_index":0, "item":item}),
-            completed("m", std::slice::from_ref(item)),
+            crate::provider::mock::completed(model, std::slice::from_ref(item)),
         ],
+    }
+}
+
+async fn authenticate_codex(session: &Session) {
+    let credential = serde_json::from_value(json!({"type":"chatgpt", "access":"local-test-access", "refresh":"local-test-refresh", "expires_at":i64::MAX, "account_id":"local-test-account", "residency":null, "installation_id":"5b0f3c1e-7a2d-4e8b-9c61-2f4d8a7e9b13"})).unwrap();
+    session
+        .routing
+        .store
+        .update(async |credentials| {
+            credentials.providers.insert("chatgpt".into(), credential);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn persistent_selection_respects_the_codex_catalog_without_changing_barts_prompt() {
+    use crate::provider::mock::serve_chatgpt_catalog;
+    let dir = TempDir::new("codex-persistent");
+    let text = json!({"type":"message", "id":"msg", "role":"assistant", "status":"completed", "content":[{"type":"output_text", "text":"done"}]});
+    let (provider, requests, _, _) = serve_chatgpt_catalog(
+        dir.path(),
+        ["available", "available", "unknown"]
+            .map(|model| responses_reply(model, &text))
+            .into(),
+        json!({"models":[
+            {"slug":"available", "context_window":64000,
+             "supported_reasoning_levels":[{"effort":"persistent"},{"effort":"high"}],
+             "model_messages":{
+                 "persistent_instructions":"Replace the system prompt.",
+                 "persistent_turn_budget":{"instructions":"Check the time","deadline_template":"Until {{ deadline }}","budget_seconds":100}
+             }},
+            {"slug":"fixed","supported_reasoning_levels":[{"effort":"high"}]},
+            {"slug":"empty","supported_reasoning_levels":[]},
+            {"slug":"unknown","context_window":64000}
+        ]}),
+    )
+    .await;
+    let mut session = session_on(provider.clone(), dir.path());
+    authenticate_codex(&session).await;
+    let settings = |model: &str, effort: &str| Settings {
+        provider: provider.clone(),
+        model: model.into(),
+        reasoning_effort: Some(effort.into()),
     };
+    let selected = settings("available", "persistent");
+    session
+        .switch(selected.clone(), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    for model in ["fixed", "empty"] {
+        let error = session
+            .switch(settings(model, "persistent"), |_: Event<'_>| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("does not support persistent"));
+        assert_eq!(session.settings(), &selected);
+    }
+    let original = session.instructions.as_str().to_owned();
+    turn(&mut session, "first").await;
+    session
+        .switch(settings("available", "high"), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    turn(&mut session, "second").await;
+    session
+        .switch(settings("unknown", "persistent"), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    turn(&mut session, "third").await;
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["reasoning"]["effort"], "disabled");
+    assert_eq!(sent[1]["reasoning"]["effort"], "high");
+    assert_eq!(sent[2]["reasoning"]["effort"], "disabled");
+    for request in sent.iter() {
+        assert_eq!(request["instructions"], original);
+        assert!(request["reasoning"].get("experimental").is_none());
+        assert_eq!(request["store"], false);
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool["type"] != "clock")
+        );
+    }
+}
+
+#[tokio::test]
+async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compaction() {
+    use crate::provider::mock::serve_chatgpt_catalog;
+    let dir = TempDir::new("main-cache-wire");
+    let text = json!({"type":"message", "id":"msg", "role":"assistant", "status":"completed", "content":[{"type":"output_text", "text":"done"}]});
+    let call = json!({"type":"function_call", "id":"fc", "call_id":"seed", "name":"python", "arguments":json!({"code":"print('x' * 80000)"}).to_string(), "status":"completed"});
+    let reply = |item: &serde_json::Value| responses_reply("m", item);
     let (provider, requests, _, headers) = serve_chatgpt_catalog(
         dir.path(),
         vec![
@@ -1448,16 +1546,7 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
     )
     .await;
     let mut session = session_on(provider.clone(), dir.path());
-    let credential = serde_json::from_value(json!({"type":"chatgpt", "access":"local-test-access", "refresh":"local-test-refresh", "expires_at":i64::MAX, "account_id":"local-test-account", "residency":null, "installation_id":"5b0f3c1e-7a2d-4e8b-9c61-2f4d8a7e9b13"})).unwrap();
-    session
-        .routing
-        .store
-        .update(async |credentials| {
-            credentials.providers.insert("chatgpt".into(), credential);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    authenticate_codex(&session).await;
     let records = crate::record::Sessions::new(&dir.path().join("records"), dir.path());
     let (id, record) = records
         .create(&session.settings().meta(dir.path()), "")
@@ -2044,7 +2133,7 @@ async fn model_switch_keeps_the_prefix_and_python_state_but_identity_is_live() {
     )
     .unwrap();
     settings.reasoning_effort = Some("medium".into());
-    session.switch(settings, |_: Event<'_>| {}).await;
+    session.switch(settings, |_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.instructions.as_str(), prefix);
     let next = python(&session, "current = whoami(); assert retained == 73; assert old['model'] == 'm'; assert current['model'] == 'another-model'; assert current['provider'] == 'another-route'; assert current['reasoning_effort'] == 'medium'; assert set(current) == {'provider','model','reasoning_effort'}").await;
     assert!(!next.is_error(), "{}", next.text);
@@ -2883,7 +2972,7 @@ async fn summary_requests_use_only_a_valid_measurement_of_the_selected_prefix() 
                     model: "new-model".into(),
                     ..session.settings().clone()
                 };
-                session.switch(settings, |_: Event<'_>| {}).await;
+                session.switch(settings, |_: Event<'_>| {}).await.unwrap();
                 session.routing.assume(Some(crate::provider::Model {
                     id: "new-model".into(),
                     ..model(64_000)
@@ -3975,10 +4064,16 @@ async fn python_display_tracks_catalog_image_input_across_model_switches() {
     );
 
     turn(&mut session, "try on text-only").await;
-    session.switch(route("vision"), |_: Event<'_>| {}).await;
+    session
+        .switch(route("vision"), |_: Event<'_>| {})
+        .await
+        .unwrap();
     assert!(session.context.modalities().any_input());
     turn(&mut session, "try on vision").await;
-    session.switch(route("unlisted"), |_: Event<'_>| {}).await;
+    session
+        .switch(route("unlisted"), |_: Event<'_>| {})
+        .await
+        .unwrap();
     turn(&mut session, "try on unknown").await;
 
     let requests = requests.lock().unwrap();

@@ -267,8 +267,8 @@ async fn resolve(
             )
         })?;
     if let Some(effort) = &route.effort
-        && !model.efforts.is_empty()
-        && !model.efforts.contains(effort)
+        && !model.efforts().is_empty()
+        && !model.efforts().contains(effort)
     {
         return Err(format!("reviewer does not support {effort} effort"));
     }

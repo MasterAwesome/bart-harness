@@ -342,3 +342,53 @@ fn epoch_scoped_user_retention_folds_earlier_epochs_when_new_user_messages_arriv
         .collect();
     assert_eq!(preserved, vec!["User A", "User B"]);
 }
+
+#[test]
+fn checkpoint_keeps_the_current_hosted_deadline_without_replaying_old_tool_calls() {
+    let mut first = step("one");
+    let deadline = serde_json::json!({
+        "type":"reasoning_deadline", "id":"rd_1", "reason":"activated",
+        "deadline":"2026-12-08T14:00:00Z"
+    });
+    if let Message::Assistant(assistant) = &mut first {
+        assistant.parts.insert(
+            0,
+            Part {
+                content: Content::Other,
+                replay: Some(deadline.clone().into()),
+            },
+        );
+    }
+    let history = [
+        user("solve"),
+        first,
+        result("one", &"x".repeat(48_000)),
+        step("two"),
+        result("two", "ok"),
+    ];
+    let checkpoint = plan(&history, 32_000, "system")
+        .unwrap()
+        .finish(
+            &Summary {
+                text: "continue".into(),
+                truncated: false,
+            },
+            1,
+            "system",
+        )
+        .unwrap();
+    let mut deadlines = Vec::new();
+    for message in &checkpoint.window {
+        if let Message::Assistant(assistant) = message {
+            for part in &assistant.parts {
+                if let Some(item) = &part.replay
+                    && item["type"] == "reasoning_deadline"
+                {
+                    deadlines.push(item.as_ref());
+                }
+                assert!(!matches!(&part.content, Content::ToolCall(call) if call.id == "one"));
+            }
+        }
+    }
+    assert_eq!(deadlines, [&deadline]);
+}

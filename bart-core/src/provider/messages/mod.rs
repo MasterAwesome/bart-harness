@@ -72,8 +72,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
                     .filter(|effort| caps["effort"][*effort]["supported"] == true)
                     .map(str::to_owned)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
     }
     Ok(super::Page { models, next })
 }

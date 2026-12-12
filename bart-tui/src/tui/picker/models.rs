@@ -49,7 +49,7 @@ impl ModelPicker {
 
     pub(super) fn efforts(provider: Provider, model: Model, current: Option<&str>) -> Self {
         let selected = current
-            .and_then(|effort| model.efforts.iter().position(|known| known == effort))
+            .and_then(|effort| model.efforts().iter().position(|known| known == effort))
             .map_or(0, |index| index + 1);
         let mut picker = Self {
             entries: Vec::new(),
@@ -171,10 +171,17 @@ impl ModelPicker {
             } => vec![row("Retry", "", true)],
             Stage::Models { .. } | Stage::SigningIn(..) => Vec::new(),
             Stage::Efforts { model, .. } => std::iter::once(DEFAULT_EFFORT)
-                .chain(model.efforts.iter().map(String::as_str))
+                .chain(model.efforts().iter().map(String::as_str))
                 .map(|effort| {
                     let default = model.default_effort.as_deref() == Some(effort);
-                    row(effort, if default { "default" } else { "" }, true)
+                    let note = if effort == crate::provider::PERSISTENT {
+                        "extended task mode · may use more time and tokens"
+                    } else if default {
+                        "default"
+                    } else {
+                        ""
+                    };
+                    row(effort, note, true)
                 })
                 .collect(),
         }
@@ -267,7 +274,7 @@ impl ModelPicker {
                     return Choice::Stay;
                 };
                 let provider = provider.clone();
-                if model.efforts.is_empty() {
+                if model.efforts().is_empty() {
                     return Choice::Chosen(crate::agent::Settings {
                         provider,
                         model: model.id,
@@ -380,7 +387,7 @@ fn default_effort(model: &Model) -> usize {
     model
         .default_effort
         .as_ref()
-        .and_then(|effort| model.efforts.iter().position(|known| known == effort))
+        .and_then(|effort| model.efforts().iter().position(|known| known == effort))
         .map_or(0, |index| index + 1)
 }
 
@@ -419,7 +426,7 @@ mod tests {
                 max_context_window: None,
                 max_output_tokens: None,
                 media: Default::default(),
-                efforts: vec!["low".into(), "high".into()],
+                efforts: Some(vec!["low".into(), "high".into()]),
                 default_effort: Some("high".into()),
                 summaries: None,
                 verbosity: None,
