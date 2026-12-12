@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-const MAX_BYTES: u64 = 4096;
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -208,8 +208,12 @@ impl ContextWindow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct ModelPreferences {
-    context_window: ContextWindow,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<ContextWindow>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    media: BTreeMap<String, BTreeMap<crate::provider::Capability, bool>>,
 }
 
 impl Preferences {
@@ -218,8 +222,40 @@ impl Preferences {
         self.tool_input.get(provider).copied().unwrap_or_default()
     }
 
+    pub fn media_override(
+        &self,
+        provider: &crate::provider::Provider,
+        model: &str,
+        key: crate::provider::Capability,
+    ) -> Option<bool> {
+        self.models
+            .get(provider.name())?
+            .get(model)?
+            .media
+            .get(&provider.media_scope())?
+            .get(&key)
+            .copied()
+    }
+
+    pub fn modalities(
+        &self,
+        provider: &crate::provider::Provider,
+        model: &str,
+        catalog: Option<&crate::provider::Model>,
+    ) -> crate::provider::Modalities {
+        let mut result = provider.detected(catalog);
+        for key in crate::provider::Capability::INPUTS {
+            if let Some(enable) = self.media_override(provider, model, key)
+                && result.get(key) != Some(false)
+            {
+                result.set(key, enable);
+            }
+        }
+        result
+    }
+
     pub fn context_override(&self, provider: &str, model: &str) -> Option<ContextWindow> {
-        Some(self.models.get(provider)?.get(model)?.context_window)
+        self.models.get(provider)?.get(model)?.context_window
     }
 
     pub fn window(
@@ -297,6 +333,13 @@ impl Current {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
+    Media {
+        provider: String,
+        model: String,
+        scope: String,
+        key: crate::provider::Capability,
+        enabled: Option<bool>,
+    },
     ContextWindow {
         provider: String,
         model: String,
@@ -323,23 +366,37 @@ impl Change {
     pub fn apply(&self, preferences: &mut Preferences) -> Result<(), &'static str> {
         match self {
             Self::ContextWindow {
-                provider,
-                model,
-                tokens,
+                provider, model, ..
+            }
+            | Self::Media {
+                provider, model, ..
             } => {
                 let models = preferences.models.entry(provider.clone()).or_default();
-                match tokens {
-                    Some(context_window) => {
-                        models.insert(
-                            model.clone(),
-                            ModelPreferences {
-                                context_window: *context_window,
-                            },
-                        );
+                let entry = models.entry(model.clone()).or_default();
+                if let Self::Media {
+                    scope,
+                    key,
+                    enabled,
+                    ..
+                } = self
+                {
+                    if let Some(enabled) = enabled {
+                        entry
+                            .media
+                            .entry(scope.clone())
+                            .or_default()
+                            .insert(*key, *enabled);
+                    } else if let Some(overrides) = entry.media.get_mut(scope) {
+                        overrides.remove(key);
+                        if overrides.is_empty() {
+                            entry.media.remove(scope);
+                        }
                     }
-                    None => {
-                        models.remove(model);
-                    }
+                } else if let Self::ContextWindow { tokens, .. } = self {
+                    entry.context_window = *tokens;
+                }
+                if *entry == ModelPreferences::default() {
+                    models.remove(model);
                 }
                 if models.is_empty() {
                     preferences.models.remove(provider);

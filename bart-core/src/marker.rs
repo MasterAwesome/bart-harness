@@ -14,7 +14,7 @@ pub fn line(kind: &str, fields: &str) -> String {
 macro_rules! bart {
     (@name Cell) => { "cell" };
     (@name History) => { "history" };
-    (@name Image) => { "image" };
+    (@name Media) => { "media" };
     (@name Job) => { "job" };
     (@name Mcp) => { "mcp" };
     (@name NotRun) => { "not run" };
@@ -28,7 +28,7 @@ macro_rules! bart {
     (@name WebSearch) => { "web_search" };
     (const Cell, $text:literal) => { concat!("[Bart cell: ", $text, "]") };
     (const History, $text:literal) => { concat!("[Bart history: ", $text, "]") };
-    (const Image, $text:literal) => { concat!("[Bart image: ", $text, "]") };
+    (const Media, $text:literal) => { concat!("[Bart media: ", $text, "]") };
     (const Job, $text:literal) => { concat!("[Bart job: ", $text, "]") };
     (const Mcp, $text:literal) => { concat!("[Bart mcp: ", $text, "]") };
     (const NotRun, $text:literal) => { concat!("[Bart not run: ", $text, "]") };
@@ -42,7 +42,7 @@ macro_rules! bart {
     (const WebSearch, $text:literal) => { concat!("[Bart web_search: ", $text, "]") };
     (Cell, $($arg:tt)*) => { $crate::marker::line("cell", &format!($($arg)*)) };
     (History, $($arg:tt)*) => { $crate::marker::line("history", &format!($($arg)*)) };
-    (Image, $($arg:tt)*) => { $crate::marker::line("image", &format!($($arg)*)) };
+    (Media, $($arg:tt)*) => { $crate::marker::line("media", &format!($($arg)*)) };
     (Job, $($arg:tt)*) => { $crate::marker::line("job", &format!($($arg)*)) };
     (Mcp, $($arg:tt)*) => { $crate::marker::line("mcp", &format!($($arg)*)) };
     (NotRun, $($arg:tt)*) => { $crate::marker::line("not run", &format!($($arg)*)) };

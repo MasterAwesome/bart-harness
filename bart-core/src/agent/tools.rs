@@ -29,8 +29,9 @@ impl Session {
         on_event: &mut impl Reporter,
     ) -> Result<bool, Error> {
         let mut stopped = false;
-        let sees_images = self.routing.image_input().supported();
-        let mut images = Vec::new();
+        let settings = self.routing.settings();
+        let route = settings.provider.media_route(&settings.model);
+        let mut media = Vec::new();
         let mut failed = None;
         for (index, call) in calls.iter().enumerate() {
             let cancellation = match self.routing.transport.admit(call).await {
@@ -41,7 +42,7 @@ impl Session {
                     break;
                 }
             };
-            let pending: usize = images.iter().map(crate::history::Image::history_len).sum();
+            let pending: usize = media.iter().map(crate::history::Media::history_len).sum();
             let full = Self::check_history_size(self.journal.bytes().saturating_add(pending)).err();
             let code = call.arguments.get("code").and_then(Value::as_str);
             let mut live = self
@@ -90,7 +91,12 @@ impl Session {
                     execute.await
                 }
             };
-            images.extend(tool::deliver(&mut output, &self.context, sees_images).await);
+            for mut attachment in tool::deliver(&mut output, &self.context).await {
+                attachment.route = Some(route);
+                attachment.call_id = Some(call.id.clone());
+                attachment.label = format!("[Tool result {}] {}", call.id, attachment.label);
+                media.push(attachment);
+            }
             live.result(&output.text);
             live.finish(output.status);
             output.activities = live.activities();
@@ -127,8 +133,8 @@ impl Session {
                 break;
             }
         }
-        for image in images {
-            self.push(Message::Image(image), on_event).await;
+        for image in media {
+            self.push(Message::Media(image), on_event).await;
         }
         self.report_jobs(on_event).await;
         failed.map_or(Ok(stopped), |error| Err(Error::Model(error)))

@@ -13,6 +13,21 @@ impl App {
             self.set_status(StatusKind::Info, INPUT_FULL);
             return;
         }
+        if let Some(path) = self
+            .drafts
+            .composer
+            .text()
+            .rsplit('\n')
+            .next()
+            .and_then(|line| line.strip_prefix("/attach "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+        {
+            self.drafts.composer.remove_last_line();
+            self.start_task(Task::Attach(path));
+            return;
+        }
         if self.drafts.composer.needs_save()
             || self.drafts.composer.text().starts_with('/')
             || !paste::references(self.drafts.composer.text()).is_empty()
@@ -73,7 +88,7 @@ impl App {
         }
         let mut input = Input {
             text: prepared.text,
-            images: self.drafts.images.clone(),
+            media: self.drafts.media.clone(),
             pasted_bytes: self.drafts.composer.pasted_bytes(),
             skills: prepared.skills,
         };
@@ -94,10 +109,11 @@ impl App {
         self.drafts.composer.clear();
         self.drafts.browsing = None;
         self.remember_input(input.text.clone());
-        self.drafts.images.clear();
+        self.drafts.media.clear();
         input
-            .images
+            .media
             .retain(|image| input.text.contains(&image.label));
+        input.media.sort_by_key(|file| input.text.find(&file.label));
         let pending = self.drafts.pending(input);
         match delivery {
             Delivery::Queue if self.turn.is_some() => {
@@ -145,7 +161,7 @@ impl App {
                 if !append.is_empty() && !self.drafts.composer.insert("\n") {
                     self.drafts.composer = append;
                 } else {
-                    self.drafts.images.extend(merged.images);
+                    self.drafts.media.extend(merged.media);
                     if !append.is_empty() {
                         self.drafts.composer.append(append);
                     }
@@ -221,7 +237,7 @@ impl App {
             self.turn = None;
         }
         self.set_restored_composer(composer);
-        self.drafts.images = pending.input.images;
+        self.drafts.media = pending.input.media;
         self.drafts.browsing = None;
     }
 
@@ -280,8 +296,15 @@ impl App {
         }
     }
 
-    pub(super) fn attach(&mut self, mut image: InlineImage) {
-        image.label = format!("[image {}]", self.drafts.next_image);
+    pub(super) fn attach(&mut self, mut image: InlineMedia) {
+        let kind = image
+            .media_type()
+            .split_once('/')
+            .map_or(
+                "file",
+                |(kind, _)| if kind == "application" { "file" } else { kind },
+            );
+        image.label = format!("[{kind} {}]", self.drafts.next_image);
         let draft = self.drafts.composer.clone();
         if !self.drafts.composer.insert(&image.label) {
             self.set_status(StatusKind::Info, "draft limit is 1 MiB; attachment refused");
@@ -290,7 +313,7 @@ impl App {
             self.set_status(StatusKind::Info, INPUT_FULL);
         } else {
             self.drafts.next_image += 1;
-            self.drafts.images.push(image);
+            self.drafts.media.push(image);
         }
     }
 
@@ -314,7 +337,7 @@ impl App {
         }
     }
 
-    fn draft_fits(&self, extra: Option<&InlineImage>) -> bool {
+    fn draft_fits(&self, extra: Option<&InlineMedia>) -> bool {
         inputs_fit(
             self.drafts
                 .queued
@@ -323,7 +346,7 @@ impl App {
                 .map(|pending| &pending.input),
             InputSize::draft(
                 self.drafts.composer.text(),
-                self.drafts.images.iter().chain(extra),
+                self.drafts.media.iter().chain(extra),
             )
             .with_pastes(self.drafts.composer.pasted_bytes()),
         )

@@ -102,9 +102,9 @@ fn numbers_continue_after_the_highest_saved_file_of_each_kind() {
     save(&storage, Name::Output(storage.next_cell().unwrap()), b"y").unwrap();
     save(
         &storage,
-        Name::Image {
-            number: storage.next_image().unwrap(),
-            extension: "png",
+        Name::Media {
+            number: storage.next_media().unwrap(),
+            format: file_format::FileFormat::from_bytes(crate::history::test_support::PNG),
         },
         b"z",
     )
@@ -118,7 +118,7 @@ fn numbers_continue_after_the_highest_saved_file_of_each_kind() {
     assert_eq!(
         (
             reopened.next_cell().unwrap(),
-            reopened.next_image().unwrap(),
+            reopened.next_media().unwrap(),
             reopened.highest_job()
         ),
         (3, 2, 7)
@@ -129,11 +129,11 @@ fn numbers_continue_after_the_highest_saved_file_of_each_kind() {
 fn exhausted_numbers_refuse_instead_of_wrapping() {
     let dir = TempDir::new("output-exhausted");
     fs::write(dir.path().join(format!("code-{}.py", u64::MAX)), "x").unwrap();
-    fs::write(dir.path().join(format!("image-{}.png", u64::MAX)), "x").unwrap();
+    fs::write(dir.path().join(format!("media-{}.png", u64::MAX)), "x").unwrap();
     let storage = Storage::open(dir.path()).unwrap();
     assert!(storage.next_cell().is_err());
     assert!(storage.next_cell().is_err(), "the counter stays exhausted");
-    assert!(storage.next_image().is_err());
+    assert!(storage.next_media().is_err());
 }
 
 #[tokio::test]

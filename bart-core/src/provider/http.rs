@@ -88,11 +88,11 @@ fn serialize_body(
                     .filter(|_| super::at(endpoint, "api.openai.com", "/v1")),
                 ..*request
             });
-            let input = options.input(request, 0).map_err(Error::image_file)?;
+            let input = options.input(request, 0).map_err(Error::media_file)?;
             serde_json::to_vec(&options.payload(input)).map_err(Error::encode_request)
         }
         HttpProtocol::Chat => {
-            let body = chat::body(request, endpoint).map_err(Error::image_file)?;
+            let body = chat::body(request, endpoint).map_err(Error::media_file)?;
             serde_json::to_vec(&body).map_err(Error::encode_request)
         }
         HttpProtocol::Messages => {
@@ -103,11 +103,11 @@ fn serialize_body(
                     .max_output_tokens
                     .unwrap_or(messages::DEFAULT_MAX_TOKENS),
             )
-            .map_err(Error::image_file)?;
+            .map_err(Error::media_file)?;
             serde_json::to_vec(&body).map_err(Error::encode_request)
         }
         HttpProtocol::Gemini => {
-            let body = gemini::body(request).map_err(Error::image_file)?;
+            let body = gemini::body(request).map_err(Error::media_file)?;
             serde_json::to_vec(&body).map_err(Error::encode_request)
         }
     }

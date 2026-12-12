@@ -81,20 +81,20 @@ pub(super) struct Surface {
     pub(super) escape: bool,
     pub(super) mcp: bool,
     pub(super) web_search: bool,
-    pub(super) display: bool,
+    pub(super) modalities: crate::provider::Modalities,
     pub(super) mode: super::TurnMode,
 }
 
 fn description(surface: &Surface) -> String {
     let mut text = header(surface);
-    text.push_str(&files());
+    text.push_str(&files(surface.modalities));
     text.push_str(&commands(surface.escape, surface.mode));
-    text.push_str(&types(surface.mode.one_turn(), surface.display));
+    text.push_str(&types(surface.mode.one_turn()));
     if surface.web_search {
         text.push_str(WEB_SEARCH);
     }
     if surface.mcp {
-        text.push_str(&mcp(surface.display));
+        text.push_str(&mcp(surface.modalities.any_input()));
     }
     text.push_str("```\n");
     text
@@ -112,9 +112,6 @@ fn header(surface: &Surface) -> String {
     }
     if surface.mcp {
         builtin_names.push("mcp");
-    }
-    if surface.display {
-        builtin_names.push("display");
     }
     let builtin_list = builtin_names.join(", ");
     let web_example = if surface.web_search {
@@ -143,7 +140,7 @@ For unfamiliar data, check sizes, keys and a small sample first. Filter or summa
 
 Use Python directly for computation and parsing, edit() or write() for changes, and run() for external programs. For uncertain dependencies, check shutil.which("cmd") or importlib.util.find_spec("module"). After editing an imported module, use importlib.reload(m) or test in a fresh process with run([sys.executable, ...], check=True).
 
-Earlier effects survive runtime errors. Pass paths or cwd= instead of changing directory. Avoid shadowing cell, image, paste or history.
+Earlier effects survive runtime errors. Pass paths or cwd= instead of changing directory. Avoid shadowing cell, media, paste or history.
 When output is clipped, follow the continuation notice or use the saved files directly, e.g. read(cell[N].output, offset=-30).
 The {cell_secs}s cell timer pauses during run(){wait_note} up to the call's timeout. If a cell is still running after timeout, the next call waits for it unless you restart the interpreter.
 
@@ -155,10 +152,22 @@ The stub below documents built-ins. Call them directly.
     )
 }
 
-fn files() -> String {
+fn files(modes: crate::provider::Modalities) -> String {
+    use crate::provider::Capability::{Audio, Document, Image, Pdf, Video};
+    let supported = [Image, Audio, Video, Pdf, Document]
+        .into_iter()
+        .filter(|&key| modes.get(key) == Some(true))
+        .map(|key| key.label().trim_end_matches(" input"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let supported = if supported.is_empty() {
+        "none"
+    } else {
+        &supported
+    };
     format!(
         r#"@auto_display
-def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text | None:
+def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text | PathLike[str] | None:
     """View a UTF-8 text file as numbered lines; returns the text itself, without numbers.
 
         read("src/main.rs")                        # whole file
@@ -167,9 +176,11 @@ def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -
         config = json.loads(read("config.json"))   # silent, for processing
 
     Very long lines are shortened in the view only. Assign the result to get the full text.
+    Available media inputs: {supported}. A bare read sends a supported file in full.
+    Assignment keeps binary/media bytes local on `.data` (and its path on `os.fspath()`). Use read(media[1]) for a saved file. Line ranges require text.
     If the file does not exist, prints [Bart read: <path>: file or symlink target not found]
-    (with nearby entries) and returns None without stopping the cell. Raises BartError for NUL bytes, invalid UTF-8,
-    non-regular files, or more than {data_mib} MiB requested; it never returns partial text."""
+    (with nearby entries) and returns None without stopping the cell. Raises BartError on bare reads of unsupported binary files,
+    non-regular files, text over {data_mib} MiB or media over 32 MiB."""
 
 @overload
 def edit(path: str | PathLike[str], old: str, new: str, replace_all: bool = False,
@@ -280,20 +291,7 @@ def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
     )
 }
 
-fn types(one_turn: bool, display: bool) -> String {
-    let display = if display {
-        format!(
-            r#"def display(*images: str | PathLike[str] | Image) -> None:
-    """Show image files (PNG, JPEG, GIF, WebP, or plain-header 8-bit P6 PPM) or PIL images: display("plot.png"); display(image[1])
-    A PIL image as the final expression is shown too; print(path) shows only text.
-    At most {image_mib} MiB each."""
-
-"#,
-            image_mib = crate::history::MAX_IMAGE_BYTES / (1024 * 1024),
-        )
-    } else {
-        String::new()
-    };
+fn types(one_turn: bool) -> String {
     let wait = if one_turn {
         format!(
             "    def wait(self, *, timeout: float = {}) -> Result: ...\n",
@@ -342,11 +340,11 @@ class Edit(TypedDict, total=False):
 job: Mapping[int, Job]
 cell: Mapping[int, Cell]     # Path objects: .code, .output, .status (JSONL process outcomes) and, per run number M,
                              # .run[M] (display log), .combined[M], .stdout[M], .stderr[M] (raw bytes)
-image: Mapping[int, Path]    # images by the N in "image[N]"
+media: Mapping[int, Path]
 paste: Mapping[int, Path]    # text the user attached, by the N in "paste[N]"
 history: Mapping[int, Path]  # earlier context saved as JSON messages: json.loads(read(history[N]))
 
-{display}def whoami() -> dict: ...    # the current provider, model and reasoning_effort
+def whoami() -> dict: ...    # the current provider, model and reasoning_effort
 "#,
     )
 }
@@ -367,14 +365,14 @@ def web_search(*queries: str) -> list[str]:
 "#;
 
 fn mcp(display: bool) -> String {
-    let bare_images = if display { " and returned images" } else { "" };
+    let bare_media = if display { " and returned media" } else { "" };
     let capture_reason = if display {
-        " or to keep returned images out of view"
+        " or to keep returned media out of view"
     } else {
         ""
     };
-    let captured_images = if display {
-        " (use display(image[N]) only if you want to view one)"
+    let captured_media = if display {
+        " (use read(media[N]) only if you want to view one)"
     } else {
         ""
     };
@@ -397,22 +395,22 @@ class _Mcp:
         """Run 2+ independent MCP calls concurrently (prefer over a loop of mcp() calls; one error will not abort siblings). Call bare:
             mcp.batch([("weather/get", {{"city": "Oslo"}}), ("weather/get", {{"city": "Lyon"}})])
 
-        Bart shows a compact JSON array{bare_images}: one row per input, in input order,
+        Bart shows a compact JSON array{bare_media}: one row per input, in input order,
         including failures. Each row has target, status, and either value (ok) or
         error (not_sent, tool_error, unknown). No print, loop, or custom headings needed.
         Assign only when Python filters or passes values to a later call{capture_reason}.
-        Assigning skips the JSON view{bare_images};
-        notes still appear, and images are saved as image[N]{captured_images}.
+        Assigning skips the JSON view{bare_media};
+        notes still appear, and media are saved as media[N]{captured_media}.
 
         Use {{}} for empty arguments. Invalid entry shapes reject the batch before dispatch.
         Invalid targets or arguments can be not_sent while siblings run. Don’t replay a whole
         batch; check remote state before retrying a call that may have taken effect."""
     @auto_display
     def __call__(self, target: str, arguments: dict[str, Any], /) -> Any:
-        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to see the result as compact JSON{bare_images}.
+        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to see the result as compact JSON{bare_media}.
         Returns structured data when the tool provides it, otherwise a str (parse with json.loads if the text is JSON).
-        Assign only when Python parses or branches on it{capture_reason}; assigning skips the JSON view{bare_images},
-        while notes still appear and images are saved as image[N]{captured_images}.
+        Assign only when Python parses or branches on it{capture_reason}; assigning skips the JSON view{bare_media},
+        while notes still appear and media are saved as media[N]{captured_media}.
         Use mcp("server/tool", {{}}) for empty arguments, and mcp.batch([...]) for 2+ independent calls.
         A tool error raises BartError. If a call that changes something fails midway, check the remote state before repeating it."""
 
@@ -453,7 +451,7 @@ fn helper_configuration(context: &Context) -> Value {
         "edits": 1024,
         "replacements": 100_000,
         "match_lines": 20,
-        "image_bytes": crate::history::MAX_IMAGE_BYTES,
+        "media_bytes": crate::history::MAX_MEDIA_BYTES,
         "chunk_bytes": 64 * 1024,
     })
 }
@@ -513,7 +511,7 @@ async fn run(
         let output = *earlier.output;
         capture.effects.jobs = output.jobs;
         capture.effects.waited_jobs = output.waited_jobs;
-        capture.effects.images = output.images;
+        capture.effects.media = output.media;
         capture.effects.diffs = output.diffs;
         EarlierNotes {
             cell: earlier.cell,

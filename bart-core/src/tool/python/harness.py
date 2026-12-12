@@ -178,8 +178,7 @@ def _call(name, **arguments):
         if "error" in reply:
             raise BartError(reply["error"])
         return reply["result"]
-    # Search and image delivery are reported by Rust. Job snapshots are internal accessors.
-    if name in ("web_search", "mcp_batch", "image", "job", "remaining", "run_numbers", "run_read", "run_export"):
+    if name in ("web_search", "mcp_batch", "media", "job", "remaining", "run_numbers", "run_read", "run_export"):
         return invoke()
     if name in ("run", "background"):
         argv = arguments["argv"]
@@ -774,15 +773,15 @@ def _cell(number):
     return Cell(number)
 
 
-def _image(number):
-    for path in _SAVED.glob(f"image-{number}.*"):
+def _media(number):
+    for path in _SAVED.glob(f"media-{number}.*"):
         return path
-    raise BartError(f"image[{number}] does not exist in this session")
+    raise BartError(f"media[{number}] does not exist in this session")
 
 
 job = _Numbered("job", "job-", _job)
 cell = _Numbered("cell", "output-", _cell)
-image = _Numbered("image", "image-", _image)
+media = _Numbered("media", "media-", _media)
 paste = _Numbered("paste", "paste-", lambda number: _saved(f"paste-{number}.txt", f"paste[{number}]"))
 history = _Numbered("history", "history-", lambda number: _saved(f"history-{number}.json", f"history[{number}]"))
 
@@ -832,7 +831,7 @@ MAX_SCAN_BYTES = _CONFIG["scan_bytes"]
 MAX_EDITS = _CONFIG["edits"]
 MAX_REPLACEMENTS = _CONFIG["replacements"]
 MAX_MATCH_LINES = _CONFIG["match_lines"]
-MAX_IMAGE_BYTES = _CONFIG["image_bytes"]
+MAX_MEDIA_BYTES = _CONFIG["media_bytes"]
 _CHUNK = _CONFIG["chunk_bytes"]
 _changed = {}
 
@@ -1090,6 +1089,32 @@ def read(path, offset=1, limit=None):
             sys.stdout.write(_bart("read", f"{name}: file or symlink target not found{_nearby(path, info)}") + "\n")
             return None
         with file:
+            prefix = file.peek(4096)[:4096]
+            media_header = (
+                prefix.startswith((b"%PDF-", b"GIF87a", b"GIF89a", b"\x89PNG", b"\xff\xd8\xff",
+                                   b"ID3\x02", b"ID3\x03", b"ID3\x04", b"fLaC", b"OggS\x00"))
+                or prefix[:4] == b"RIFF" and prefix[8:12] in (b"WAVE", b"WEBP", b"AVI ")
+                or (
+                    len(prefix) >= 12
+                    and prefix[4:8] == b"ftyp"
+                    and 16 <= int.from_bytes(prefix[:4], "big") <= 4096
+                )
+            )
+            ppm = bool(re.match(rb"P6\s+\d+\s+\d+\s+255\s", prefix))
+            binary = media_header or b"\0" in prefix
+            if not binary:
+                try:
+                    prefix.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    binary = error.reason != "unexpected end of data"
+            ranged = offset != 1 or limit is not None
+            if ranged and (ppm or media_header):
+                raise BartError(f"{path} is binary; line ranges require text")
+            if (binary or ppm) and not ranged:
+                data = file.read(MAX_MEDIA_BYTES + 1)
+                if len(data) > MAX_MEDIA_BYTES:
+                    raise BartError(f"{path} exceeds the media size limit")
+                return _ReadMedia(path, _ppm_png(data) if ppm else data)
             if offset < 0:
                 if info.st_size == 0 and not file.peek(1):
                     data, first, total, counted_all = bytearray(), 1, 0, True
@@ -1567,15 +1592,15 @@ def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None)
 
 class _ImageBuffer(io.BytesIO):
     def write(self, data):
-        if self.tell() + len(data) > MAX_IMAGE_BYTES:
-            raise BartError(f"the image is larger than {MAX_IMAGE_BYTES >> 20} MiB")
+        if self.tell() + len(data) > MAX_MEDIA_BYTES:
+            raise BartError(f"the image is larger than {MAX_MEDIA_BYTES >> 20} MiB")
         return super().write(data)
 
 
 def _show_image(image):
     with _ImageBuffer() as data:
         image.save(data, format="PNG")
-        _call("image", label="", data=base64.b64encode(data.getvalue()).decode("ascii"))
+        _call("media", label="", data=base64.b64encode(data.getvalue()).decode("ascii"))
 
 
 def _is_image(value):
@@ -1583,8 +1608,8 @@ def _is_image(value):
 
 
 def _ppm_png(data):
-    if len(data) > MAX_IMAGE_BYTES:
-        raise BartError("the image is larger than 10 MiB")
+    if len(data) > MAX_MEDIA_BYTES:
+        raise BartError("the image is larger than 32 MiB")
     # Stop at the separator after 255. The next pixel can itself start with whitespace or '#'.
     header = re.match(rb"P6\s+([0-9]{1,5})\s+([0-9]{1,5})\s+255(?:\r\n|[ \t\r\n])", data)
     if header is None:
@@ -1603,33 +1628,27 @@ def _ppm_png(data):
     scanlines = b"".join(b"\0" + pixels[i:i + stride] for i in range(0, len(pixels), stride))
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(scanlines, 1)) + chunk(b"IEND", b""))
-    if len(png) > MAX_IMAGE_BYTES:
-        raise BartError("the converted image is larger than 10 MiB")
+    if len(png) > MAX_MEDIA_BYTES:
+        raise BartError("the converted image is larger than 32 MiB")
     return png
 
 
-def display(*images):
-    """Shows you images after this cell's result: image file paths (PNG, JPEG, GIF, WebP or plain-header 8-bit binary PPM) or
-    PIL images."""
-    if "display" not in helpers:
-        raise BartError("the current model does not accept image input")
-    for image in images:
-        if _is_image(image):
-            _show_image(image)
-            continue
-        if not isinstance(image, (str, os.PathLike)):
-            raise BartError("display takes image file paths or PIL images")
-        path = _path(image)
-        file, _ = _open_regular(path)
-        with file:
-            data = file.read(MAX_IMAGE_BYTES + 1)
-        if data.startswith(b"P6"):
-            data = _ppm_png(data)
-        saved = pathlib.Path(path)
-        stem = saved.name.split(".", 1)[0]
-        label = (_bart("image", f"image[{stem[6:]}]") if saved.parent == _SAVED and stem.startswith("image-")
-                 and stem[6:].isdigit() else _bart("image", path))
-        _call("image", label=label, data=base64.b64encode(data).decode("ascii"))
+class _ReadMedia(os.PathLike):
+    def __init__(self, path, data):
+        self.path = path
+        self.data = data
+
+    def __fspath__(self):
+        return self.path
+
+    def __repr__(self):
+        return f"Media({self.path!r}, {len(self.data)} bytes)"
+
+    def _display(self):
+        saved = pathlib.Path(self.path)
+        match = re.fullmatch(r"media-([0-9]+)", saved.stem)
+        name = f"media[{match[1]}]" if saved.parent == _SAVED and match else self.path
+        _call("media", label=_bart("media", name), data=base64.b64encode(self.data).decode("ascii"))
 
 
 class Mcp:
@@ -1648,7 +1667,7 @@ class Mcp:
 
     def __call__(self, target, arguments, /):
         server, tool, arguments = self._target(target, arguments)
-        return self._invoke(server, tool, arguments, inline_images=False)
+        return self._invoke(server, tool, arguments, inline_media=False)
 
     @staticmethod
     def _format_view(target, parts):
@@ -1659,8 +1678,8 @@ class Mcp:
     def _json_view(value):
         return Text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
-    def _invoke(self, server, tool, arguments, *, inline_images):
-        result = _call("mcp_call", server=server, tool=tool, arguments=arguments, inline_images=inline_images)
+    def _invoke(self, server, tool, arguments, *, inline_media):
+        result = _call("mcp_call", server=server, tool=tool, arguments=arguments, inline_media=inline_media)
         _changed[f"called MCP tool {server}/{tool}"] = None
         notes = result["notes"]
         if notes:
@@ -1671,15 +1690,15 @@ class Mcp:
 
     def _view(self, target, arguments, /):
         server, tool, arguments = self._target(target, arguments)
-        return self._json_view(self._invoke(server, tool, arguments, inline_images=True))
+        return self._json_view(self._invoke(server, tool, arguments, inline_media=True))
 
     def batch(self, entries, /):
-        return self._batch(entries, inline_images=False)
+        return self._batch(entries, inline_media=False)
 
     def _batch_view(self, entries, /):
-        return self._json_view(self._batch(entries, inline_images=True))
+        return self._json_view(self._batch(entries, inline_media=True))
 
-    def _batch(self, entries, *, inline_images):
+    def _batch(self, entries, *, inline_media):
         if not isinstance(entries, list) or any(
             not isinstance(entry, (list, tuple)) or len(entry) != 2 or not isinstance(entry[0], str)
             for entry in entries
@@ -1697,7 +1716,7 @@ class Mcp:
                 continue
             pending.append({"index": index, "server": server, "tool": tool, "arguments": arguments})
         if pending:
-            reply = _call("mcp_batch", calls=pending, inline_images=inline_images)
+            reply = _call("mcp_batch", calls=pending, inline_media=inline_media)
             for request, row in zip(pending, reply, strict=True):
                 index = request["index"]
                 if notes := row.pop("notes", None):
@@ -1852,7 +1871,7 @@ def _print_or_display(outer, inner, invoke):
 
 
 def _displayable(value):
-    return isinstance(value, (_ReadText, Result)) and (
+    return isinstance(value, (_ReadText, _ReadMedia, Result)) and (
         not isinstance(value, Job) or value._launch_cell != _activity_cell
     )
 
@@ -1918,7 +1937,7 @@ class _ExpressionDisplay(ast.NodeTransformer):
 
 helpers = dict(vars(builtins), **bart_builtins)
 # Common words: a cell's own binding of one of these wins instead of being removed.
-helpers.update(cell=cell, image=image, paste=paste, history=history, Path=pathlib.Path)
+helpers.update(cell=cell, media=media, paste=paste, history=history, Path=pathlib.Path)
 helpers.update({
     _DISPLAY_HOOK: _display_value,
     _VIEW_CALLABLE_HOOK: _view_callable,
@@ -1934,7 +1953,7 @@ def restore():
     names = (
         bart_builtins.keys()
         | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK, _PRINT_OR_DISPLAY_HOOK}
-        | ({"display", "web_search"} & helpers.keys())
+        | ({"web_search"} & helpers.keys())
     )
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
@@ -2001,7 +2020,7 @@ def execute_cell(code, diffs, cell_number):
         if last is not None:
             expression = ast.fix_missing_locations(ast.Expression(_ExpressionDisplay.view_expression(last.value)))
             value = eval(compile(expression, filename, "eval"), namespace)
-            if "display" in helpers and _is_image(value):
+            if _is_image(value):
                 _show_image(value)
             elif _displayable(value):
                 value._display()
@@ -2058,7 +2077,7 @@ def execute_cell(code, diffs, cell_number):
 while line := _read_line():
     try:
         request = json.loads(line)["run"]
-        for helper in (display, web_search):
+        for helper in (web_search,):
             name = helper.__name__
             if request[name]:
                 if name not in helpers:

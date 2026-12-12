@@ -94,12 +94,12 @@ impl Options {
                         "content": [{ "type": "input_text", "text": text }],
                     }));
                 }
-                Message::Image(image) => {
+                Message::Media(image) => {
                     let mut content = Vec::new();
                     if !image.label.is_empty() {
                         content.push(json!({ "type": "input_text", "text": image.label }));
                     }
-                    content.push(json!({ "type": "input_image", "image_url": image.url()? }));
+                    content.push(super::media::responses_part(image, request.provider)?);
                     items.push(json!({ "type": "message", "role": "user", "content": content }));
                 }
                 Message::Assistant(assistant) => {
@@ -241,7 +241,7 @@ fn rebuild(content: &Content) -> Option<Value> {
             "name": name,
             "arguments": arguments.wire(),
         })),
-        Content::Reasoning(_) | Content::Other => None,
+        Content::Reasoning(_) | Content::Media(_) | Content::Other => None,
     }
 }
 
@@ -342,7 +342,7 @@ struct Terminal<P> {
 }
 
 #[derive(Deserialize)]
-struct ResponsesUsage {
+pub(super) struct ResponsesUsage {
     input_tokens: u64,
     output_tokens: u64,
     input_tokens_details: Option<Details>,
@@ -359,7 +359,7 @@ struct Details {
 }
 
 impl ResponsesUsage {
-    fn usage(&self) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         Usage {
             input_tokens: self.input_tokens,
             cache_read_tokens: self

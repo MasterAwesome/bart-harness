@@ -387,7 +387,7 @@ impl Connection {
         let images = suffix
             .iter()
             .filter_map(|message| match message {
-                Message::Image(image) => Some(image.clone()),
+                Message::Media(image) => Some(image.clone()),
                 _ => None,
             })
             .collect();
@@ -528,7 +528,7 @@ impl Connection {
 fn result_attachment(message: &Message) -> bool {
     matches!(
         message,
-        Message::ToolResult(_) | Message::Image(_) | Message::Notification(_)
+        Message::ToolResult(_) | Message::Media(_) | Message::Notification(_)
     )
 }
 
@@ -547,7 +547,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
                     .iter()
                     .filter_map(|part| match &part.content {
                         Content::Text(_) | Content::ToolCall(_) => Some(&part.content),
-                        Content::Reasoning(_) | Content::Other => None,
+                        Content::Reasoning(_) | Content::Media(_) | Content::Other => None,
                     })
                     .collect();
                 format!(
@@ -566,7 +566,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
                 ),
                 result.output
             ),
-            Message::Image(image) => {
+            Message::Media(image) => {
                 if !image.label.is_empty() {
                     blocks.push(json!({"type":"text","text":image.label}));
                 }
@@ -615,7 +615,7 @@ fn listing(started: wire::Started, selected: Option<&str>) -> Result<Vec<Model>,
                 default_effort: None,
                 summaries: Some(true),
                 verbosity: None,
-                images: super::ImageInput::Supported,
+                media: super::Modalities::vision(),
                 context_window: None,
                 service_tiers: Vec::new(),
                 max_context_window: None,

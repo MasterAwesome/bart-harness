@@ -103,7 +103,10 @@ where
     let (provider, requests, _, _) = serve_catalog_with(
         config_dir,
         replies,
-        serde_json::json!({"data": [{"id": "m", "context_window": 1_000_000, "max_tokens": 32_000}]}),
+        serde_json::json!({"data": [
+            {"id": "m", "input_modalities": ["text", "image"], "context_window": 1_000_000, "max_tokens": 32_000},
+            {"id": "fixture", "input_modalities": ["text", "image"]}
+        ]}),
         on_request,
     )
     .await;

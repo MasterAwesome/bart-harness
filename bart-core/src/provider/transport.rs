@@ -81,6 +81,11 @@ impl Transport {
         mut attempts: Option<&mut Attempts<'_>>,
         scope: Scope,
     ) -> Result<Assistant, Error> {
+        let projected = super::media::project(request);
+        let request = &Request {
+            history: &projected,
+            ..*request
+        };
         let mut resolved = credential(client, store, request.provider).await?;
         let mut replay = true;
         loop {
@@ -156,6 +161,11 @@ impl Transport {
         store: &Store,
         request: &Request<'_>,
     ) -> Result<(), Error> {
+        let projected = super::media::project(request);
+        let request = &Request {
+            history: &projected,
+            ..*request
+        };
         match request.provider.http() {
             None => self
                 .claude

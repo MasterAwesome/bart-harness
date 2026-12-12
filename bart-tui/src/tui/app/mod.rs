@@ -23,7 +23,7 @@ use crate::tui::{
 use crate::{agent::Session, preferences::Change, provider::Provider};
 use crate::{
     agent::{INPUT_FULL, Input, InputSize, Settings, inputs_fit},
-    history::InlineImage,
+    history::InlineMedia,
     provider::Model,
     tool::Confinement,
 };
@@ -142,7 +142,7 @@ struct Drafts {
     queued: Vec<PendingInput>,
     steers: Vec<PendingInput>,
     next_pending: u64,
-    images: Vec<InlineImage>,
+    media: Vec<InlineMedia>,
     next_image: usize,
     sent: Vec<String>,
     browsing: Option<(usize, Composer)>,
@@ -187,7 +187,7 @@ impl Default for Drafts {
             queued: Vec::new(),
             steers: Vec::new(),
             next_pending: 0,
-            images: Vec::new(),
+            media: Vec::new(),
             next_image: 1,
             sent: Vec::new(),
             browsing: None,
@@ -267,7 +267,7 @@ pub(super) fn merge(inputs: Vec<Input>, separator: &str) -> Input {
     let mut texts = Vec::new();
     for input in inputs {
         texts.push(input.text);
-        merged.images.extend(input.images);
+        merged.media.extend(input.media);
         merged.pasted_bytes += input.pasted_bytes;
         merged.skills.extend(input.skills);
     }
@@ -477,7 +477,7 @@ impl App {
                         self.turn = None;
                     }
                     if self.restore_draft(&pending.input.text) {
-                        self.drafts.images = pending.input.images;
+                        self.drafts.media = pending.input.media;
                     } else {
                         self.drafts.queued.insert(0, pending);
                     }
@@ -936,12 +936,12 @@ mod tests {
         run_runtime_effects(&mut app, &mut runtime, attached);
 
         entered.notified().await;
-        let image = InlineImage::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
+        let image = InlineMedia::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
         assert!(app.drafts.composer.insert("inspect this [image #1]"));
-        app.drafts.images.push(image.clone());
+        app.drafts.media.push(image.clone());
         app.prepare_or_commit(Delivery::Send);
         assert!(app.drafts.composer.is_empty());
-        assert!(app.drafts.images.is_empty());
+        assert!(app.drafts.media.is_empty());
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
 
@@ -951,7 +951,7 @@ mod tests {
         )))));
         run_runtime_effects(&mut app, &mut runtime, effects);
         assert_eq!(app.drafts.composer.text(), "inspect this [image #1]");
-        assert_eq!(app.drafts.images.as_slice(), std::slice::from_ref(&image));
+        assert_eq!(app.drafts.media.as_slice(), std::slice::from_ref(&image));
         assert!(inbox.is_empty());
         assert!(app.turn.is_none(), "nothing is left to start or end a turn");
         release.notify_one();
@@ -1027,7 +1027,7 @@ mod tests {
             app.drafts.composer.text(),
             "inspect this [image #1]\nlate on failed turn"
         );
-        assert_eq!(app.drafts.images, vec![image]);
+        assert_eq!(app.drafts.media, vec![image]);
 
         app.surface = None;
         let ticket = Ticket {
@@ -1241,7 +1241,7 @@ mod tests {
         };
         app.insert("first");
         enter(&mut app, &mut runtime);
-        let image = InlineImage::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
+        let image = InlineMedia::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
         loop {
             let events = tokio::time::timeout(Duration::from_secs(5), runtime.events.recv())
                 .await
@@ -1251,7 +1251,7 @@ mod tests {
             if refused {
                 assert!(app.turn.is_some());
                 app.insert("late [image #1]");
-                app.drafts.images.push(image.clone());
+                app.drafts.media.push(image.clone());
                 enter(&mut app, &mut runtime);
                 assert!(!app.session_view().unwrap().inbox().is_empty());
             }
@@ -1262,7 +1262,7 @@ mod tests {
             }
         }
         assert_eq!(app.drafts.composer.text(), "late [image #1]");
-        assert_eq!(app.drafts.images, [image]);
+        assert_eq!(app.drafts.media, [image]);
         assert!(app.session_view().unwrap().inbox().is_empty());
         assert_eq!(requests.lock().unwrap().len(), 1);
         enter(&mut app, &mut runtime);
@@ -1337,8 +1337,8 @@ mod tests {
         ] {
             app.insert(text);
             app.drafts
-                .images
-                .push(InlineImage::new(PNG.to_vec(), None, label.into()).unwrap());
+                .media
+                .push(InlineMedia::new(PNG.to_vec(), None, label.into()).unwrap());
             app.input(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
         }
         let effects = std::mem::take(&mut app.effects);
@@ -1366,7 +1366,7 @@ mod tests {
                 if recall && started == 2 && app.drafts.composer.is_empty() {
                     app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
                     assert_eq!(app.drafts.composer.text(), "queued B [image #2]");
-                    assert_eq!(app.drafts.images, [InlineImage::new(PNG.to_vec(), None, "[image #2]".into()).unwrap()]);
+                    assert_eq!(app.drafts.media, [InlineMedia::new(PNG.to_vec(), None, "[image #2]".into()).unwrap()]);
                     release.notify_one();
                 }
                 if done { break; }
@@ -1507,9 +1507,9 @@ mod tests {
 
         app.insert("first");
         app.prepare_or_commit(Delivery::Send);
-        let image = InlineImage::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
+        let image = InlineMedia::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
         app.insert("distinct-second [image #1]");
-        app.drafts.images.push(image.clone());
+        app.drafts.media.push(image.clone());
         app.prepare_or_commit(Delivery::Queue);
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
@@ -1537,7 +1537,7 @@ mod tests {
         run_runtime_effects(&mut app, &mut runtime, effects);
         release.notify_one();
         let reclaim = interrupt == Some(false) || name != NameReply::Valid;
-        let late = InlineImage::new(PNG.to_vec(), None, "[image #2]".into()).unwrap();
+        let late = InlineMedia::new(PNG.to_vec(), None, "[image #2]".into()).unwrap();
         loop {
             let batch = runtime.events.recv().await.unwrap();
             let done = batch.iter().any(|e| match e {
@@ -1553,7 +1553,7 @@ mod tests {
             if done && reclaim {
                 // The outcome exists, but the composer still belongs to the busy UI.
                 app.insert("late steer [image #2]");
-                app.drafts.images.push(late.clone());
+                app.drafts.media.push(late.clone());
                 app.prepare_or_commit(Delivery::Send);
                 let effects = std::mem::take(&mut app.effects);
                 run_runtime_effects(&mut app, &mut runtime, effects);
@@ -1570,7 +1570,7 @@ mod tests {
                 app.drafts.composer.text(),
                 "distinct-second [image #1]\ndistinct-third\nlate steer [image #2]"
             );
-            assert_eq!(app.drafts.images, [image, late]);
+            assert_eq!(app.drafts.media, [image, late]);
             assert!(app.session_view().unwrap().inbox().is_empty());
             app.prepare_or_commit(Delivery::Send);
             let effects = std::mem::take(&mut app.effects);

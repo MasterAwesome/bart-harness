@@ -59,3 +59,45 @@ fn service_tier_is_ephemeral_and_not_saved() {
         None
     );
 }
+
+#[test]
+fn media_settings_are_scoped_to_the_route_and_respect_adapter_limits() {
+    use crate::provider::{Capability, Custom, HttpProtocol, Provider};
+    let endpoint = |path: &str, protocol| {
+        Provider::custom(
+            "local",
+            &Custom {
+                url: format!("https://example.org/{path}"),
+                key: false,
+                protocol,
+            },
+        )
+        .unwrap()
+    };
+    let chat = endpoint("one", HttpProtocol::Chat);
+    let other = endpoint("two", HttpProtocol::Chat);
+    let messages = endpoint("one", HttpProtocol::Messages);
+    let mut prefs = Preferences::default();
+    let set = |provider: &Provider, enabled| Change::Media {
+        provider: provider.name().to_owned(),
+        model: "m".into(),
+        scope: provider.media_scope(),
+        key: Capability::Audio,
+        enabled,
+    };
+    let audio =
+        |p: &Preferences, route: &Provider| p.modalities(route, "m", None).get(Capability::Audio);
+    assert_eq!(audio(&prefs, &chat), None);
+    set(&chat, Some(true)).apply(&mut prefs).unwrap();
+    set(&messages, Some(true)).apply(&mut prefs).unwrap();
+    let dir = TempDir::new("media-settings");
+    prefs.save(dir.path()).unwrap();
+    let mut loaded = Preferences::load(dir.path()).unwrap();
+    assert_eq!(audio(&loaded, &chat), Some(true));
+    assert_eq!(audio(&loaded, &messages), Some(false));
+    assert_eq!(audio(&loaded, &other), None);
+    set(&chat, Some(false)).apply(&mut loaded).unwrap();
+    assert_eq!(audio(&loaded, &chat), Some(false));
+    set(&chat, None).apply(&mut loaded).unwrap();
+    assert_eq!(audio(&loaded, &chat), None);
+}

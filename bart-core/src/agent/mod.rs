@@ -143,7 +143,7 @@ pub enum Event<'a> {
     Steered(&'a Input),
     InputRejected(&'a Input),
     SkillAttached(&'a crate::history::Skill),
-    Image(&'a crate::history::Image),
+    Media(&'a crate::history::Media),
     RecordingStopped(&'a str),
     Renamed(&'a str),
     WaitingForReset {
@@ -425,13 +425,13 @@ impl Session {
         self.settle_recording_with(&mut on_event).await;
     }
 
-    fn sync_image_input(&self) {
-        self.context.set_image_input(self.routing.image_input());
+    fn sync_modalities(&self) {
+        self.context.set_modalities(self.routing.modalities());
     }
 
     async fn resolve_model(&mut self) {
         self.routing.entry().await;
-        self.sync_image_input();
+        self.sync_modalities();
     }
 
     async fn refresh_model(&mut self, on_event: &mut impl Reporter) {
@@ -470,7 +470,7 @@ impl Session {
 
     fn apply_switch(&mut self, settings: Settings) {
         self.routing.select(settings);
-        self.sync_image_input();
+        self.sync_modalities();
         self.context.identify(
             self.routing.settings().provider.name(),
             &self.routing.settings().model,
@@ -552,7 +552,7 @@ impl Session {
             self.apply_confinement(confinement, &mcp, &mut warning, &mut on_event)
                 .await;
         }
-        self.sync_image_input();
+        self.sync_modalities();
         self.context
             .set_python(&self.routing.preferences().effective.python);
         self.context.diffs.store(
@@ -666,7 +666,7 @@ impl Session {
             }
         };
         self.refresh_model(&mut on_event).await;
-        if let Err(error) = self.routing.context_budget() {
+        if let Err(error) = self.routing.context_budget().map(drop) {
             let rejected = held.release();
             on_event.event(Event::InputRejected(&rejected));
             on_event.flush().await;
@@ -684,20 +684,23 @@ impl Session {
     ) -> Result<(Vec<crate::history::Skill>, Vec<Message>), Error> {
         let mut input = input.clone();
         input.resolve_skill().map_err(Error::Context)?;
-        if !input.images.is_empty() && !self.routing.image_input().supported() {
-            return Err(Error::Unsupported(format!(
-                "{} does not accept images",
-                self.routing.settings().model
-            )));
+        for attachment in &input.media {
+            self.routing
+                .modalities()
+                .require_input(attachment.media_type())
+                .map_err(Error::Unsupported)?;
         }
         let mut messages = vec![Message::User(input.text.into())];
-        for image in input.images {
-            messages.push(Message::Image(
-                self.context
-                    .save_image(image)
-                    .await
-                    .map_err(|error| Error::Context(format!("cannot save image: {error}")))?,
-            ));
+        let settings = self.routing.settings();
+        let route = settings.provider.media_route(&settings.model);
+        for attachment in input.media {
+            let mut file = self
+                .context
+                .save_media(attachment)
+                .await
+                .map_err(|error| Error::Context(format!("cannot save media: {error}")))?;
+            file.route = Some(route);
+            messages.push(Message::Media(file));
         }
         messages.extend(input.skills.iter().cloned().map(Message::Skill));
         let bytes = messages
@@ -955,7 +958,7 @@ impl Session {
                     Message::Assistant(a) => Some(a.continues),
                     Message::User(_)
                     | Message::UserSource(_)
-                    | Message::Image(_)
+                    | Message::Media(_)
                     | Message::Skill(_)
                     | Message::Instruction(_) => Some(false),
                     Message::ToolResult(_) | Message::Notification(_) => None,
@@ -1068,7 +1071,7 @@ impl Session {
         compact::appended(&mut self.context_tokens, appended);
         for message in appended {
             match message {
-                Message::Image(image) => on_event.event(Event::Image(image)),
+                Message::Media(image) => on_event.event(Event::Media(image)),
                 Message::Notification(note) => on_event.event(Event::Notification(note)),
                 Message::ToolResult(result) => {
                     self.context.jobs.dismiss_finished(&result.waited_jobs);

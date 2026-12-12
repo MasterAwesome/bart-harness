@@ -53,7 +53,12 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
         if let Some(supported) =
             capabilities.and_then(|caps| caps["image_input"]["supported"].as_bool())
         {
-            model.images = super::ImageInput::from_bool(supported);
+            model.media.set(super::Capability::Image, supported);
+        }
+        if let Some(supported) =
+            capabilities.and_then(|caps| caps["pdf_input"]["supported"].as_bool())
+        {
+            model.media.set(super::Capability::Pdf, supported);
         }
         model.max_output_tokens = item.and_then(|item| item["max_tokens"].as_u64());
         model.efforts = capabilities
@@ -164,13 +169,18 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                     push("user", json!({ "type": "text", "text": text }));
                 }
             }
-            Message::Image(image) => {
+            Message::Media(image) => {
                 if !image.label.is_empty() {
                     push("user", json!({ "type": "text", "text": image.label }));
                 }
+                let kind = if image.media_type == "application/pdf" {
+                    "document"
+                } else {
+                    "image"
+                };
                 push(
                     "user",
-                    json!({ "type": "image", "source": {
+                    json!({ "type": kind, "source": {
                         "type": "base64", "media_type": image.media_type, "data": image.base64()?,
                     }}),
                 );
@@ -189,7 +199,10 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                 for part in &assistant.parts {
                     match (&part.content, part.replay.as_deref().filter(|_| same)) {
                         (
-                            Content::Text(_) | Content::Reasoning(_) | Content::Other,
+                            Content::Text(_)
+                            | Content::Reasoning(_)
+                            | Content::Media(_)
+                            | Content::Other,
                             Some(replay),
                         ) => {
                             push("assistant", Value::clone(replay));
@@ -852,6 +865,7 @@ mod tests {
             Message::User("hi".into()),
         ];
         let request = Request {
+            modalities: Default::default(),
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             provider: &provider,

@@ -433,7 +433,7 @@ fn evidence_item(index: usize, message: &Message) -> Value {
             vec![capped(&r.call_id, 256), capped(&r.output, 2048)],
         ),
         Message::Notification(n) => ("untrusted_notification", vec![capped(&n.text, 2048)]),
-        Message::Image(_) => ("untrusted_image", vec!["[image omitted]".into()]),
+        Message::Media(_) => ("untrusted_media", vec!["[media omitted]".into()]),
         Message::Assistant(a) => {
             let mut fields = Vec::new();
             for part in a.parts.iter().take(16) {
@@ -447,7 +447,7 @@ fn evidence_item(index: usize, message: &Message) -> Value {
                         ),
                         2048,
                     ),
-                    Content::Other => "[opaque provider item omitted]".into(),
+                    Content::Media(_) | Content::Other => "[opaque provider item omitted]".into(),
                 });
             }
             if a.parts.len() > 16 {
@@ -473,7 +473,7 @@ struct Envelope<'a> {
 
 fn envelope(history: &[Message], action: &Value) -> Result<String, String> {
     let mut input = Envelope {
-        state: "Persistent interpreter state and images unavailable; review is advisory, not an execution proof.",
+        state: "Persistent interpreter state and media unavailable; review is advisory, not an execution proof.",
         evidence: Vec::new(),
         action,
     };
@@ -555,6 +555,7 @@ impl Gate<'_> {
                 instructions: POLICY,
                 history: &history,
                 tools: provider::Tools::Disabled(&[]),
+                modalities: Default::default(),
                 tool_input: crate::preferences::InputMode::default(),
                 service_tier: Default::default(),
                 reasoning_effort: reviewer.effort.as_deref(),

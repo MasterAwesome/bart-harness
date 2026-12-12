@@ -178,7 +178,7 @@ pub enum Message {
     Assistant(Assistant),
     ToolResult(ToolResult),
     Notification(Notification),
-    Image(Image),
+    Media(Media),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +189,20 @@ pub struct UserSource {
 }
 
 impl Message {
+    pub(crate) fn context_usage(&self) -> Option<Usage> {
+        match self {
+            Self::Assistant(assistant)
+                if !assistant
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part.content, Content::Media(_))) =>
+            {
+                assistant.usage
+            }
+            _ => None,
+        }
+    }
+
     pub fn model_text(&self) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
         match self {
@@ -242,85 +256,8 @@ impl Skill {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InlineImage {
-    media_type: &'static str,
-    bytes: Arc<[u8]>,
-    pub label: String,
-}
-
-impl InlineImage {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub fn media_type(&self) -> &'static str {
-        self.media_type
-    }
-
-    pub fn new(bytes: Vec<u8>, advertised: Option<&str>, label: String) -> Result<Self, String> {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err("the image is larger than 10 MiB".into());
-        }
-        let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            "image/gif"
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            return Err("not a PNG, JPEG, GIF or WebP image".into());
-        };
-        if advertised.is_some_and(|mime| mime != media_type) {
-            return Err("image MIME type does not match its bytes".into());
-        }
-        Ok(Self {
-            media_type,
-            bytes: bytes.into(),
-            label,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Image {
-    pub number: u64,
-    pub path: std::path::PathBuf,
-    pub media_type: String,
-    pub label: String,
-    pub byte_len: usize,
-}
-
-impl Image {
-    pub fn history_len(&self) -> usize {
-        encoded_len(self).saturating_add(self.byte_len.div_ceil(3).saturating_mul(4))
-    }
-
-    pub fn url(&self) -> std::io::Result<String> {
-        Ok(format!(
-            "data:{};base64,{}",
-            self.media_type,
-            self.base64()?
-        ))
-    }
-
-    pub fn base64(&self) -> std::io::Result<String> {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        crate::persist::open(&self.path)
-            .and_then(|file| crate::persist::read_to(&file, MAX_IMAGE_BYTES as u64))
-            .map(|bytes| STANDARD.encode(bytes))
-            .map_err(|error| {
-                std::io::Error::other(format!(
-                    "cannot load image {}: {error}",
-                    self.path.display()
-                ))
-            })
-    }
-}
+mod media;
+pub use media::{InlineMedia, MAX_MEDIA_BYTES, Media};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
@@ -413,6 +350,7 @@ pub enum Content {
     Text(Arc<str>),
     Reasoning(Arc<str>),
     ToolCall(ToolCall),
+    Media(Media),
     Other,
 }
 
@@ -567,7 +505,7 @@ pub struct Usage {
 
 pub fn message_len(message: &Message) -> usize {
     match message {
-        Message::Image(image) => image.history_len(),
+        Message::Media(image) => image.history_len(),
         _ => encoded_len(message),
     }
 }

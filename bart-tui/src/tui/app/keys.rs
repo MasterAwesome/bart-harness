@@ -6,6 +6,7 @@ pub(super) enum Slash {
     New,
     Fork,
     Rename,
+    Attach,
     Resume,
     Delete,
     Settings,
@@ -17,7 +18,8 @@ pub(super) enum Slash {
     Rewind,
     Quit,
 }
-pub(super) const COMMANDS: [(Slash, &str, &str); 13] = [
+pub(super) const COMMANDS: [(Slash, &str, &str); 14] = [
+    (Slash::Attach, "attach", "attach a file (/attach PATH)"),
     (Slash::New, "new", "start a new session"),
     (Slash::Fork, "fork", "branch this session into a new one"),
     (Slash::Rename, "rename", "name this session"),
@@ -221,7 +223,7 @@ impl App {
                     } else {
                         self.cancel_task(Kind::Image);
                         self.drafts.composer.clear();
-                        self.drafts.images.clear();
+                        self.drafts.media.clear();
                         self.drafts.browsing = None;
                     }
                 }
@@ -358,7 +360,7 @@ impl App {
                     };
                     self.cancel_task(Kind::Image);
                     self.drafts.composer.clear();
-                    self.drafts.images.clear();
+                    self.drafts.media.clear();
                     self.drafts.browsing = None;
                     self.drafts.menu = 0;
                     self.command(command, None);
@@ -382,7 +384,7 @@ impl App {
         {
             self.cancel_task(Kind::Image);
             self.drafts.composer.clear();
-            self.drafts.images.clear();
+            self.drafts.media.clear();
             self.drafts.browsing = None;
             self.command(command, argument);
             return true;
@@ -603,12 +605,16 @@ impl App {
             self.set_status(StatusKind::Info, "wait for settings to finish saving");
             return;
         }
-        if argument.is_some() && !matches!(command, Slash::Rename | Slash::Copy) {
+        if argument.is_some() && !matches!(command, Slash::Rename | Slash::Copy | Slash::Attach) {
             self.set_status(StatusKind::Info, "this command takes no argument");
             return;
         }
         self.cancel_picker_tasks();
         match command {
+            Slash::Attach => match argument {
+                Some(path) => self.start_task(Task::Attach(path.trim().into())),
+                None => self.insert("/attach "),
+            },
             Slash::Quit => self.effects.push(Effect::Quit),
             Slash::Mcps => {
                 if let Some(session) = &self.session {

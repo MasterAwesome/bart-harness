@@ -4,7 +4,7 @@ use serde_json::json;
 use super::*;
 use crate::approval::Mode;
 use crate::{
-    history::{InlineImage, Part, ToolResult},
+    history::{InlineMedia, Part, ToolResult},
     tool::test_support::TempDir,
 };
 
@@ -303,7 +303,7 @@ fn model(window: u64) -> crate::provider::Model {
         default_effort: None,
         summaries: None,
         verbosity: None,
-        images: crate::provider::ImageInput::Supported,
+        media: crate::provider::Modalities::vision(),
         context_window: Some(window),
         service_tiers: Vec::new(),
         max_context_window: None,
@@ -590,8 +590,8 @@ async fn steers_join_at_the_next_request_even_after_the_last_one() {
                         text: "mid-command".into(),
                         pasted_bytes: 0,
                         skills: Vec::new(),
-                        images: vec![
-                            InlineImage::new(
+                        media: vec![
+                            InlineMedia::new(
                                 crate::history::test_support::PNG.to_vec(),
                                 None,
                                 "steered image".into(),
@@ -639,7 +639,10 @@ async fn steers_join_at_the_next_request_even_after_the_last_one() {
 async fn a_rewind_drops_a_message_and_what_followed() {
     let dir = TempDir::new("agent-rewind");
     let mut session = session(dir.path());
-    let image = Message::Image(crate::history::Image {
+    let image = Message::Media(crate::history::Media {
+        digest: [0; 32],
+        route: None,
+        call_id: None,
         media_type: "image/png".into(),
         path: "/unused".into(),
         byte_len: 0,
@@ -686,13 +689,13 @@ async fn a_rewind_drops_a_message_and_what_followed() {
 #[tokio::test]
 async fn user_images_follow_their_text_in_history_and_model_requests() {
     use crate::{
-        history::InlineImage,
+        history::InlineMedia,
         provider::mock::{Reply, serve},
     };
     let dir = TempDir::new("agent-image");
     let (provider, requests) = serve(dir.path(), vec![Reply::text("a cat")]).await;
     let mut session = session_on(provider, dir.path());
-    let image = InlineImage::new(
+    let image = InlineMedia::new(
         crate::history::test_support::PNG.to_vec(),
         None,
         String::new(),
@@ -702,7 +705,7 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
         pasted_bytes: 0,
         skills: Vec::new(),
         text: "what is this?".into(),
-        images: vec![image],
+        media: vec![image],
     };
     session.turn(input, |_: Event<'_>| {}).await.unwrap();
     {
@@ -721,7 +724,7 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
             json!({ "role": "user", "content": "what is this?" })
         );
     }
-    let Message::Image(image) = &session.journal().history()[1] else {
+    let Message::Media(image) = &session.journal().history()[1] else {
         panic!()
     };
     let path = image.path.clone();
@@ -732,6 +735,43 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
         .unwrap_err()
         .to_string();
     assert!(error.contains(path.to_str().unwrap()), "{error}");
+}
+
+#[tokio::test]
+async fn a_model_switch_does_not_resend_old_attachments_even_when_both_models_accept_them() {
+    use crate::provider::mock::{Reply, serve_catalog};
+
+    let dir = TempDir::new("media-switch");
+    let (provider, requests, _, _) = serve_catalog(
+        dir.path(),
+        vec![Reply::text("seen"), Reply::text("ok")],
+        json!({"data": [
+            {"id":"m", "context_window":100000, "input_modalities":["image","text"]},
+            {"id":"other", "context_window":100000, "input_modalities":["image","text"]}
+        ]}),
+    )
+    .await;
+    let mut session = session_on(provider.clone(), dir.path());
+    let path = dir.path().join("pixel");
+    std::fs::write(&path, crate::history::test_support::PNG).unwrap();
+    let input = Input::with_files("describe".into(), vec![path]).unwrap();
+    session.turn(input, |_: Event<'_>| {}).await.unwrap();
+    session
+        .switch(
+            Settings {
+                provider,
+                model: "other".into(),
+                reasoning_effort: None,
+            },
+            |_: Event<'_>| {},
+        )
+        .await;
+    turn(&mut session, "continue").await;
+    let sent = requests.lock().unwrap();
+    let png = crate::history::test_support::PNG_BASE64;
+    assert!(sent[0].to_string().contains(png));
+    assert!(!sent[1].to_string().contains(png));
+    assert!(sent[1].to_string().contains("media[1]"));
 }
 
 #[tokio::test]
@@ -1881,13 +1921,13 @@ async fn an_overflow_compacts_and_retries_once_then_stops() {
 #[tokio::test]
 async fn mixed_mcp_images_reach_the_next_provider_request() {
     use crate::provider::mock::{Reply, serve};
-    let dir = TempDir::new("agent-mcp-images");
+    let dir = TempDir::new("agent-mcp-media");
     std::fs::write(
         dir.path().join("pixel.png"),
         crate::history::test_support::PNG,
     )
     .unwrap();
-    let code = "display('pixel.png')\nfor _ in range(8): mcp('fx/mixed', {})\nmcp('fx/broken', {})";
+    let code = "read('pixel.png')\nfor _ in range(8): mcp('fx/mixed', {})\nmcp('fx/broken', {})";
     let (provider, requests) = serve(
         dir.path(),
         vec![
@@ -1919,17 +1959,14 @@ async fn mixed_mcp_images_reach_the_next_provider_request() {
     turn(&mut session, "show the results").await;
     let requests = requests.lock().unwrap();
     let sent = &requests[1]["messages"];
-    let images = sent
+    let media = sent
         .as_array()
         .unwrap()
         .iter()
         .flat_map(|message| message["content"].as_array().into_iter().flatten())
         .filter(|part| part["type"] == "image_url")
         .count();
-    assert_eq!(
-        images, 10,
-        "all display and bare MCP images reach the model"
-    );
+    assert_eq!(media, 10, "all display and bare MCP media reach the model");
     let result = sent
         .as_array()
         .unwrap()
@@ -3896,7 +3933,7 @@ async fn python_display_tracks_catalog_image_input_across_model_switches() {
             { "id": "vision", "context_window": 100_000, "input_modalities": ["text", "image"] }
         ]
     });
-    let call = |id| Reply::python(id, &json!({"code": "display('pixel.png')"}));
+    let call = |id| Reply::python(id, &json!({"code": "read('pixel.png')"}));
     let (provider, requests, _, _) = serve_catalog(
         dir.path(),
         vec![
@@ -3939,27 +3976,23 @@ async fn python_display_tracks_catalog_image_input_across_model_switches() {
 
     turn(&mut session, "try on text-only").await;
     session.switch(route("vision"), |_: Event<'_>| {}).await;
-    assert!(session.context.sees_images());
+    assert!(session.context.modalities().any_input());
     turn(&mut session, "try on vision").await;
     session.switch(route("unlisted"), |_: Event<'_>| {}).await;
     turn(&mut session, "try on unknown").await;
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 6);
-    let has_display = |index: usize| {
-        requests[index]["tools"][0]["function"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("def display(")
-    };
-    assert!(!has_display(0), "text-only prompt must omit display()");
     assert!(
         requests[1]["messages"]
             .to_string()
-            .contains("NameError: name 'display' is not defined")
+            .contains("Image input is disabled")
     );
-    assert!(has_display(2), "vision prompt must include display()");
     assert!(requests[3]["messages"].to_string().contains("image_url"));
-    assert!(has_display(4), "unknown prompt must include display()");
-    assert!(requests[5]["messages"].to_string().contains("image_url"));
+    assert!(
+        requests[5]["messages"]
+            .to_string()
+            .contains("Image input is unknown")
+    );
+    assert!(!requests[5]["messages"].to_string().contains("image_url"));
 }

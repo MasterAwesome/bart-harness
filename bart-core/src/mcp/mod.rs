@@ -723,12 +723,12 @@ impl CallFailure {
 pub struct Outcome {
     pub result: Result<Value, String>,
     pub notes: Vec<String>,
-    pub images: Vec<(String, String)>,
+    pub media: Vec<(String, String)>,
 }
 
 fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
     let structured = result.structured_content;
-    let (mut texts, mut notes, mut images) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut texts, mut notes, mut media) = (Vec::new(), Vec::new(), Vec::new());
     for block in result.content {
         match block {
             ContentBlock::Text(text) => {
@@ -739,7 +739,18 @@ fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
                     texts.push(text.text);
                 }
             }
-            ContentBlock::Image(image) => images.push((image.mime_type, image.data)),
+            ContentBlock::Audio(audio) => media.push((audio.mime_type, audio.data)),
+            ContentBlock::Resource(ref embedded)
+                if let ResourceContents::BlobResourceContents {
+                    blob,
+                    mime_type: Some(mime),
+                    ..
+                } = &embedded.resource
+                    && mime != "application/octet-stream" =>
+            {
+                media.push((mime.clone(), blob.clone()));
+            }
+            ContentBlock::Image(image) => media.push((image.mime_type, image.data)),
             ContentBlock::Resource(ref embedded)
                 if let ResourceContents::TextResourceContents { text, .. } = &embedded.resource =>
             {
@@ -760,7 +771,7 @@ fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
                 text
             }),
             notes,
-            images,
+            media,
         };
     }
     let value = match structured {
@@ -775,7 +786,7 @@ fn outcome(result: rmcp::model::CallToolResult) -> Outcome {
     Outcome {
         result: Ok(value),
         notes,
-        images,
+        media,
     }
 }
 

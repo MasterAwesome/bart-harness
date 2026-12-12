@@ -418,7 +418,7 @@ mod tests {
                 service_tiers: Vec::new(),
                 max_context_window: None,
                 max_output_tokens: None,
-                images: crate::provider::ImageInput::Supported,
+                media: Default::default(),
                 efforts: vec!["low".into(), "high".into()],
                 default_effort: Some("high".into()),
                 summaries: None,

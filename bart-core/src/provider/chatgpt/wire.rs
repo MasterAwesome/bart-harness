@@ -22,7 +22,7 @@ pub(in crate::provider) fn http_body(
     client_metadata: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, Error> {
     let options = options(request);
-    let input = options.input(request, 0).map_err(Error::image_file)?;
+    let input = options.input(request, 0).map_err(Error::media_file)?;
     serde_json::to_vec(&Body {
         response: options.payload(input),
         client_metadata,

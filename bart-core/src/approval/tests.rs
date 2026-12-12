@@ -351,7 +351,10 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
             text: "notification-observation".to_owned().into(),
             kind: crate::history::NotificationKind::Recovery,
         }),
-        Message::Image(crate::history::Image {
+        Message::Media(crate::history::Media {
+            digest: [0; 32],
+            route: None,
+            call_id: None,
             media_type: "image/png".into(),
             path: "/secret pixels".into(),
             byte_len: 0,
@@ -372,7 +375,7 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
             ("untrusted_assistant", "assistant-observation"),
             ("untrusted_tool_result", "tool-observation"),
             ("untrusted_notification", "notification-observation"),
-            ("untrusted_image", "[image omitted]"),
+            ("untrusted_media", "[media omitted]"),
         ])
         .enumerate()
     {

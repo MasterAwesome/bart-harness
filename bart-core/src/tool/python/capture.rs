@@ -4,7 +4,7 @@ use similar::TextDiff;
 
 use super::{Refusal, host::End};
 use crate::{
-    history::InlineImage,
+    history::InlineMedia,
     tool::{Diff, Output, Run, Status, output::Collector},
 };
 
@@ -126,7 +126,7 @@ impl Capture {
                 status,
                 jobs: self.effects.jobs,
                 waited_jobs: self.effects.waited_jobs,
-                images: self.effects.images,
+                media: self.effects.media,
                 saved: Some(saved),
                 cell: Some(cell),
                 diffs: self.effects.diffs,
@@ -397,19 +397,32 @@ pub(super) struct Effects {
     pub(super) processes: u32,
     pub(super) jobs: Vec<u32>,
     pub(super) waited_jobs: Vec<u32>,
-    pub(super) images: Vec<InlineImage>,
+    pub(super) media: Vec<InlineMedia>,
     pub(super) changed: Vec<String>,
     pub(super) diffs: Vec<Diff>,
 }
 
 impl Effects {
+    pub(super) fn attach(&mut self, file: InlineMedia) -> Result<(), String> {
+        let bytes = self
+            .media
+            .iter()
+            .map(|item| item.bytes().len())
+            .sum::<usize>();
+        if self.media.len() >= 16 || bytes + file.bytes().len() > crate::history::MAX_MEDIA_BYTES {
+            return Err("a cell can show at most 16 files totaling 32 MiB".into());
+        }
+        self.media.push(file);
+        Ok(())
+    }
+
     pub(super) fn new(collector: &Collector) -> Self {
         Self {
             process_summaries: ProcessSummaries::new(collector),
             processes: 0,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
-            images: Vec::new(),
+            media: Vec::new(),
             changed: Vec::new(),
             diffs: Vec::new(),
         }

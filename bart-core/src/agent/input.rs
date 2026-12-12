@@ -1,11 +1,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::history::InlineImage;
+use crate::history::InlineMedia;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Input {
     pub text: String,
-    pub images: Vec<InlineImage>,
+    pub media: Vec<InlineMedia>,
     pub pasted_bytes: usize,
     pub skills: Vec<crate::history::Skill>,
 }
@@ -14,7 +14,7 @@ impl From<String> for Input {
     fn from(text: String) -> Self {
         Self {
             text,
-            images: Vec::new(),
+            media: Vec::new(),
             pasted_bytes: 0,
             skills: Vec::new(),
         }
@@ -22,6 +22,31 @@ impl From<String> for Input {
 }
 
 impl Input {
+    pub fn with_files(text: String, paths: Vec<std::path::PathBuf>) -> Result<Self, String> {
+        let mut input = Self::from(text);
+        for path in paths {
+            input.attach(&path)?;
+        }
+        Ok(input)
+    }
+
+    pub fn attach(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.media.len() >= MAX_ATTACHMENTS {
+            return Err(FULL.into());
+        }
+        let mut file = InlineMedia::read(path)?;
+        file.label = format!("[attachment {}]", self.media.len() + 1);
+        if !InputSize::draft(&self.text, self.media.iter().chain([&file]))
+            .with_pastes(file.label.len() + self.pasted_bytes)
+            .fits()
+        {
+            return Err(FULL.into());
+        }
+        self.text.push_str(&file.label);
+        self.media.push(file);
+        Ok(())
+    }
+
     pub fn resolve_skill(&mut self) -> Result<(), String> {
         if self.skills.is_empty()
             && let Some(skill) = super::skills::resolve(&self.text)?
@@ -33,7 +58,7 @@ impl Input {
 }
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMAGES: usize = 16;
+const MAX_ATTACHMENTS: usize = 16;
 const MAX_INPUTS: usize = 64;
 pub const FULL: &str =
     "pending input budget exceeded (32 MiB, 16 attachments or 64 messages); input not accepted";
@@ -41,13 +66,13 @@ pub const FULL: &str =
 #[derive(Clone, Copy, Default)]
 pub struct InputSize {
     bytes: usize,
-    images: usize,
+    media: usize,
     inputs: usize,
 }
 
 impl InputSize {
     fn input(input: &Input) -> Self {
-        Self::draft(&input.text, &input.images).with_pastes(
+        Self::draft(&input.text, &input.media).with_pastes(
             input.pasted_bytes.saturating_add(
                 input
                     .skills
@@ -60,18 +85,18 @@ impl InputSize {
 
     pub fn draft<'a>(
         text: &str,
-        images: impl IntoIterator<Item = &'a crate::history::InlineImage>,
+        media: impl IntoIterator<Item = &'a crate::history::InlineMedia>,
     ) -> Self {
         let mut size = Self {
             bytes: text.len(),
-            images: 0,
+            media: 0,
             inputs: 1,
         };
-        for image in images {
-            size.bytes = size.bytes.saturating_add(
-                image.bytes().len().div_ceil(3) * 4 + image.label.len() + image.media_type().len(),
-            );
-            size.images += 1;
+        for image in media {
+            size.bytes = size
+                .bytes
+                .saturating_add(image.bytes().len() + image.label.len() + image.media_type().len());
+            size.media += 1;
         }
         size
     }
@@ -84,18 +109,18 @@ impl InputSize {
 
     fn add(&mut self, other: Self) {
         self.bytes = self.bytes.saturating_add(other.bytes);
-        self.images = self.images.saturating_add(other.images);
+        self.media = self.media.saturating_add(other.media);
         self.inputs = self.inputs.saturating_add(other.inputs);
     }
 
     fn remove(&mut self, other: Self) {
         self.bytes -= other.bytes;
-        self.images -= other.images;
+        self.media -= other.media;
         self.inputs -= other.inputs;
     }
 
     fn fits(self) -> bool {
-        self.bytes <= MAX_BYTES && self.images <= MAX_IMAGES && self.inputs <= MAX_INPUTS
+        self.bytes <= MAX_BYTES && self.media <= MAX_ATTACHMENTS && self.inputs <= MAX_INPUTS
     }
 }
 

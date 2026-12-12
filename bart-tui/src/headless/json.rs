@@ -13,9 +13,35 @@ use crate::{
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    User { text: String },
+    User {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        parts: Vec<Part>,
+    },
     Interrupt,
     Compact,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Part {
+    Text { text: String },
+    File { path: std::path::PathBuf },
+}
+
+fn user(text: String, parts: Vec<Part>) -> Result<agent::Input, String> {
+    let mut input = agent::Input::from(text);
+    for part in parts {
+        match part {
+            Part::Text { text } => input.text.push_str(&text),
+            Part::File { path } => input.attach(&path)?,
+        }
+    }
+    if input.text.trim().is_empty() {
+        return Err("a user message requires text or an attachment".into());
+    }
+    Ok(input)
 }
 
 type Lines = Option<mpsc::Receiver<Result<String, String>>>;
@@ -92,7 +118,16 @@ impl Writer {
                 }
             }
             Event::Steered(input) => self.output.emit(json!({"text": input.text}), "steered"),
-            Event::Image(image) => self.output.emit(json!({"path": image.path}), "image"),
+            Event::Media(file) => self.output.emit(
+                json!({
+                    "path": file.path,
+                    "id": file.number,
+                    "mime": file.media_type,
+                    "bytes": file.byte_len,
+                    "call_id": file.call_id,
+                }),
+                "media",
+            ),
             Event::Compacted { report, .. } => {
                 self.output.emit(json!({"report": report}), "compacted")
             }
@@ -166,10 +201,15 @@ pub(super) async fn session(
         } else {
             tokio::select! {
                 line = next(&mut lines) => match line? {
-                    Some(Request::User { text }) => Work::Turn(text.into()),
+                    Some(Request::User { text, parts }) => match user(text, parts) {
+                        Ok(input) => Work::Turn(input),
+                        Err(error) => {
+                            output.emit(json!({"request": "user", "error": error}), "request_rejected");
+                            continue;
+                        }
+                    },
                     Some(Request::Compact) => Work::Compact,
-                    Some(Request::Interrupt) => continue,
-                    None => continue,
+                    Some(Request::Interrupt) | None => continue,
                 },
                 () = session.jobs_ready(), if session.has_jobs() => Work::Wake,
                 _ = terminations.requested() => return Ok(()),
@@ -198,9 +238,12 @@ pub(super) async fn session(
                 tokio::select! {
                     result = &mut turn => break Ended::Done(result),
                     line = next(&mut lines), if lines.is_some() => match line {
-                        Ok(Some(Request::User { text })) => {
-                            if inbox.push(text.into()).is_err() {
-                                output.emit(json!({"request": "user", "error": agent::INPUT_FULL}), "request_rejected");
+                        Ok(Some(Request::User { text, parts })) => {
+                            let result = user(text, parts).and_then(|input| {
+                                inbox.push(input).map_err(|_| agent::INPUT_FULL.to_owned())
+                            });
+                            if let Err(error) = result {
+                                output.emit(json!({"request": "user", "error": error}), "request_rejected");
                             }
                         }
                         Ok(Some(Request::Interrupt)) => break Ended::Interrupted,

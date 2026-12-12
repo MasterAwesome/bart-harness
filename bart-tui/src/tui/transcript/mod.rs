@@ -481,7 +481,7 @@ impl Transcript {
                 self.responded = true;
                 self.answers.finish();
             }
-            UiEvent::Image(path) => {
+            UiEvent::Media(path) => {
                 let target = crate::tui::links::file(&path);
                 self.flush_text(&mut done);
                 let path = crate::terminal_text::safe_text(

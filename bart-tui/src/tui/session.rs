@@ -173,7 +173,7 @@ pub(super) enum UiEvent {
     Reasoning(String),
     Text(String),
     ToolBytes(usize),
-    Image(std::path::PathBuf),
+    Media(std::path::PathBuf),
     ToolStarted {
         id: String,
         name: String,
@@ -624,7 +624,7 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
             UiEvent::Limits(value)
         }
         AgentEvent::Review(review) => UiEvent::Review(review.clone()),
-        AgentEvent::Image(image) => UiEvent::Image(image.path.clone()),
+        AgentEvent::Media(image) => UiEvent::Media(image.path.clone()),
         AgentEvent::Approval(answer) => UiEvent::Approval(answer.clone()),
         AgentEvent::Delta(Delta::MessageBoundary) => UiEvent::MessageBoundary,
         AgentEvent::Delta(Delta::Text(text)) => UiEvent::Text(text.to_owned()),

@@ -359,13 +359,14 @@ async fn results_keep_extra_content_and_images_even_with_errors() {
         mixed.notes[0], "note: rows are capped",
         "the duplicate JSON text is dropped"
     );
-    for (note, names) in mixed.notes[1..].iter().zip([
-        ["file:///report.csv", "resource_link"],
-        ["audio/wav", "audio"],
-        ["file:///raw", "application/octet-stream"],
-    ]) {
-        assert!(names.iter().all(|name| note.contains(name)), "{note}");
-    }
+    assert!(
+        mixed
+            .notes
+            .iter()
+            .any(|note| note.contains("file:///report.csv") && note.contains("resource_link"))
+    );
+    assert!(mixed.media.iter().any(|(mime, _)| mime == "audio/wav"));
+    assert!(mixed.notes.iter().any(|note| note.contains("file:///raw")));
     let odd = mixed
         .notes
         .iter()
@@ -375,10 +376,10 @@ async fn results_keep_extra_content_and_images_even_with_errors() {
         !odd.contains('\n') && odd.len() < 400,
         "metadata stays one bounded line"
     );
-    assert_eq!(mixed.images.len(), 1);
+    assert!(mixed.media.iter().any(|(mime, _)| mime == "image/png"));
     let broken = mcp.call("fx", "broken", Map::new()).await.unwrap();
     assert!(broken.result.unwrap_err().contains("render failed"));
-    assert_eq!(broken.images.len(), 1, "an error keeps its image");
+    assert_eq!(broken.media.len(), 1, "an error keeps its image");
 }
 
 #[tokio::test]

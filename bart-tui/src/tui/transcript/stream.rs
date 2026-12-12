@@ -83,6 +83,9 @@ impl Transcript {
                                 done.extend(self.apply(UiEvent::Review(review.clone()), width));
                             }
                         }
+                        Content::Media(media) => {
+                            done.extend(self.apply(UiEvent::Media(media.path.clone()), width));
+                        }
                         Content::Other => {}
                     }
                 }
@@ -106,12 +109,12 @@ impl Transcript {
             Message::Notification(note) => {
                 done.extend(self.apply(UiEvent::Notification(note.clone()), width))
             }
-            Message::Image(image) => {
+            Message::Media(image) => {
                 if !matches!(
                     self.blocks.back().map(|entry| &entry.block.kind),
                     Some(Kind::User)
                 ) {
-                    done.extend(self.apply(UiEvent::Image(image.path.clone()), width));
+                    done.extend(self.apply(UiEvent::Media(image.path.clone()), width));
                 }
             }
             Message::Instruction(text) => {

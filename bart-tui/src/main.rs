@@ -172,6 +172,7 @@ async fn list_models(
     let models = provider::models(client, store, provider)
         .await
         .map_err(|error| error.to_string())?;
+    let prefs = preferences::Preferences::load(store.config_dir()).map_err(|e| e.to_string())?;
     for model in models
         .into_iter()
         .filter(|model| model.visibility == crate::provider::Visibility::Listed)
@@ -186,11 +187,25 @@ async fn list_models(
             format!("  (effort: {})", model.efforts.join(", "))
         };
         crate::terminal_text::stdout_line(format_args!(
-            "{}{}{efforts}",
+            "{}{}{efforts}{}",
             model.id,
             model
                 .name
-                .map_or_else(String::new, |name| format!("  {name}"))
+                .as_ref()
+                .map_or_else(String::new, |name| format!("  {name}")),
+            {
+                let modes = prefs.modalities(provider, &model.id, Some(&model));
+                let list = provider::Capability::INPUTS
+                    .into_iter()
+                    .filter(|key| modes.get(*key) == Some(true))
+                    .map(provider::Capability::label)
+                    .collect::<Vec<_>>();
+                if list.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", list.join(", "))
+                }
+            }
         ));
     }
     Ok(())
@@ -301,6 +316,7 @@ async fn chat(
         model,
         reasoning_effort,
         prompt,
+        attach,
         keep_background_jobs,
         json,
         jail,
@@ -395,7 +411,7 @@ async fn chat(
     let (session, id) = opener.open(settings, preferences, resumed).await?;
     let mode = match prompt {
         Some(prompt) => headless::Mode::Prompt {
-            prompt,
+            prompt: agent::Input::with_files(prompt, attach)?,
             jobs: if keep_background_jobs {
                 tool::BackgroundJobs::Keep
             } else {

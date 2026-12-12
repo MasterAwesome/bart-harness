@@ -41,11 +41,11 @@ pub(super) fn share_payloads(history: &mut [Message], window: &mut [Message]) {
                             }
                             crate::history::Arguments::Invalid(raw) => text(raw),
                         },
-                        Content::Other => {}
+                        Content::Media(_) | Content::Other => {}
                     }
                 }
             }
-            Message::Image(_) => {}
+            Message::Media(_) => {}
         }
     }
 }

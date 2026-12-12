@@ -92,9 +92,12 @@ impl Routing {
         }
     }
 
-    pub(super) fn image_input(&self) -> crate::provider::ImageInput {
-        self.cached()
-            .map_or(crate::provider::ImageInput::Supported, |model| model.images)
+    pub(super) fn modalities(&self) -> provider::Modalities {
+        self.preferences.effective.modalities(
+            &self.settings.provider,
+            &self.settings.model,
+            self.cached(),
+        )
     }
 
     pub(super) fn context_budget(&self) -> Result<ContextBudget, super::Error> {
@@ -151,6 +154,7 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
+            modalities: self.modalities(),
             tool_input: self
                 .preferences
                 .effective

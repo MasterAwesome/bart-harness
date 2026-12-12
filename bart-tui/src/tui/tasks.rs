@@ -7,7 +7,7 @@ use super::{
 use crate::{
     agent::{Input, Session, Settings},
     auth::Store,
-    history::InlineImage,
+    history::InlineMedia,
     mcp,
     preferences::Current,
     provider::{self, Auth, Provider},
@@ -128,7 +128,7 @@ pub(super) enum TaskResult {
     Resumed(Result<Box<Resumed>, String>),
     Sessions(Purpose, Result<Vec<crate::record::Summary>, String>),
     Providers(Option<picker::Route>, Result<Vec<picker::Entry>, String>),
-    ImageRead(Result<Option<InlineImage>, String>),
+    ImageRead(Result<Option<InlineMedia>, String>),
     FilesIndexed(Result<super::mention::Index, String>),
     SkillsLoaded(Vec<crate::agent::SkillSummary>),
     McpToggled(String, Result<(bool, Option<String>), String>),
@@ -248,6 +248,7 @@ pub(super) enum Task {
 
     Open(Box<Opening>),
     Image,
+    Attach(PathBuf),
     Files(PathBuf),
     Skills,
     Mcp {
@@ -295,7 +296,7 @@ impl Task {
             Self::Providers(..) => Kind::Providers,
             Self::Sessions(..) | Self::Resume { .. } => Kind::Sessions,
             Self::Open(..) => Kind::Open,
-            Self::Image => Kind::Image,
+            Self::Image | Self::Attach(_) => Kind::Image,
             Self::Files(..) => Kind::Files,
             Self::Skills => Kind::Skills,
             Self::Mcp { .. } => Kind::Mcp,
@@ -441,6 +442,12 @@ impl Task {
                     }
                 })
             }
+            Self::Attach(path) => TaskResult::ImageRead(
+                tokio::task::spawn_blocking(move || InlineMedia::read(&path))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|file| file.map(Some)),
+            ),
             Self::Image => TaskResult::ImageRead(clipboard::image().await),
             Self::Files(root) => TaskResult::FilesIndexed(
                 tokio::task::spawn_blocking(move || super::mention::index(&root))

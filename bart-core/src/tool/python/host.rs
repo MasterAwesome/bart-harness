@@ -278,7 +278,6 @@ impl Running {
                 cell,
                 code,
                 web_search: context.searches(),
-                display: context.sees_images(),
                 diffs: context.diffs.load(std::sync::atomic::Ordering::Relaxed),
             });
         } else if self.channel.exchange.awaiting && self.channel.process.is_none() {

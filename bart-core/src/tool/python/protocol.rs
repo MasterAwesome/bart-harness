@@ -10,7 +10,6 @@ pub(super) enum HostMessage<'a> {
         cell: u64,
         code: &'a str,
         web_search: bool,
-        display: bool,
         diffs: bool,
     },
     Result(Value),
@@ -92,7 +91,7 @@ pub(super) enum Helper {
         id: u32,
         timeout: f64,
     },
-    Image {
+    Media {
         label: String,
         data: String,
     },
@@ -108,14 +107,14 @@ pub(super) enum Helper {
     #[serde(rename = "mcp_batch")]
     McpBatch {
         calls: Vec<McpRequest>,
-        inline_images: bool,
+        inline_media: bool,
     },
     #[serde(rename = "mcp_call")]
     McpTool {
         server: String,
         tool: String,
         arguments: serde_json::Map<String, Value>,
-        inline_images: bool,
+        inline_media: bool,
     },
 }
 

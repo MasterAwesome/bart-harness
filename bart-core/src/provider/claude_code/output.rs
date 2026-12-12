@@ -204,6 +204,7 @@ mod tests {
     fn second_message_start_without_stop_resets_stream() {
         let provider = Provider { kind: Kind::Claude };
         let request = Request {
+            modalities: Default::default(),
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             provider: &provider,

@@ -759,15 +759,15 @@ else:
                 .text
                 .starts_with("[Bart mcp: com.example staging'$/mixed]\nnote: rows are capped\n")
             && assigned.text.contains("file:///report.csv")
-            && assigned.text.contains("[Bart image: saved as image[1]]")
+            && assigned.text.contains("[Bart media: saved as media[1]]")
             && !assigned.text.contains(r#""rows":"#),
         "{}",
         assigned.text
     );
-    assert!(assigned.images.is_empty());
-    let viewed = cell(&context, "display(image[1])").await;
+    assert!(assigned.media.is_empty());
+    let viewed = cell(&context, "read(media[1])").await;
     assert!(!viewed.is_error(), "{}", viewed.text);
-    assert_eq!(viewed.images.len(), 1);
+    assert_eq!(viewed.media.len(), 1);
     let printed_mixed = cell(&context, "print(mcp(\"com.example staging'$/mixed\", {}))").await;
     assert!(
         !printed_mixed.is_error()
@@ -776,7 +776,7 @@ else:
         "{}",
         printed_mixed.text
     );
-    assert_eq!(printed_mixed.images.len(), 1);
+    assert_eq!(printed_mixed.media.len(), 1);
     let mixed = cell(&context, "mcp(\"com.example staging'$/mixed\", {})").await;
     assert!(
         mixed
@@ -787,7 +787,7 @@ else:
         "{}",
         mixed.text
     );
-    assert_eq!(mixed.images.len(), 1, "the image reaches the model");
+    assert_eq!(mixed.media.len(), 1, "the image reaches the model");
     for prefix in ["", "r = "] {
         let broken = cell(
             &context,
@@ -802,11 +802,11 @@ else:
                     .starts_with("[Bart mcp: com.example staging'$/broken]\n")
                 && broken.text.contains("render failed")
                 && broken.text.contains("file:///render.log")
-                && (bare || broken.text.contains("[Bart image: saved as image[2]]")),
+                && (bare || broken.text.contains("[Bart media: saved as media[2]]")),
             "{}",
             broken.text
         );
-        assert_eq!(broken.images.len(), usize::from(bare));
+        assert_eq!(broken.media.len(), usize::from(bare));
     }
     let batch_assigned = cell(
         &context,
@@ -824,12 +824,12 @@ rows[0]["value"]
             )
             && batch_assigned
                 .text
-                .contains("[Bart image: saved as image[3]]")
+                .contains("[Bart media: saved as media[3]]")
             && batch_assigned.text.ends_with("\n'first\\nsecond'"),
         "{}",
         batch_assigned.text
     );
-    assert!(batch_assigned.images.is_empty());
+    assert!(batch_assigned.media.is_empty());
     let batch_view = cell(
         &context,
         r#"mcp.batch([
@@ -861,15 +861,15 @@ rows[0]["value"]
     assert_eq!(rows[4]["value"], json!({"rows":2}));
     assert_eq!(rows[5]["status"], "tool_error");
     let labels: Vec<_> = batch_view
-        .images
+        .media
         .iter()
         .map(|img| img.label.as_str())
         .collect();
     assert_eq!(
         labels,
         [
-            "[Bart image: from [4] com.example staging'$/mixed]",
-            "[Bart image: from [5] com.example staging'$/broken]",
+            "[Bart media: from [4] com.example staging'$/mixed]",
+            "[Bart media: from [5] com.example staging'$/broken]",
         ]
     );
 }
@@ -1655,7 +1655,11 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                 for mcp in [false, true] {
                     let one_turn = escape != web_search;
                     let text = super::definition(&super::Surface {
-                        display,
+                        modalities: if display {
+                            crate::provider::Modalities::vision()
+                        } else {
+                            Default::default()
+                        },
                         mcp,
                         escape,
                         web_search,
@@ -1675,8 +1679,8 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         !one_turn,
                         "{case}"
                     );
-                    assert_eq!(text.contains("def display("), display, "{case}");
-                    assert_eq!(text.contains("returned images"), display && mcp, "{case}");
+                    assert!(!text.contains("def display("), "{case}");
+                    assert_eq!(text.contains("returned media"), display && mcp, "{case}");
                     assert_eq!(text.contains("web_search"), web_search, "{case}");
                     assert_eq!(text.contains("def find("), mcp, "{case}");
                     assert_eq!(text.contains("def batch("), mcp, "{case}");
@@ -1977,7 +1981,7 @@ async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() 
     for missing in [
         "cell[999]",
         "cell[1].run[9]",
-        "image[1]",
+        "media[1]",
         "paste[1]",
         "cell[0]",
     ] {
@@ -2093,18 +2097,18 @@ async fn an_adopted_foreground_job_is_reachable_and_numbered_as_a_job() {
 }
 
 #[tokio::test]
-async fn display_accepts_a_binary_ppm_and_rejects_a_truncated_raster() {
+async fn read_accepts_a_binary_ppm_and_rejects_a_truncated_raster() {
     let dir = TempDir::new("python-display-ppm");
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
     let path = dir.path().join("frame.ppm");
     fs::write(&path, b"P6\n2 1\n255\n #\n\xff\x80\0").unwrap();
-    let output = cell(&context, "display('frame.ppm')").await;
+    let output = cell(&context, "read('frame.ppm')").await;
     assert!(!output.is_error(), "{}", output.text);
-    assert_eq!(output.images.len(), 1);
-    assert_eq!(output.images[0].media_type(), "image/png");
+    assert_eq!(output.media.len(), 1);
+    assert_eq!(output.media[0].media_type(), "image/png");
     fs::write(path, b"P6\n2 1\n255\nabc").unwrap();
-    let output = cell(&context, "display('frame.ppm')").await;
-    assert!(output.is_error() && output.images.is_empty());
+    let output = cell(&context, "read('frame.ppm')").await;
+    assert!(output.is_error() && output.media.is_empty());
     assert!(output.text.contains("raster size"), "{}", output.text);
 }
 
@@ -2113,27 +2117,27 @@ async fn showing_a_saved_image_again_names_it_without_its_path() {
     let dir = TempDir::new("python-image-again");
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
     fs::write(
-        context.artifacts.dir().join("image-3.png"),
+        context.artifacts.dir().join("media-3.png"),
         crate::history::test_support::PNG,
     )
     .unwrap();
-    let mut shown = cell(&context, "display(image[3])").await;
+    let mut shown = cell(&context, "read(media[3])").await;
     let saved = context.artifacts.dir().to_string_lossy().into_owned();
     assert!(!shown.text.contains(&saved), "{}", shown.text);
-    assert_eq!(shown.images.len(), 1);
-    assert_eq!(shown.images[0].label, "[Bart image: image[3]]");
+    assert_eq!(shown.media.len(), 1);
+    assert_eq!(shown.media[0].label, "[Bart media: media[3]]");
     assert!(shown.text.is_empty(), "{}", shown.text);
-    let images = crate::tool::deliver(&mut shown, &context, true).await;
+    let media = crate::tool::deliver(&mut shown, &context).await;
     assert_eq!(
-        fs::read(&images[0].path).unwrap(),
+        fs::read(&media[0].path).unwrap(),
         crate::history::test_support::PNG
     );
     let shown = call(
-        &json!({"restart":true,"code":format!("display(image[{}])", images[0].number)}),
+        &json!({"restart":true,"code":format!("read(media[{}])", media[0].number)}),
         &context,
     )
     .await;
-    assert_eq!(shown.images[0].bytes(), crate::history::test_support::PNG);
+    assert_eq!(shown.media[0].bytes(), crate::history::test_support::PNG);
     assert!(!shown.text.contains("will be shown"));
 }
 
@@ -2232,7 +2236,7 @@ async fn every_name_the_stub_defines_exists_in_cells_with_its_parameters() {
     let context = session(dir.path(), Confinement::Unrestricted, 1_000_000);
     let description = super::definition(&super::Surface {
         mcp: true,
-        display: true,
+        modalities: crate::provider::Modalities::vision(),
         escape: false,
         web_search: false,
         mode: crate::tool::TurnMode::Session,
@@ -2335,7 +2339,7 @@ async fn interrupted_mcp_startup_waits_dispatch_nothing_and_leave_startup_runnin
     for args in [r#"{"image":"not-base64"}"#, r#"{"mime":"image/jpeg"}"#] {
         let shown = cell(&context, &format!("mcp('fx/mixed', {args})")).await;
         assert!(
-            !shown.is_error() && shown.images.is_empty() && shown.text.contains("not shown"),
+            !shown.is_error() && shown.media.is_empty() && shown.text.contains("not shown"),
             "{}",
             shown.text
         );
@@ -3228,7 +3232,7 @@ async fn late_process_failures_survive_match_pressure_and_status_overflow_is_rec
     let mut live = context.live.start("python", "statuses", None);
     let mut output = super::super::run(&call, &context, &live, None).await;
     live.finish(output.status);
-    super::super::deliver(&mut output, &context, true).await;
+    super::super::deliver(&mut output, &context).await;
     assert!(!output.is_error(), "{}", output.text);
     assert!(output.text.contains(".run[64] exit 1"), "{}", output.text);
     assert!(
@@ -3448,7 +3452,7 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
     for jobs in [BackgroundJobs::Stop, BackgroundJobs::Keep] {
         let text = super::definition(&super::Surface {
             mcp: false,
-            display: true,
+            modalities: crate::provider::Modalities::vision(),
             escape: false,
             web_search: false,
             mode: TurnMode::Prompt(jobs),
@@ -3687,7 +3691,7 @@ latest_report = {'ok': True}
 
 #[tokio::test]
 async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
-    use crate::provider::{Custom, HttpProtocol, ImageInput, Provider};
+    use crate::provider::{Custom, HttpProtocol, Modalities, Provider};
     use crate::tool::WebRoute;
 
     let dir = TempDir::new("python-dynamic-helpers");
@@ -3697,20 +3701,15 @@ async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
     )
     .unwrap();
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
-    context.set_image_input(ImageInput::Unsupported);
+    context.set_modalities(Modalities::default());
 
-    let absent = cell(&context, "display('pixel.png')").await;
-    assert!(
-        absent.is_error()
-            && absent
-                .text
-                .contains("NameError: name 'display' is not defined")
-    );
+    let absent = cell(&context, "read('pixel.png')").await;
+    assert!(absent.is_error() && absent.text.contains("Image input is unknown"));
 
     let bound = cell(&context, "display = 'local'\nweb_search = 'local'").await;
     assert!(!bound.is_error() && !bound.text.contains("helper bindings removed"));
 
-    context.set_image_input(ImageInput::Supported);
+    context.set_modalities(Modalities::vision());
     let provider = Provider::custom(
         "search",
         &Custom {
@@ -3732,16 +3731,16 @@ async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
 
     let restored = cell(
         &context,
-        "stashed = display\ndisplay('pixel.png')\nprint(callable(display), callable(web_search))",
+        "stashed = read\nread('pixel.png')\nprint(callable(read), callable(web_search))",
     )
     .await;
     assert!(
-        !restored.is_error() && restored.images.len() == 1 && restored.text.trim() == "True True"
+        !restored.is_error() && restored.media.len() == 1 && restored.text.trim() == "True True"
     );
 
-    context.set_image_input(ImageInput::Unsupported);
+    context.set_modalities(Modalities::default());
     let stashed = cell(&context, "stashed('pixel.png')").await;
-    assert!(stashed.is_error() && stashed.text.contains("does not accept image input"));
+    assert!(stashed.is_error() && stashed.text.contains("Image input is unknown"));
 }
 
 #[tokio::test]
@@ -3845,5 +3844,40 @@ read('big.log', offset=-1)"#,
         huge.text.contains("tail (1 lines)") && huge.text.contains("last line"),
         "{}",
         huge.text
+    );
+}
+
+#[tokio::test]
+async fn read_checks_the_current_audio_capability_and_assignment_keeps_bytes_local() {
+    let dir = TempDir::new("python-audio");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let make = cell(
+        &context,
+        r#"import wave
+with wave.open("sound", "wb") as w:
+    w.setparams((1, 2, 24000, 0, "NONE", ""))
+    w.writeframes(bytes(32))
+sound = read("sound")
+assert sound.data == Path("sound").read_bytes()"#,
+    )
+    .await;
+    assert!(!make.is_error(), "{}", make.text);
+    assert!(make.media.is_empty());
+    let refused = cell(&context, "read('sound')").await;
+    assert!(
+        refused.is_error() && refused.media.is_empty(),
+        "{}",
+        refused.text
+    );
+    assert!(refused.text.contains("binary"), "{}", refused.text);
+    let mut modes = context.modalities();
+    modes.set(crate::provider::Capability::Audio, true);
+    context.set_modalities(modes);
+    let shown = cell(&context, "read('sound')").await;
+    assert!(!shown.is_error(), "{}", shown.text);
+    assert_eq!(shown.media[0].media_type(), "audio/wav");
+    assert_eq!(
+        shown.media[0].bytes(),
+        fs::read(dir.path().join("sound")).unwrap()
     );
 }

@@ -47,9 +47,9 @@ pub enum Error {
 }
 
 impl Error {
-    pub(super) fn image_file(error: std::io::Error) -> Error {
+    pub(super) fn media_file(error: std::io::Error) -> Error {
         Error::Failed {
-            code: "image_file".into(),
+            code: "media_file".into(),
             message: error.to_string(),
         }
     }

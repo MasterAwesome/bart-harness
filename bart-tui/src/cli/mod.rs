@@ -54,6 +54,13 @@ struct ChatArgs {
         help = "Run headless with this prompt, taken verbatim even when it starts with a dash",
     )]
     prompt: Option<String>,
+    #[arg(
+        long,
+        requires = "prompt",
+        value_name = "FILE",
+        help = "Attach a media file to the prompt (repeatable)"
+    )]
+    attach: Vec<std::path::PathBuf>,
     #[arg(long, requires = "prompt", conflicts_with_all = ["temporary", "jail", "json"], help = "Keep background jobs after successful -p completion; caller must clean them up")]
     keep_background_jobs: bool,
     #[arg(
@@ -319,6 +326,7 @@ pub(crate) struct Chat {
     pub(crate) model: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     pub(crate) prompt: Option<String>,
+    pub(crate) attach: Vec<std::path::PathBuf>,
     pub(crate) keep_background_jobs: bool,
     pub(crate) json: bool,
     pub(crate) jail: Option<Network>,
@@ -365,6 +373,7 @@ pub(crate) fn parse(
                 model: chat.model,
                 reasoning_effort: chat.effort,
                 prompt: chat.prompt,
+                attach: chat.attach,
                 keep_background_jobs: chat.keep_background_jobs,
                 json: chat.json,
                 jail: chat.jail.then_some(network),

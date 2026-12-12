@@ -13,7 +13,7 @@ use super::{
     transport::{Channel, Transition, transition},
 };
 use crate::{
-    history::InlineImage,
+    history::InlineMedia,
     mcp::{CallFailure, CallStatus, Outcome},
     tool::{
         Context, Network,
@@ -242,12 +242,9 @@ pub(super) async fn finish(
             effects.jobs.push(job.id);
             Ok(json!(job))
         }
-        Ok(Helped::Image(image)) => {
-            effects.images.push(image);
-            Ok(Value::Null)
-        }
+        Ok(Helped::Media(file)) => effects.attach(file).map(|()| Value::Null),
         Ok(Helped::Mcp(mut outcome, label)) => {
-            collect_mcp_images(effects, &mut outcome, &label);
+            collect_mcp_media(effects, &mut outcome, &label);
             Ok(match outcome.result {
                 Ok(value) => json!({"value": value, "notes": outcome.notes}),
                 Err(error) => json!({"error": error, "notes": outcome.notes}),
@@ -265,12 +262,12 @@ pub(super) async fn finish(
     Ok(None)
 }
 
-fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineImage, String> {
+fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let bytes = STANDARD
         .decode(data)
-        .map_err(|_| "invalid image base64".to_owned())?;
-    InlineImage::new(bytes, mime, label)
+        .map_err(|_| "invalid media base64".to_owned())?;
+    InlineMedia::new(bytes, mime, label)
 }
 
 pub(super) enum Helped {
@@ -278,7 +275,7 @@ pub(super) enum Helped {
     JobWaited(u32, Value),
     Program(Name, Box<crate::tool::process::ProgramResult>),
     Job(crate::tool::jobs::Started),
-    Image(InlineImage),
+    Media(InlineMedia),
     Mcp(Outcome, String),
     McpBatch(Vec<McpRow>),
 }
@@ -475,11 +472,23 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             .kill(job)
             .await
             .map(|text| Helped::Value(text.map_or(Value::Null, Value::String))),
-        Helper::Image { label, data } => {
-            if !context.sees_images() {
-                return Err("the current model does not accept image input".into());
-            }
-            decode(&data, None, label).map(Helped::Image)
+        Helper::Media { label, data } => {
+            let media = decode(&data, None, label)?;
+            context
+                .modalities()
+                .require_input(media.media_type())
+                .map_err(|reason| {
+                    if media.label.is_empty() {
+                        format!("{} cannot be shown. {reason}", media.media_type())
+                    } else {
+                        format!(
+                            "{} is binary ({}). {reason}",
+                            media.label,
+                            media.media_type()
+                        )
+                    }
+                })?;
+            Ok(Helped::Media(media))
         }
         Helper::WebSearch { queries } => {
             if queries.is_empty() {
@@ -502,33 +511,34 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             .map(|text| Helped::Value(Value::String(text))),
         Helper::McpBatch {
             calls,
-            inline_images,
+            inline_media,
         } => Ok(Helped::McpBatch(
-            mcp_batch(context, live, calls, inline_images).await,
+            mcp_batch(context, live, calls, inline_media).await,
         )),
         Helper::McpTool {
             server,
             tool,
             arguments,
-            inline_images,
+            inline_media,
         } => {
             let mut outcome = context.mcp().call(&server, &tool, arguments).await?;
-            let label = bart!(Image, "from {server}/{tool}");
-            if !inline_images || !context.sees_images() {
-                save_mcp_images(context, &mut outcome, &label).await;
+            let label = bart!(Media, "from {server}/{tool}");
+            if !inline_media || !context.modalities().any_input() {
+                save_mcp_media(context, &mut outcome, &label).await;
             }
             Ok(Helped::Mcp(outcome, label))
         }
     }
 }
 
-fn collect_mcp_images(effects: &mut Effects, outcome: &mut Outcome, label: &str) {
-    for (mime, data) in std::mem::take(&mut outcome.images) {
-        match decode(&data, Some(&mime), label.to_owned()) {
-            Ok(image) => effects.images.push(image),
-            Err(error) => outcome
+fn collect_mcp_media(effects: &mut Effects, outcome: &mut Outcome, label: &str) {
+    for (mime, data) in std::mem::take(&mut outcome.media) {
+        if let Err(error) =
+            decode(&data, Some(&mime), label.to_owned()).and_then(|file| effects.attach(file))
+        {
+            outcome
                 .notes
-                .push(bart!(Image, "{mime} not shown; {error}")),
+                .push(bart!(Media, "{mime} not shown; {error}"));
         }
     }
 }
@@ -548,7 +558,7 @@ impl McpRow {
         } = self;
         match result {
             Ok(mut outcome) => {
-                collect_mcp_images(effects, &mut outcome, &label);
+                collect_mcp_media(effects, &mut outcome, &label);
                 match outcome.result {
                     Ok(value) => {
                         json!({"target":target,"status":"ok","value":value,"notes":outcome.notes})
@@ -567,7 +577,7 @@ async fn mcp_batch(
     context: &Context,
     live: &Progress,
     calls: Vec<McpRequest>,
-    inline_images: bool,
+    inline_media: bool,
 ) -> Vec<McpRow> {
     use tokio::sync::Semaphore;
 
@@ -577,14 +587,14 @@ async fn mcp_batch(
         .iter()
         .map(|call| (call.server.clone(), Semaphore::new(4)))
         .collect();
-    let inline_images = inline_images && context.sees_images();
+    let inline_media = inline_media && context.modalities().any_input();
     futures_util::future::join_all(calls.into_iter().map(|request| {
         let per_server = &by_server[request.server.as_str()];
         let total = &total;
         let registry = &registry;
         async move {
             let target = format!("{}/{}", request.server, request.tool);
-            let label = bart!(Image, "from [{}] {target}", request.index);
+            let label = bart!(Media, "from [{}] {target}", request.index);
             let mut result = {
                 let _per_server = per_server.acquire().await.expect("batch permits stay open");
                 let activity = live.scoped_activity(&format!("mcp({target})"));
@@ -599,8 +609,8 @@ async fn mcp_batch(
                 activity.finish(result.as_ref().is_ok_and(|outcome| outcome.result.is_ok()));
                 result
             };
-            if !inline_images && let Ok(outcome) = &mut result {
-                save_mcp_images(context, outcome, &label).await;
+            if !inline_media && let Ok(outcome) = &mut result {
+                save_mcp_media(context, outcome, &label).await;
             }
             McpRow {
                 target,
@@ -612,20 +622,20 @@ async fn mcp_batch(
     .await
 }
 
-async fn save_mcp_images(context: &Context, outcome: &mut Outcome, label: &str) {
-    for (mime, data) in std::mem::take(&mut outcome.images) {
+async fn save_mcp_media(context: &Context, outcome: &mut Outcome, label: &str) {
+    for (mime, data) in std::mem::take(&mut outcome.media) {
         let image = match decode(&data, Some(&mime), label.to_owned()) {
             Ok(image) => image,
             Err(error) => {
                 outcome
                     .notes
-                    .push(bart!(Image, "{mime} not saved; {error}"));
+                    .push(bart!(Media, "{mime} not saved; {error}"));
                 continue;
             }
         };
-        outcome.notes.push(match context.save_image(image).await {
-            Ok(artifact) => bart!(Image, "saved as image[{}]", artifact.number),
-            Err(error) => bart!(Image, "{mime} not saved; {error}"),
+        outcome.notes.push(match context.save_media(image).await {
+            Ok(artifact) => bart!(Media, "saved as media[{}]", artifact.number),
+            Err(error) => bart!(Media, "{mime} not saved; {error}"),
         });
     }
 }

@@ -1,5 +1,5 @@
 use crate::provider::{
-    Error, HttpEndpoint, ImageInput, Model, Resolved, Visibility, authorize,
+    Error, HttpEndpoint, Modalities, Model, Resolved, Visibility, authorize,
     catalog::{model_page, service_tiers},
 };
 use serde::Deserialize;
@@ -84,6 +84,7 @@ struct CodexModel {
     default_verbosity: Option<String>,
     service_tiers: Option<Value>,
     input_modalities: Option<Value>,
+    output_modalities: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -117,11 +118,10 @@ pub(in crate::provider) fn models(list: &Value) -> Result<Vec<Model>, Error> {
                     default_effort: model.default_reasoning_level,
                     summaries: model.supports_reasoning_summary_parameter,
                     verbosity: model.default_verbosity.filter(|_| model.support_verbosity),
-                    images: model
-                        .input_modalities
-                        .as_ref()
-                        .and_then(ImageInput::from_modalities)
-                        .unwrap_or(ImageInput::Supported),
+                    media: Modalities::parse(
+                        model.input_modalities.as_ref(),
+                        model.output_modalities.as_ref(),
+                    ),
                     context_window: model.context_window,
                     max_context_window: model.max_context_window,
                     max_output_tokens: None,

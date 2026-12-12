@@ -64,7 +64,7 @@ fn boundaries(history: &[Message]) -> Result<Vec<usize>, Error> {
             }
             Message::User(_)
             | Message::UserSource(_)
-            | Message::Image(_)
+            | Message::Media(_)
             | Message::Skill(_)
             | Message::Instruction(_) => {
                 continuing = false;

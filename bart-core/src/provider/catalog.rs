@@ -31,37 +31,6 @@ impl Visibility {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ImageInput {
-    #[default]
-    Supported,
-    Unsupported,
-}
-
-impl ImageInput {
-    #[must_use]
-    pub const fn supported(self) -> bool {
-        matches!(self, Self::Supported)
-    }
-
-    pub(super) fn from_modalities(value: &Value) -> Option<Self> {
-        let list = value.as_array()?;
-        if list.is_empty() {
-            return None;
-        }
-        let strings = list.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
-        Some(Self::from_bool(strings.contains(&"image")))
-    }
-
-    pub(super) const fn from_bool(supported: bool) -> Self {
-        if supported {
-            Self::Supported
-        } else {
-            Self::Unsupported
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceTier {
     pub id: String,
@@ -77,7 +46,7 @@ pub struct Model {
     pub default_effort: Option<String>,
     pub summaries: Option<bool>,
     pub verbosity: Option<String>,
-    pub images: ImageInput,
+    pub media: super::Modalities,
     pub context_window: Option<u64>,
     pub service_tiers: Vec<ServiceTier>,
     pub max_context_window: Option<u64>,
@@ -266,6 +235,10 @@ async fn catalog(
         return chatgpt::catalog::list(client, endpoint, credential).await;
     }
     let mut url = endpoint.url("/models");
+    if super::at(endpoint.url, "openrouter.ai", "/api/v1") {
+        url.query_pairs_mut()
+            .append_pair("output_modalities", "text,image,audio,video,speech");
+    }
     let paging = match endpoint.protocol() {
         super::HttpProtocol::Messages => Some(messages::PAGING),
         super::HttpProtocol::Gemini => Some(gemini::PAGING),
@@ -338,6 +311,7 @@ struct ListedModel {
     max_input_tokens: Option<u64>,
     max_context_window: Option<u64>,
     input_modalities: Option<Value>,
+    output_modalities: Option<Value>,
     architecture: Option<Value>,
     meta: Option<Value>,
     reasoning: Option<Value>,
@@ -379,18 +353,16 @@ pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
                 .map(str::to_owned),
             summaries: None,
             verbosity: None,
-            images: model
-                .input_modalities
-                .as_ref()
-                .and_then(ImageInput::from_modalities)
-                .or_else(|| {
-                    model
-                        .architecture
-                        .as_ref()
-                        .and_then(|arch| arch.get("input_modalities"))
-                        .and_then(ImageInput::from_modalities)
-                })
-                .unwrap_or(ImageInput::Supported),
+            media: super::Modalities::parse(
+                model
+                    .input_modalities
+                    .as_ref()
+                    .or_else(|| model.architecture.as_ref()?.get("input_modalities")),
+                model
+                    .output_modalities
+                    .as_ref()
+                    .or_else(|| model.architecture.as_ref()?.get("output_modalities")),
+            ),
             context_window: model
                 .context_length
                 .or(model.context_window)
@@ -670,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_parsers_extract_image_input_and_default_unknown_to_supported() {
+    fn catalog_parsers_extract_image_input_and_preserve_unknown() {
         let data = serde_json::json!({
             "data": [
                 { "id": "plain" },
@@ -681,13 +653,19 @@ mod tests {
             ]
         });
         let parsed = data_models(&data).unwrap();
-        let images =
-            |models: &[Model], id: &str| models.iter().find(|m| m.id == id).unwrap().images;
-        assert_eq!(images(&parsed, "plain"), ImageInput::Supported);
-        assert_eq!(images(&parsed, "or-text"), ImageInput::Unsupported);
-        assert_eq!(images(&parsed, "or-vision"), ImageInput::Supported);
-        assert_eq!(images(&parsed, "gw-text"), ImageInput::Unsupported);
-        assert_eq!(images(&parsed, "str-arch"), ImageInput::Supported);
+        let images = |models: &[Model], id: &str| {
+            models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .media
+                .get(super::super::Capability::Image)
+        };
+        assert_eq!(images(&parsed, "plain"), None);
+        assert_eq!(images(&parsed, "or-text"), Some(false));
+        assert_eq!(images(&parsed, "or-vision"), Some(true));
+        assert_eq!(images(&parsed, "gw-text"), Some(false));
+        assert_eq!(images(&parsed, "str-arch"), None);
 
         let anthropic = messages::models(&serde_json::json!({
             "has_more": false,
@@ -699,9 +677,9 @@ mod tests {
         }))
         .unwrap()
         .models;
-        assert_eq!(images(&anthropic, "a-vision"), ImageInput::Supported);
-        assert_eq!(images(&anthropic, "a-text"), ImageInput::Unsupported);
-        assert_eq!(images(&anthropic, "a-unknown"), ImageInput::Supported);
+        assert_eq!(images(&anthropic, "a-vision"), Some(true));
+        assert_eq!(images(&anthropic, "a-text"), Some(false));
+        assert_eq!(images(&anthropic, "a-unknown"), None);
 
         let codex = chatgpt::catalog::models(&serde_json::json!({
             "models": [
@@ -711,8 +689,8 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert_eq!(images(&codex, "c-text"), ImageInput::Unsupported);
-        assert_eq!(images(&codex, "c-vision"), ImageInput::Supported);
-        assert_eq!(images(&codex, "c-unknown"), ImageInput::Supported);
+        assert_eq!(images(&codex, "c-text"), Some(false));
+        assert_eq!(images(&codex, "c-vision"), Some(true));
+        assert_eq!(images(&codex, "c-unknown"), None);
     }
 }

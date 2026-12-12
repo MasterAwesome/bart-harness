@@ -54,6 +54,8 @@ struct ListedModel {
     name: String,
     display_name: Option<String>,
     input_token_limit: Option<u64>,
+    input_modalities: Option<Value>,
+    output_modalities: Option<Value>,
     output_token_limit: Option<u64>,
     #[serde(default, deserialize_with = "unset")]
     supported_generation_methods: Vec<String>,
@@ -73,6 +75,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
                 .supported_generation_methods
                 .iter()
                 .any(|method| method == "generateContent")
+                || model.name.starts_with("models/gemini-omni-")
         })
         .filter_map(|model| {
             Some(super::Model {
@@ -87,7 +90,10 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
                 default_effort: None,
                 summaries: None,
                 verbosity: None,
-                images: super::ImageInput::Supported,
+                media: super::Modalities::parse(
+                    model.input_modalities.as_ref(),
+                    model.output_modalities.as_ref(),
+                ),
                 context_window: model.input_token_limit,
                 service_tiers: Vec::new(),
                 max_context_window: None,
@@ -140,7 +146,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                     push("user", json!({ "text": text }));
                 }
             }
-            Message::Image(image) => {
+            Message::Media(image) => {
                 if !image.label.is_empty() {
                     push("user", json!({ "text": image.label }));
                 }
@@ -351,7 +357,7 @@ struct Segment {
 )]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UsageMetadata {
+pub(super) struct UsageMetadata {
     prompt_token_count: u64,
     cached_content_token_count: Option<u64>,
     candidates_token_count: Option<u64>,
@@ -359,7 +365,7 @@ struct UsageMetadata {
 }
 
 impl UsageMetadata {
-    fn usage(&self) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         Usage {
             input_tokens: self.prompt_token_count,
             cache_read_tokens: self.cached_content_token_count,

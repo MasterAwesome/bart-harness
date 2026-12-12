@@ -1042,7 +1042,14 @@ impl ForkPaths<'_> {
 
     fn message(&self, message: &mut Message) {
         match message {
-            Message::Image(image) => self.rebase(&mut image.path),
+            Message::Media(image) => self.rebase(&mut image.path),
+            Message::Assistant(assistant) => {
+                for part in &mut assistant.parts {
+                    if let crate::history::Content::Media(media) = &mut part.content {
+                        self.rebase(&mut media.path);
+                    }
+                }
+            }
             Message::ToolResult(result) => {
                 if let Some(saved) = &mut result.saved {
                     self.rebase(&mut saved.path);

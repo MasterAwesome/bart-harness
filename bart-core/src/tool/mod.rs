@@ -77,7 +77,7 @@ pub struct Context {
     artifacts: Arc<output::Storage>,
     output_budget: usize,
     cell_timeout: std::time::Duration,
-    sees_images: std::sync::atomic::AtomicBool,
+    modalities: std::sync::Mutex<crate::provider::Modalities>,
     python_runtime: std::sync::Mutex<crate::preferences::Python>,
     pub diffs: std::sync::atomic::AtomicBool,
     turn_mode: std::sync::Mutex<TurnMode>,
@@ -169,7 +169,7 @@ impl Context {
             spill_dir,
             output_budget,
             cell_timeout: python::CELL_TIMEOUT,
-            sees_images: std::sync::atomic::AtomicBool::new(true),
+            modalities: std::sync::Mutex::new(crate::provider::Modalities::vision()),
             python_runtime: std::sync::Mutex::default(),
             diffs: std::sync::atomic::AtomicBool::new(true),
             turn_mode: std::sync::Mutex::default(),
@@ -208,26 +208,29 @@ impl Context {
         self.artifacts.try_lease_writer()
     }
 
-    pub async fn save_image(
+    pub async fn save_media(
         &self,
-        image: crate::history::InlineImage,
-    ) -> std::io::Result<crate::history::Image> {
+        image: crate::history::InlineMedia,
+    ) -> std::io::Result<crate::history::Media> {
         let artifacts = Arc::clone(&self.artifacts);
         let lease = self.artifact_lease()?;
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            let extension = image
-                .media_type()
-                .strip_prefix("image/")
-                .expect("admitted images have image media types");
-            let number = artifacts.next_image()?;
+
+            let number = artifacts.next_media()?;
             let path = output::save(
                 &artifacts,
-                output::Name::Image { number, extension },
+                output::Name::Media {
+                    number,
+                    format: image.format,
+                },
                 image.bytes(),
             )?;
-            Ok(crate::history::Image {
+            Ok(crate::history::Media {
                 number,
+                digest: image.digest(),
+                route: None,
+                call_id: None,
                 path,
                 media_type: image.media_type().into(),
                 byte_len: image.bytes().len(),
@@ -323,14 +326,18 @@ impl Context {
         self.interpreter.reset();
     }
 
-    pub fn set_image_input(&self, support: crate::provider::ImageInput) {
-        self.sees_images
-            .store(support.supported(), std::sync::atomic::Ordering::Relaxed);
+    pub fn set_modalities(&self, modes: crate::provider::Modalities) {
+        *self
+            .modalities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = modes;
     }
 
-    #[must_use]
-    pub fn sees_images(&self) -> bool {
-        self.sees_images.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn modalities(&self) -> crate::provider::Modalities {
+        *self
+            .modalities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn route_web(&self, route: Option<WebRoute>) {
@@ -357,7 +364,7 @@ pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
         escape: context.confinement().escape() == Escape::Offered,
         mcp: !context.mcp().names().is_empty(),
         web_search: context.searches(),
-        display: context.sees_images(),
+        modalities: context.modalities(),
         mode: context.turn_mode(),
     })]
 }
@@ -386,41 +393,50 @@ pub struct Output {
     pub status: Status,
     pub jobs: Vec<u32>,
     pub waited_jobs: Vec<u32>,
-    pub images: Vec<crate::history::InlineImage>,
+    pub media: Vec<crate::history::InlineMedia>,
     pub saved: Option<crate::history::SavedArtifact>,
     pub cell: Option<u64>,
     pub diffs: Vec<Diff>,
     pub activities: Activities,
 }
 
-pub async fn deliver(
-    output: &mut Output,
-    context: &Context,
-    sees_images: bool,
-) -> Vec<crate::history::Image> {
+pub async fn deliver(output: &mut Output, context: &Context) -> Vec<crate::history::Media> {
     use std::fmt::Write as _;
     let prefix = match output.prefix_len {
         Some(end) => output.text[..end].to_owned(),
         None => std::mem::take(&mut output.text),
     };
-    if !sees_images && !output.images.is_empty() {
-        output.images.clear();
+    if !context.modalities().any_input() && !output.media.is_empty() {
+        output.media.clear();
         if !output.notes.is_empty() && !output.notes.ends_with('\n') {
             output.notes.push('\n');
         }
         output
             .notes
-            .push_str(bart!(const Image, "not shown; this model cannot see images"));
+            .push_str(bart!(const Media, "not shown; this model cannot see media"));
     }
-    let mut images = Vec::new();
-    for image in std::mem::take(&mut output.images) {
-        match context.save_image(image).await {
-            Ok(image) => images.push(image),
+    let mut media = Vec::new();
+    for image in std::mem::take(&mut output.media) {
+        let allowed = context.modalities().require_input(image.media_type());
+        match context.save_media(image).await {
+            Ok(file) => match allowed {
+                Ok(()) => media.push(file),
+                Err(reason) => {
+                    if !output.notes.is_empty() && !output.notes.ends_with('\n') {
+                        output.notes.push('\n');
+                    }
+                    let _ = write!(
+                        output.notes,
+                        "{}",
+                        bart!(Media, "media[{}] saved locally; {reason}", file.number)
+                    );
+                }
+            },
             Err(error) => {
                 if !output.notes.is_empty() && !output.notes.ends_with('\n') {
                     output.notes.push('\n');
                 }
-                let _ = write!(output.notes, "{}", bart!(Image, "not shown; {error}"));
+                let _ = write!(output.notes, "{}", bart!(Media, "not shown; {error}"));
             }
         }
     }
@@ -434,7 +450,7 @@ pub async fn deliver(
     );
     output.prefix_len = Some(prefix.len());
     output.text = output::render(&prefix, &output.notes);
-    images
+    media
 }
 
 fn fit(
@@ -497,7 +513,7 @@ impl Output {
             status: Status::Succeeded,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
-            images: Vec::new(),
+            media: Vec::new(),
             saved: None,
             cell: None,
             diffs: Vec::new(),
@@ -514,7 +530,7 @@ impl Output {
             status: Status::Failed,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
-            images: Vec::new(),
+            media: Vec::new(),
             saved: None,
             cell: None,
             diffs: Vec::new(),

@@ -548,6 +548,14 @@ impl Composer {
         selection::text(&self.cached().rows, range)
     }
 
+    pub(super) fn remove_last_line(&mut self) {
+        let start = self
+            .text
+            .rsplit_once('\n')
+            .map_or(0, |(rest, _)| rest.chars().count());
+        self.remove(start, self.text.chars().count());
+    }
+
     pub(super) fn clear(&mut self) {
         self.layout = None;
         self.clear_selection();

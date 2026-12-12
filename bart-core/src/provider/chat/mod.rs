@@ -32,12 +32,12 @@ pub(super) fn body(request: &Request, endpoint: &reqwest::Url) -> std::io::Resul
                 let text = message.model_text();
                 messages.push(json!({ "role": "user", "content": text }));
             }
-            Message::Image(image) => {
+            Message::Media(image) => {
                 let mut content = Vec::new();
                 if !image.label.is_empty() {
                     content.push(json!({ "type": "text", "text": image.label }));
                 }
-                content.push(json!({ "type": "image_url", "image_url": { "url": image.url()? } }));
+                content.push(super::media::chat_part(image)?);
                 messages.push(json!({ "role": "user", "content": content }));
             }
             Message::Assistant(assistant) => {
@@ -102,7 +102,7 @@ fn assistant_message(
     for part in &assistant.parts {
         match &part.content {
             Content::Text(piece) => text.push_str(piece),
-            Content::Reasoning(_) | Content::Other => {
+            Content::Reasoning(_) | Content::Media(_) | Content::Other => {
                 if same_model && let Some(replay) = &part.replay {
                     for field in ["reasoning", "reasoning_content", "reasoning_details"] {
                         if let Some(value) = replay.get(field) {
@@ -261,7 +261,7 @@ struct UrlCitation {
 }
 
 #[derive(Deserialize)]
-struct ChatUsage {
+pub(super) struct ChatUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
     prompt_tokens_details: Option<CachedTokens>,
@@ -282,7 +282,7 @@ struct ReasoningTokens {
 }
 
 impl ChatUsage {
-    fn usage(&self) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         Usage {
             input_tokens: self.prompt_tokens,
             cache_read_tokens: self
@@ -759,6 +759,7 @@ mod tests {
         };
         let history = [Message::User("hello".into())];
         let request = Request {
+            modalities: Default::default(),
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             provider: &provider,

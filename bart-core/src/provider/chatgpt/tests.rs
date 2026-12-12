@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 use super::super::{Cache, Kind, Provider, Request, Tools, Transport, mock::completed, responses};
 use crate::{
     auth::{Credential, Store},
-    history::{Assistant, Image, Message, ToolResult},
+    history::{Assistant, Media, Message, ToolResult},
     preferences::InputMode,
 };
 
@@ -45,6 +45,7 @@ async fn save_account(store: &Store, account: &str) {
 
 fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
     Request {
+        modalities: crate::provider::Modalities::vision(),
         tool_input: crate::preferences::InputMode::default(),
         service_tier: Default::default(),
         provider,
@@ -249,7 +250,16 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     save_account(&store, "account-A").await;
     let path = dir.path().join("image.png");
     std::fs::write(&path, crate::history::test_support::PNG).unwrap();
-    let image = Message::Image(Image {
+    let image = Message::Media(Media {
+        digest: crate::history::InlineMedia::new(
+            crate::history::test_support::PNG.to_vec(),
+            None,
+            String::new(),
+        )
+        .unwrap()
+        .digest(),
+        route: None,
+        call_id: None,
         number: 1,
         path: path.clone(),
         media_type: "image/png".into(),

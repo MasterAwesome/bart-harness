@@ -28,7 +28,7 @@ use tokio::{
 };
 
 use super::super::{Error, IDLE_TIMEOUT, Limits, RESPONSE_BYTES, Window, prepare};
-use crate::history::{Image, ToolCall, ToolResult};
+use crate::history::{Media, ToolCall, ToolResult};
 
 const STDERR_TAIL: usize = 400;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -717,7 +717,7 @@ impl Peer {
     pub(super) async fn answer(
         &mut self,
         result: &ToolResult,
-        images: Vec<Image>,
+        media: Vec<Media>,
         notes: Vec<String>,
     ) -> Result<(), Error> {
         let index = self
@@ -738,7 +738,7 @@ impl Peer {
         let line = slot
             .run(move || {
                 let mut content = vec![json!({"type":"text","text":output})];
-                for image in images {
+                for image in media {
                     if !image.label.is_empty() {
                         content.push(json!({"type":"text","text":image.label}));
                     }

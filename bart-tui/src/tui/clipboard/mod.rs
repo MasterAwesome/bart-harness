@@ -12,7 +12,7 @@ use tokio::{
     time,
 };
 
-use crate::history::{InlineImage, MAX_IMAGE_BYTES};
+use crate::history::{InlineMedia, MAX_MEDIA_BYTES};
 
 mod child;
 
@@ -151,7 +151,7 @@ fn sendable(text: &str) -> (Sent, &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) async fn image() -> Result<Option<InlineImage>, String> {
+pub(super) async fn image() -> Result<Option<InlineMedia>, String> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let tools: [(&str, &[&str], &[&str]); 2] = [
         ("wl-paste", &["--list-types"], &["--no-newline", "--type"]),
@@ -166,7 +166,7 @@ pub(super) async fn image() -> Result<Option<InlineImage>, String> {
         if tool == "wl-paste" && !wayland {
             continue;
         }
-        let listed = match run(tool, list, None, MAX_IMAGE_BYTES).await {
+        let listed = match run(tool, list, None, MAX_MEDIA_BYTES).await {
             Ok(listed) => listed,
             Err(error) => {
                 failures.push(notice(tool, &error));
@@ -180,7 +180,7 @@ pub(super) async fn image() -> Result<Option<InlineImage>, String> {
         else {
             return Ok(None);
         };
-        match run(tool, get, Some(media_type), MAX_IMAGE_BYTES).await {
+        match run(tool, get, Some(media_type), MAX_MEDIA_BYTES).await {
             Ok(bytes) => match image_of(media_type, bytes) {
                 Ok(image) => return Ok(Some(image)),
                 Err(error) => failures.push(format!("{tool}: {error}")),
@@ -193,7 +193,7 @@ pub(super) async fn image() -> Result<Option<InlineImage>, String> {
 
 // AppleScript hands over the clipboard's PNG as «data PNGf<hex>».
 #[cfg(target_os = "macos")]
-pub(super) async fn image() -> Result<Option<InlineImage>, String> {
+pub(super) async fn image() -> Result<Option<InlineMedia>, String> {
     let script = [
         "-e",
         "repeat with formatInfo in (clipboard info)
@@ -201,7 +201,7 @@ if item 1 of formatInfo is «class PNGf» then return the clipboard as «class P
 end repeat
 return \"no-png\"",
     ];
-    let output = run("osascript", &script, None, 2 * MAX_IMAGE_BYTES + 64)
+    let output = run("osascript", &script, None, 2 * MAX_MEDIA_BYTES + 64)
         .await
         .map_err(|error| notice("osascript", &error))?;
     let text = String::from_utf8_lossy(&output);
@@ -213,7 +213,7 @@ return \"no-png\"",
 }
 
 #[cfg(target_os = "macos")]
-fn decode_image(text: &str) -> Result<InlineImage, String> {
+fn decode_image(text: &str) -> Result<InlineMedia, String> {
     let error = "the clipboard's image could not be read";
     let hex = text
         .trim()
@@ -237,8 +237,8 @@ fn decode_image(text: &str) -> Result<InlineImage, String> {
     image_of("image/png", bytes)
 }
 
-fn image_of(media_type: &str, bytes: Vec<u8>) -> Result<InlineImage, String> {
-    InlineImage::new(bytes, Some(media_type), String::new())
+fn image_of(media_type: &str, bytes: Vec<u8>) -> Result<InlineMedia, String> {
+    InlineMedia::new(bytes, Some(media_type), String::new())
 }
 
 fn notice(tool: &str, error: &io::Error) -> String {

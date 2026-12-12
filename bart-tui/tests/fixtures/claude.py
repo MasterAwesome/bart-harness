@@ -114,7 +114,7 @@ PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP4/x8AAwAB/2+
 
 CODES = {index: f'from pathlib import Path\np = Path("executions")\np.write_text((p.read_text() if p.exists() else "") + "{letter}")\nprint({answer})' for index, letter, answer in [(1, "a", 42), (2, "b", 56)]}
 CODES[1] += '\nbackground = bg_run(["true"])'
-CODES[2] += f'\nwhile background.outcome is None:\n    time.sleep(0.01)\nimport base64\nPath("pixel.png").write_bytes(base64.b64decode("{PIXEL}"))\ndisplay("pixel.png")'
+CODES[2] += f'\nwhile background.outcome is None:\n    time.sleep(0.01)\nimport base64\nPath("pixel.png").write_bytes(base64.b64decode("{PIXEL}"))\nread("pixel.png")'
 
 
 def fixture():

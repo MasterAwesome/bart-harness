@@ -29,6 +29,7 @@ const SEARCH: &str = "Web search";
 const RETRY_MCP: &str = "MCP restart";
 
 struct Target {
+    route: Provider,
     responses: bool,
     tiers: Vec<Option<ServiceTier>>,
     provider: String,
@@ -155,6 +156,7 @@ impl SettingsPicker {
                 .collect()
         };
         self.context = Some(Target {
+            route: provider.clone(),
             responses: provider.protocol() == crate::provider::Protocol::Responses,
             tiers,
             provider: provider.name().into(),
@@ -328,6 +330,32 @@ impl SettingsPicker {
                 tier.detail = Clean::new(description);
             }
             rows.push(tier);
+        }
+        if let Some(target) = &self.context {
+            for key in crate::provider::Capability::INPUTS {
+                let setting = self
+                    .preferences
+                    .media_override(&target.route, &target.model, key);
+                let evidence = target.route.detected(target.catalog.as_ref()).get(key);
+                let available = evidence != Some(false);
+                let mut item = row(
+                    key.label(),
+                    match (evidence, setting) {
+                        (Some(false), _) => "Unavailable",
+                        (_, Some(true)) => "On · user",
+                        (_, Some(false)) => "Off · user",
+                        (Some(true), _) => "On · detected",
+                        (None, _) => "Off · unknown",
+                    },
+                    available || setting.is_some(),
+                );
+                if available {
+                    item.options = [("auto", None), ("on", Some(true)), ("off", Some(false))]
+                        .map(|(label, value)| (Clean::literal(label), setting == value))
+                        .into();
+                }
+                rows.push(item);
+            }
         }
         rows.push(Toggle::wait_for_reset(&self.preferences).row());
         rows
@@ -506,6 +534,32 @@ impl SettingsPicker {
         let Some(key) = self.menu.selected_key() else {
             return Choice::Stay;
         };
+        if let Some(cap) = crate::provider::Capability::INPUTS
+            .into_iter()
+            .find(|cap| cap.label() == key)
+            && let Some(t) = &self.context
+        {
+            let current = self.preferences.media_override(&t.route, &t.model, cap);
+            let enabled = if t.route.detected(t.catalog.as_ref()).get(cap) == Some(false) {
+                if current.is_none() {
+                    return Choice::Stay;
+                }
+                None
+            } else {
+                match (current, backwards) {
+                    (None, false) | (Some(false), true) => Some(true),
+                    (Some(true), false) | (None, true) => Some(false),
+                    _ => None,
+                }
+            };
+            return self.propose(Change::Media {
+                provider: t.provider.clone(),
+                model: t.model.clone(),
+                scope: t.route.media_scope(),
+                key: cap,
+                enabled,
+            });
+        }
         let change = match key {
             PYTHON => {
                 let current = match self.preferences.python {
@@ -1127,7 +1181,7 @@ mod tests {
             default_effort: None,
             summaries: None,
             verbosity: None,
-            images: crate::provider::ImageInput::Supported,
+            media: Default::default(),
             context_window: Some(128_000),
             service_tiers: Vec::new(),
             max_context_window: None,

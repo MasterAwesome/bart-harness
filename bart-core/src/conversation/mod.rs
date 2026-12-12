@@ -282,10 +282,7 @@ impl Conversation {
 
     pub(crate) fn push(&mut self, message: Message) {
         self.usage.observe(&message);
-        let usage = match &message {
-            Message::Assistant(assistant) => assistant.usage,
-            _ => None,
-        };
+        let usage = message.context_usage();
         if let Selected::Compacted {
             messages, reports, ..
         } = &mut self.selected

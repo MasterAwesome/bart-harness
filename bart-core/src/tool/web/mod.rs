@@ -87,6 +87,7 @@ async fn search_with(
             instructions: INSTRUCTIONS,
             history: &history,
             tools: provider::Tools::WebSearch,
+            modalities: Default::default(),
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             reasoning_effort: route.effort.as_deref(),

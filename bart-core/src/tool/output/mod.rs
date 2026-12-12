@@ -36,9 +36,9 @@ pub(crate) enum Name {
     },
     Job(u32),
     JobResult(u32),
-    Image {
+    Media {
         number: u64,
-        extension: &'static str,
+        format: file_format::FileFormat,
     },
     Paste(u64),
     History(u64),
@@ -53,7 +53,7 @@ impl Name {
             Self::Process { cell, call } => format!("run-{cell}-{call}.log"),
             Self::Job(id) => format!("job-{id}.log"),
             Self::JobResult(id) => format!("job-{id}.json"),
-            Self::Image { number, extension } => format!("image-{number}.{extension}"),
+            Self::Media { number, format } => format!("media-{number}.{}", format.extension()),
             Self::Paste(id) => format!("paste-{id}.txt"),
             Self::History(id) => format!("history-{id}.json"),
         }
@@ -66,7 +66,7 @@ impl Name {
             Self::Status(cell) => format!("cell[{cell}].status"),
             Self::Process { cell, call } => format!("cell[{cell}].run[{call}]"),
             Self::Job(id) | Self::JobResult(id) => format!("job[{id}]"),
-            Self::Image { number, .. } => format!("image[{number}]"),
+            Self::Media { number, .. } => format!("media[{number}]"),
             Self::Paste(id) => format!("paste[{id}]"),
             Self::History(id) => format!("history[{id}]"),
         }
@@ -78,7 +78,7 @@ impl Name {
 struct Highest {
     history: u64,
     cell: u64,
-    image: u64,
+    media: u64,
     job: u32,
 }
 
@@ -98,8 +98,8 @@ impl Highest {
             .or_else(|| number("status-"))
         {
             self.cell = self.cell.max(cell);
-        } else if let Some(image) = number("image-") {
-            self.image = self.image.max(image);
+        } else if let Some(media) = number("media-") {
+            self.media = self.media.max(media);
         } else if let Some(job) = number("job-").and_then(|job| u32::try_from(job).ok()) {
             self.job = self.job.max(job);
         }
@@ -121,7 +121,7 @@ pub(in crate::tool) struct Storage {
     outputs: Mutex<std::collections::BTreeMap<u64, SavedOutput>>,
     writer: std::sync::OnceLock<crate::record::WeakWriterHandle>,
     cells: std::sync::atomic::AtomicU64,
-    images: std::sync::atomic::AtomicU64,
+    media: std::sync::atomic::AtomicU64,
     highest_job: u32,
     histories: std::sync::atomic::AtomicU64,
 }
@@ -146,7 +146,7 @@ impl Storage {
             outputs: Mutex::default(),
             writer: std::sync::OnceLock::new(),
             cells: highest.cell.into(),
-            images: highest.image.into(),
+            media: highest.media.into(),
             highest_job: highest.job,
             histories: highest.history.into(),
         }))
@@ -160,8 +160,8 @@ impl Storage {
         next(&self.cells, "cell")
     }
 
-    pub(in crate::tool) fn next_image(&self) -> io::Result<u64> {
-        next(&self.images, "image")
+    pub(in crate::tool) fn next_media(&self) -> io::Result<u64> {
+        next(&self.media, "media")
     }
 
     pub(in crate::tool) fn highest_job(&self) -> u32 {

@@ -12,7 +12,7 @@ use crate::{
 
 pub(crate) enum Mode {
     Prompt {
-        prompt: String,
+        prompt: agent::Input,
         jobs: crate::tool::BackgroundJobs,
     },
     Stdin,
@@ -68,7 +68,7 @@ pub(crate) async fn run_with<O: io::Write + Send, E: io::Write + Send>(
                     Some(prompt) => {
                         one_turn(
                             &mut session,
-                            prompt,
+                            prompt.into(),
                             crate::tool::BackgroundJobs::Stop,
                             &mut terminations,
                             streams,
@@ -94,7 +94,7 @@ pub(crate) async fn run_with<O: io::Write + Send, E: io::Write + Send>(
 
 async fn one_turn<O: io::Write + Send, E: io::Write + Send>(
     session: &mut Session,
-    prompt: String,
+    prompt: agent::Input,
     jobs: crate::tool::BackgroundJobs,
     terminations: &mut Terminations,
     streams: Streams<'_, O, E>,
@@ -105,7 +105,7 @@ async fn one_turn<O: io::Write + Send, E: io::Write + Send>(
     session.prewarm(|_: crate::agent::Event<'_>| {}).await;
     let output = Output::default();
     let mut display = HeadlessDisplay::new(streams, &output);
-    let turn = session.turn(prompt.into(), |event: crate::agent::Event<'_>| {
+    let turn = session.turn(prompt, |event: crate::agent::Event<'_>| {
         display.event(event);
     });
     let completed = cancellable(turn, terminations, &output).await?;
@@ -334,8 +334,13 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             Event::Review(review) => {
                 self.stderr_line(format_args!("  {}", crate::approval::review_line(review)));
             }
-            Event::Image(image) => {
-                self.stderr_line(format_args!("  image: {}", image.path.display()));
+            Event::Media(image) => {
+                self.stderr_line(format_args!(
+                    "  media[{}] · {} · {}",
+                    image.number,
+                    image.media_type,
+                    image.path.display()
+                ));
             }
             Event::SkillAttached(skill) => {
                 self.stderr_line(format_args!("  {}", skill.label()));

@@ -86,6 +86,10 @@ bart login chat:work --url https://gateway.example/v1 \
 
 Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** / **Alt+-** while typing), and list available `provider/model` pairs with `bart models`. Use `bart models <provider>` for model names and supported effort levels.
 
+## Media
+
+Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`.
+
 ## CLI and scripting
 
 ```sh

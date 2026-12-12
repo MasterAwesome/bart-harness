@@ -1405,7 +1405,7 @@ mod tests {
             );
 
             let mut transcript = crate::tui::transcript::Transcript::default();
-            transcript.apply(crate::tui::session::UiEvent::Image(saved.clone()), 80);
+            transcript.apply(crate::tui::session::UiEvent::Media(saved.clone()), 80);
             let details = transcript.details();
             let live = Live::default();
             let mut viewer = Viewer::new(details, &live, true);

@@ -3,7 +3,7 @@ use crate::{
     history::{Content, Message},
 };
 
-const IMAGE_TOKENS: u64 = 2600;
+const MEDIA_TOKENS: u64 = 2600;
 const BYTES_PER_TOKEN: u64 = 4;
 
 pub(super) fn threshold(window: u64, percent: crate::preferences::CompactionThreshold) -> u64 {
@@ -17,7 +17,7 @@ fn bytes(len: usize) -> u64 {
 
 pub(super) fn estimate(message: &Message) -> u64 {
     match message {
-        Message::Image(_) => IMAGE_TOKENS,
+        Message::Media(_) => MEDIA_TOKENS,
         Message::UserSource(_)
         | Message::Instruction(_)
         | Message::Skill(_)
@@ -51,9 +51,7 @@ pub(super) fn base(instructions: &str) -> u64 {
 
 pub(super) fn appended(total: &mut u64, messages: &[Message]) {
     for message in messages {
-        if let Message::Assistant(assistant) = message
-            && let Some(usage) = assistant.usage
-        {
+        if let Some(usage) = message.context_usage() {
             *total = usage.input_tokens.saturating_add(usage.output_tokens);
         } else {
             *total = total.saturating_add(estimate(message));

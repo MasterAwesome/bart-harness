@@ -107,7 +107,7 @@ async fn check_prompt_lifetime(helper: Helper, jobs_policy: BackgroundJobs, repl
         run_with(
             session,
             Mode::Prompt {
-                prompt: "build".into(),
+                prompt: String::from("build").into(),
                 jobs: jobs_policy,
             },
             Terminations::listen(|| {}).unwrap(),

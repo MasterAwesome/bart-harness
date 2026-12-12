@@ -465,7 +465,7 @@ fn frame(
     let start = previous.as_ref().map_or(0, |last| last.prefix.len());
     let input = options
         .input(&snapshot.request(&snapshot.history), start)
-        .map_err(Error::image_file)?;
+        .map_err(Error::media_file)?;
     let payload = Create {
         kind: "response.create",
         previous_response_id: previous.as_ref().map(|last| last.response_id.as_str()),

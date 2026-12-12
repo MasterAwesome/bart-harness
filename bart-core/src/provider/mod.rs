@@ -18,14 +18,16 @@ mod cost;
 mod error;
 mod gemini;
 mod http;
+mod media;
 mod messages;
+pub use media::{Capability, Modalities};
 mod prepare;
 mod responses;
 pub(crate) mod search;
 mod sse;
 mod transport;
 
-pub use catalog::{ImageInput, Model, ServiceTier, Visibility, model, models};
+pub use catalog::{Model, ServiceTier, Visibility, model, models};
 use catalog::{Page, Paging, data_models};
 pub use claude_code::available as claude_code_available;
 pub(crate) use config::is_builtin;
@@ -356,6 +358,7 @@ pub(crate) struct Request<'a> {
     pub(crate) instructions: &'a str,
     pub(crate) history: &'a [Message],
     pub(crate) tools: Tools<'a>,
+    pub(crate) modalities: Modalities,
     pub(crate) tool_input: crate::preferences::InputMode,
     pub(crate) service_tier: Option<&'a str>,
     pub(crate) reasoning_effort: Option<&'a str>,
