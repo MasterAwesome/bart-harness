@@ -192,7 +192,7 @@ fn assistant_text(assistant: &Assistant) -> impl Iterator<Item = &str> {
         })
 }
 
-fn backoff(retries: u32) -> Duration {
+pub(super) fn backoff(retries: u32) -> Duration {
     let base = Duration::from_secs(1u64 << retries.min(6)).min(Duration::from_secs(60));
     let jitter = crate::random::bytes::<1>().map_or(0, |[byte]| byte);
     base + Duration::from_millis(u64::from(jitter) * 2)

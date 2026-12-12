@@ -121,9 +121,15 @@ class Server(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.send_response(200)
+        if self.server.interrupt_catalog and self.path.startswith("/responses/"):
+            self.server.interrupt_catalog = False
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'{"data":')
+            return
         self.end_headers()
         self.wfile.write(json.dumps({"data": [
-            {"id": "fixture"},
+            {"id": "fixture", "context_window": 100000},
             {"id": "empty", "reasoning": {"supported_efforts": []}},
             {"id": "fixed", "reasoning": {"supported_efforts": ["high"]}},
             {"id": "extended", "reasoning": {"supported_efforts": ["persistent", "max"]}},
@@ -149,6 +155,7 @@ def check(binary):
     with tempfile.TemporaryDirectory(prefix="bart-provider-http-") as root:
         root = pathlib.Path(root)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        server.interrupt_catalog = False
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_port}"
         paths = {"responses": "/v1", "chat": "/v1", "messages": "/v1", "gemini": "/v1beta"}
@@ -159,7 +166,7 @@ def check(binary):
             {names[protocol]: {"protocol": protocol, "url": f"{base}/{protocol}{path}", "key": False}
              for protocol, path in paths.items()}))
         (config / "settings.json").write_text(json.dumps(
-            {"models": {name: {"fixture": {"context_window": 100000}} for name in names.values()}}))
+            {"models": {name: {"fixture": {"context_window": 100000}} for name in names.values() if name != names["responses"]}}))
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"), XDG_STATE_HOME=str(root / "state"))
         try:
             for protocol in ("responses", "chat"):
@@ -173,6 +180,7 @@ def check(binary):
                 assert run.returncode != 0 and b"does not support persistent" in run.stderr, run
                 assert not requests, requests
             base_instructions = None
+            server.interrupt_catalog = True
             cases = [(protocol, False, False) for protocol in PROTOCOLS]
             cases.extend([("responses", True, False), ("responses", False, True)])
             for protocol, persistent, custom in cases:

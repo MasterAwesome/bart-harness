@@ -29,8 +29,18 @@ pub(super) enum Catalog {
 }
 
 impl Catalog {
-    async fn load(client: &Client, store: &Store, settings: &Settings) -> Self {
-        match provider::model(client, store, &settings.provider, &settings.model).await {
+    async fn load(client: &Client, store: &Store, settings: &Settings, retry: bool) -> Self {
+        let lookup = || provider::model(client, store, &settings.provider, &settings.model);
+        let mut result = lookup().await;
+        if retry
+            && let Err(error @ (provider::Error::Interrupted(_) | provider::Error::Transport(_))) =
+                &result
+            && matches!(error.retry(), provider::Retry::After(None))
+        {
+            tokio::time::sleep(super::request::backoff(0)).await;
+            result = lookup().await;
+        }
+        match result {
             Ok(model) => Self::Looked(model),
             Err(error) => Self::Failed {
                 reason: error.to_string(),
@@ -50,7 +60,7 @@ impl Catalog {
         if settings.provider.protocol() != provider::Protocol::Responses {
             return Err("persistent reasoning requires a Responses provider".into());
         }
-        let catalog = Self::load(client, store, settings).await;
+        let catalog = Self::load(client, store, settings, true).await;
         catalog.validate(settings)?;
         Ok(catalog)
     }
@@ -118,7 +128,12 @@ impl Routing {
         if matches!(self.catalog, Catalog::NotLooked)
             || matches!(self.catalog, Catalog::Failed { retry_at, .. } if Instant::now() >= retry_at)
         {
-            self.catalog = Catalog::load(&self.client, &self.store, &self.settings).await;
+            let retry = self
+                .preferences
+                .effective
+                .context_override(self.settings.provider.name(), &self.settings.model)
+                .is_none();
+            self.catalog = Catalog::load(&self.client, &self.store, &self.settings, retry).await;
         }
         self.cached()
     }
