@@ -20,6 +20,8 @@ unreachable_pub = "warn"
 panic = "abort"
 
 [profile.release]
+codegen-units = 1
+lto = "fat"
 strip = true
 panic = "abort"
 
