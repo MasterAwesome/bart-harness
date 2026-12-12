@@ -3,12 +3,26 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Clean(String);
 
+pub(super) fn clean(text: String) -> String {
+    if crate::terminal_text::plain_lines(&text) {
+        text
+    } else {
+        Clean::new(&text).0
+    }
+}
+
 impl Clean {
+    pub(super) fn take_prefix(&mut self, end: usize) -> Self {
+        let tail = self.0.split_off(end);
+        Self(std::mem::replace(&mut self.0, tail))
+    }
+
     pub(super) fn new(input: &str) -> Self {
         let mut text = Self::default();
         text.append(input, &mut crate::terminal_text::Display::default());
@@ -24,30 +38,26 @@ impl Clean {
         Self(text.to_owned())
     }
     pub(super) fn append(&mut self, input: &str, filter: &mut crate::terminal_text::Display) {
-        let start = self.0.len();
-        filter.push(input, |part| self.0.push_str(part));
-        if !self.0[start..].contains('\t') {
-            return;
-        }
-        let start = self.0[..start].rfind('\n').map_or(0, |at| at + 1);
-        let mut expanded = String::new();
-        let mut column = 0;
-        for line in self.0[start..].split_inclusive('\n') {
-            for (index, part) in line.split('\t').enumerate() {
-                if index > 0 {
-                    let pad = 4 - column % 4;
-                    expanded.push_str(&"    "[..pad]);
-                    column += pad;
-                }
-                expanded.push_str(part);
-                column += width(part);
+        filter.push(input, |text| {
+            let mut parts = text.split('\t');
+            if let Some(first) = parts.next() {
+                self.0.push_str(first);
             }
-            if line.ends_with('\n') {
-                column = 0;
+            let mut from = 0;
+            let mut column = 0;
+            for part in parts {
+                let previous = &self.0[from..];
+                column = match previous.rsplit_once('\n') {
+                    Some((_, line)) => width(line),
+                    None => column + width(previous),
+                };
+                let pad = 4 - column % 4;
+                self.0.push_str(&"    "[..pad]);
+                column += pad;
+                from = self.0.len();
+                self.0.push_str(part);
             }
-        }
-        self.0.truncate(start);
-        self.0.push_str(&expanded);
+        });
     }
 }
 impl std::ops::Deref for Clean {
@@ -82,7 +92,9 @@ pub(super) fn is_whitespace(grapheme: &str) -> bool {
 }
 
 pub(super) fn grapheme_width(grapheme: &str) -> usize {
-    if grapheme.contains(char::is_control) {
+    if let [byte] = grapheme.as_bytes() {
+        usize::from(!byte.is_ascii_control())
+    } else if grapheme.contains(char::is_control) {
         0
     } else {
         usize::from(grapheme.cell_width())
@@ -90,7 +102,11 @@ pub(super) fn grapheme_width(grapheme: &str) -> usize {
 }
 
 pub(super) fn width(text: &str) -> usize {
-    text.graphemes(true).map(grapheme_width).sum()
+    if crate::terminal_text::printable_ascii(text) {
+        text.len()
+    } else {
+        text.graphemes(true).map(grapheme_width).sum()
+    }
 }
 
 pub(super) fn bounded_width(text: &str, limit: usize) -> usize {
@@ -122,12 +138,46 @@ pub(super) fn render_line(
         return;
     }
     let area = ratatui::layout::Rect { height: 1, ..area };
-    buf.set_style(area, line.style);
-    buf.set_line(area.x, area.y, line, area.width);
+    if line.style != Style::default() {
+        buf.set_style(area, line.style);
+    }
+    let mut x = area.x;
+    for span in line {
+        let remaining = usize::from(area.right() - x);
+        if remaining == 0 {
+            break;
+        }
+        let style = line.style.patch(span.style);
+        if crate::terminal_text::printable_ascii(&span.content) {
+            let start = buf.index_of(x, area.y);
+            for (cell, byte) in buf.content[start..start + remaining]
+                .iter_mut()
+                .zip(span.content.bytes())
+            {
+                cell.set_char(char::from(byte)).set_style(style);
+                x += 1;
+            }
+        } else {
+            x = buf
+                .set_stringn(x, area.y, &span.content, remaining, style)
+                .0;
+        }
+    }
+}
+
+fn source<'a>(spans: &'a [Span<'_>]) -> Cow<'a, str> {
+    match spans {
+        [] => Cow::Borrowed(""),
+        [span] => Cow::Borrowed(&span.content),
+        _ => Cow::Owned(spans.iter().map(|span| span.content.as_ref()).collect()),
+    }
 }
 
 pub(super) fn glyph_room(spans: &[Span<'_>], width: usize) -> usize {
-    let source: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let source = source(spans);
+    if source.is_ascii() {
+        return 1;
+    }
     source
         .graphemes(true)
         .map(grapheme_width)
@@ -153,78 +203,78 @@ pub(super) struct Wrapped {
 }
 
 pub(super) fn wrap(
-    spans: &[Span<'static>],
+    original: &[Span<'_>],
     widths: [usize; 2],
     limit: usize,
     mode: Wrap,
 ) -> (Vec<Wrapped>, bool) {
     if limit == 0 {
-        return (Vec::new(), !spans.is_empty());
+        return (Vec::new(), !original.is_empty());
     }
-    let annotated = super::links::annotated(spans);
-    let spans = annotated.as_deref().unwrap_or(spans);
+    let annotated = super::links::annotated(original);
+    let spans = annotated.as_deref().unwrap_or(original);
     let [mut width, continuation] = widths.map(|width| width.max(1));
-    let indent = match mode {
-        Wrap::Prose => prose_indent(spans).min(continuation / 2),
-        _ => 0,
+    let (mut pad, indent) = match mode {
+        Wrap::Prose => (0, prose_indent(original, continuation / 2)),
+        _ => (0, 0),
     };
-    let source: String = spans.iter().map(|span| span.content.as_ref()).collect();
-    let mut offset = 0;
-    let styles: Vec<_> = spans
+    let source = source(original);
+    let mut styles = spans
         .iter()
-        .map(|span| {
-            offset += span.content.len();
-            (offset, span.style)
+        .scan(0, |end, span| {
+            *end += span.content.len();
+            Some((*end, span.style))
         })
-        .collect();
-    let mut rows = vec![Wrapped::default()];
-    let mut used = 0;
-    let mut pad = 0;
-    let mut style = 0;
-    let mut word_end = 0;
-    let mut word_width = 0;
-    let mut split_word = false;
+        .peekable();
+    let mut rows = Vec::new();
+    let mut row = Wrapped::new(original, 0, pad);
+    let mut used = pad;
     let mut has_word = false;
-    let mut graphemes = source.grapheme_indices(true).peekable();
-    while let Some(&(start, grapheme)) = graphemes.peek() {
-        let newline = grapheme == "\n";
-        let whitespace = is_whitespace(grapheme);
-        let verbatim = matches!(mode, Wrap::Verbatim);
-        if !whitespace && !verbatim && start >= word_end {
-            word_end = start;
-            word_width = 0;
-            for (at, next) in graphemes.clone() {
-                if is_whitespace(next) {
-                    break;
-                }
-                word_end = at + next.len();
-                word_width += grapheme_width(next);
-            }
-            split_word = word_width > width.min(continuation.saturating_sub(indent));
-        }
-        let (end, cells) = if whitespace || verbatim || split_word {
-            (start + grapheme.len(), grapheme_width(grapheme))
+    let verbatim = matches!(mode, Wrap::Verbatim);
+    let ascii = source.is_ascii() && crate::terminal_text::plain_lines(&source);
+    let mut split = false;
+    let mut at = 0;
+    while at < source.len() {
+        let rest = &source[at..];
+        let first = if ascii {
+            &rest[..1]
         } else {
-            (word_end.max(start + grapheme.len()), word_width)
+            rest.graphemes(true).next().unwrap_or(rest)
         };
-        let row = rows.last_mut().expect("one row");
+        let newline = first == "\n";
+        let space = is_whitespace(first);
+        if space {
+            split = false;
+        }
+        let start = at;
+        let (bytes, cells) = if space || verbatim || split {
+            (first.len(), grapheme_width(first))
+        } else {
+            let room = width.min(continuation.saturating_sub(indent));
+            if let Some(word) = fitting_word(rest, room, ascii) {
+                word
+            } else {
+                split = true;
+                (first.len(), grapheme_width(first))
+            }
+        };
+        at += bytes;
         let empty = row.line.spans.len() == row.padding;
         let has_skipped = !row.skipped.is_empty();
-        if matches!(mode, Wrap::Table) && whitespace && !newline && empty {
-            graphemes.next();
+        if matches!(mode, Wrap::Table) && space && !newline && empty {
             continue;
         }
-        if matches!(mode, Wrap::Prose | Wrap::Plain | Wrap::Table)
+        if !verbatim
             && (matches!(mode, Wrap::Table) || has_word)
-            && whitespace
+            && space
             && !newline
             && (used + cells > width || has_skipped)
         {
-            row.skipped.push_str(grapheme);
-            graphemes.next();
+            row.skipped.push_str(first);
             continue;
         }
         if newline || has_skipped || used > pad && used + cells > width {
+            rows.push(row);
             if rows.len() == limit {
                 return (rows, true);
             }
@@ -234,61 +284,117 @@ pub(super) fn wrap(
             } else {
                 indent.min(width.saturating_sub(cells))
             };
-            let fill = continuation_padding(spans, pad);
-            rows.push(Wrapped {
-                padding: fill.len(),
-                line: Line::from(fill),
-                byte: if newline { end } else { start },
-                ..Wrapped::default()
-            });
+            row = Wrapped::new(original, if newline { at } else { start }, pad);
             used = pad;
             has_word = false;
         }
         if newline {
-            graphemes.next();
             continue;
         }
-        let row = rows.last_mut().expect("one row");
         if row.line.spans.len() == row.padding {
             row.byte = start;
         }
-        while graphemes.peek().is_some_and(|(next, _)| *next < end) {
-            let (at, grapheme) = graphemes.next().expect("peeked grapheme");
-            while styles[style].0 <= at {
-                style += 1;
+        let mut pos = start;
+        while let Some(&(edge, style)) = styles.peek() {
+            if edge <= pos {
+                styles.next();
+                continue;
             }
-            row.push(grapheme, styles[style].1);
+            let to = if edge >= at || ascii {
+                edge.min(at)
+            } else {
+                source[pos..at]
+                    .grapheme_indices(true)
+                    .map(|(index, _)| pos + index)
+                    .find(|&index| index >= edge)
+                    .unwrap_or(at)
+            };
+            row.push(&source[pos..to], style);
+            pos = to;
+            if pos == at {
+                break;
+            }
         }
         used += cells;
-        has_word |= !whitespace;
+        has_word |= !space;
     }
+    rows.push(row);
     (rows, false)
 }
 
+fn fitting_word(text: &str, room: usize, ascii: bool) -> Option<(usize, usize)> {
+    if ascii {
+        let bytes = text
+            .bytes()
+            .take(room.saturating_add(1))
+            .take_while(|&byte| byte != b' ' && byte != b'\n')
+            .count();
+        return (bytes <= room).then_some((bytes, bytes));
+    }
+    let mut cells = 0;
+    let mut bytes = 0;
+    for glyph in text
+        .graphemes(true)
+        .take_while(|glyph| !is_whitespace(glyph))
+    {
+        cells += grapheme_width(glyph);
+        if cells > room {
+            return None;
+        }
+        bytes += glyph.len();
+    }
+    Some((bytes, cells))
+}
+
 impl Wrapped {
-    fn push(&mut self, grapheme: &str, style: Style) {
+    fn new(spans: &[Span<'_>], byte: usize, pad: usize) -> Self {
+        let fill = continuation_padding(spans, pad);
+        Self {
+            padding: fill.len(),
+            line: Line::from(fill),
+            byte,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, text: &str, style: Style) {
         let spans = &mut self.line.spans;
         if spans.len() > self.padding
             && let Some(last) = spans.last_mut()
             && last.style == style
         {
-            last.content.to_mut().push_str(grapheme);
+            last.content.to_mut().push_str(text);
         } else {
-            spans.push(Span::styled(grapheme.to_owned(), style));
+            spans.push(Span::styled(text.to_owned(), style));
         }
     }
 }
 
-fn prose_indent(spans: &[Span<'_>]) -> usize {
-    spans
-        .iter()
-        .flat_map(|span| span.content.graphemes(true))
-        .take_while(|g| !g.chars().any(char::is_alphanumeric) && *g != "\n")
-        .map(grapheme_width)
-        .sum()
+pub(super) fn prose_indent(spans: &[Span<'_>], limit: usize) -> usize {
+    let mut cells = 0;
+    for glyph in spans.iter().flat_map(|span| span.content.graphemes(true)) {
+        if glyph == "\n" || glyph.chars().any(char::is_alphanumeric) {
+            break;
+        }
+        cells += grapheme_width(glyph);
+        if cells >= limit {
+            return limit;
+        }
+    }
+    cells
 }
 
-fn continuation_padding(spans: &[Span<'static>], mut left: usize) -> Vec<Span<'static>> {
+fn continuation_padding(spans: &[Span<'_>], mut left: usize) -> Vec<Span<'static>> {
+    if left == 0 {
+        return Vec::new();
+    }
+    if let [span] = spans {
+        let style = Style {
+            bg: span.style.bg,
+            ..Style::new()
+        };
+        return vec![Span::styled(" ".repeat(left), style)];
+    }
     let mut fill = Vec::new();
     for span in spans {
         if left == 0 {

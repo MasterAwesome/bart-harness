@@ -163,9 +163,8 @@ pub(super) fn statements(code: &str) -> std::borrow::Cow<'_, str> {
     let mut first: Option<&str> = None;
     let mut line_start = true;
     let mut at = 0;
-    while at < code.len() {
+    while let Some(c) = code[at..].chars().next() {
         let rest = &code[at..];
-        let c = rest.chars().next().expect("not at the end");
         if line_start && depth == 0 {
             indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
             at += indent;

@@ -7,6 +7,10 @@ fn committed_rows_and_live_tail_equal_one_shot() {
         "Prose\n\n```python\nprint('hello')\nprint('tail')",
         "```python\nvalue = '''first\n    second\nthird'''\n\n  final",
         "~~~\n    a very long first code line    \n\n    final\n~~~\n",
+        "```python\nprint('ok')\n```   \nText after a closed fence",
+        "````\n```\nstill code\n````\n~~~txt\nsecond\n~~~\ntail",
+        "Intro\n\n```\n```\n\nLast paragraph",
+        "[topic][id]\n\n~~~\ntext\n~~~\n[id]: /target\n\nTail\n",
         "Prose\n\n| Name | Value |\n|---|---:|\n| alpha | 1 |\n| beta | 2 |\n",
         "Prose\n\nMath $\\frac{a+b}{c}$ and $\\alpha$.\n\n$$\\sum_{i=1}^{n} i$$",
     ] {
@@ -18,7 +22,7 @@ fn committed_rows_and_live_tail_equal_one_shot() {
                 stream.append(std::str::from_utf8(delta).unwrap());
                 committed.extend(stream.flush());
             }
-            assert!(!committed.is_empty());
+            assert!(!committed.is_empty(), "{source:?}, chunk {chunk}");
             let mut visible = committed.clone();
             visible.extend_from_slice(stream.live());
             committed.extend(stream.finish());

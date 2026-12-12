@@ -158,7 +158,10 @@ impl RenderRow {
                 };
                 selection::wrap_prefixed(line, &self.prefix, &self.wrap_prefix, at, width, Plain)
             }
-            RowKind::Table(_) | RowKind::TableClipped if self.table_clipped() => {
+            RowKind::Table(row) if !self.table_clipped() => {
+                row.project(at, width, &self.prefix, budget)
+            }
+            RowKind::Table(_) | RowKind::TableClipped => {
                 if budget.remaining() > 0 {
                     budget.used += 1;
                     vec![Row::notice(
@@ -170,8 +173,6 @@ impl RenderRow {
                     budget.clip(at, 0, width).into_iter().collect()
                 }
             }
-            RowKind::Table(row) => row.project(at, width, &self.prefix, budget),
-            RowKind::TableClipped => unreachable!("clipped table"),
         };
         if self.detail.is_none() {
             rows
@@ -524,7 +525,7 @@ fn block_lines(nodes: &[Node<'_>], compact: bool) -> Vec<RenderRow> {
                 lines
             }
             Tag::FootnoteDefinition(label) => {
-                let marker = Clean::new(&format!("[^{label}]: ")).to_string();
+                let marker = super::text::clean(format!("[^{label}]: "));
                 marked(block_lines(children, false), marker)
             }
             Tag::Table(alignments) => table(children, alignments),
@@ -1195,7 +1196,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    fn preview_expired(&self) -> bool {
+    pub(super) fn preview_expired(&self) -> bool {
         self.pending_since
             .is_some_and(|since| since.elapsed() >= Duration::from_millis(150))
     }
@@ -1251,7 +1252,7 @@ impl Stream {
         let tail = self.block[commit_end.0..].trim_matches(['\n', '\r']);
         let lines = render_events(tail, tail_events.into_iter());
         let lines = separate(lines);
-        self.live = Some((self.revision, lines));
+        let (_, live) = self.live.insert((self.revision, lines));
         if commit_end == ByteOffset(0) {
             let complete = self.block.rfind('\n').map_or("", |at| &self.block[..at]);
             let candidate = complete.rfind('\n').map_or("", |at| &complete[..=at]);
@@ -1261,16 +1262,20 @@ impl Stream {
                 return Vec::new();
             }
             let stable = separated_with(candidate, &self.references);
-            let live = &self.live.as_ref().expect("set above").1;
             self.emitted_lines = self.emitted_lines.min(LineCount(live.len()));
-            let end = LineCount(stable.iter().zip(live).take_while(|(a, b)| a == b).count());
+            let end = LineCount(
+                stable
+                    .iter()
+                    .zip(live.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+            );
             let end = end.max(self.emitted_lines);
             let lines = live[self.emitted_lines.0..end.0].to_vec();
             self.emitted_lines = end;
             return lines;
         }
-        let finished = self.block[..commit_end.0].to_owned();
-        self.block = Clean::new(&self.block[commit_end.0..]);
+        let finished = self.block.take_prefix(commit_end.0);
         self.layout_bytes = self.block.len();
         separated_with(&finished, &self.references)
             .into_iter()
@@ -1288,7 +1293,9 @@ impl Stream {
     pub(super) fn live(&mut self) -> &[RenderRow] {
         let needs_layout = self.needs_layout();
         if let Some(fence) = &mut self.fence {
-            fence.live(&self.block);
+            if self.checked != self.revision {
+                fence.live(&self.block);
+            }
             let end = fence
                 .lines
                 .iter()
@@ -1296,12 +1303,12 @@ impl Stream {
                 .map_or(2, |at| at + 1);
             return &fence.lines[self.emitted_lines.0.min(end)..end];
         }
-        let revision = self.live.as_ref().map(|(revision, _)| *revision);
-        if revision.is_none() || revision != Some(self.revision) && needs_layout {
+        self.live
+            .take_if(|(revision, _)| *revision != self.revision && needs_layout);
+        let (_, lines) = self.live.get_or_insert_with(|| {
             self.layout_bytes = self.block.len();
-            self.live = Some((self.revision, separated_with(&self.block, &self.references)));
-        }
-        let lines = &self.live.as_ref().expect("prepared above").1;
+            (self.revision, separated_with(&self.block, &self.references))
+        });
         &lines[self.emitted_lines.0.min(lines.len())..]
     }
 }
@@ -1565,6 +1572,11 @@ fn partition_committable(text: &str, references: &mut References) -> Committable
             Event::Start(tag) => {
                 if depth == 0 && range.start < whole.len() {
                     starts.push(text[..range.start].rfind('\n').map_or(0, |at| at + 1));
+                    if matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                        && text.as_bytes().get(range.end) == Some(&b'\n')
+                    {
+                        starts.push(range.end + 1);
+                    }
                 }
                 if let Tag::Link { link_type, id, .. } | Tag::Image { link_type, id, .. } = tag
                     && !matches!(
