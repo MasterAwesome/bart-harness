@@ -78,7 +78,10 @@ def chat(called, text):
         events = [chunk({"role": "assistant", "content": text}), chunk({}, finish_reason="stop")]
     else:
         call = {"index": 0, "id": "call", "type": "function", "function": {"name": "python", "arguments": json.dumps({"code": CODE})}}
-        events = [chunk({"role": "assistant", "tool_calls": [call]}), chunk({}, finish_reason="tool_calls")]
+        call["extra_content"] = {"fixture": {"thought_signature": "opaque"}}
+        metadata = {"index": 0, "extra_content": {"trace": ["second"]}}
+        events = [chunk({"role": "assistant", "tool_calls": [call]}),
+                  chunk({"tool_calls": [metadata]}), chunk({}, finish_reason="tool_calls")]
     for fields in ({"cost": 0.001, "is_byok": True},
                    {"cost_details": {"upstream_inference_prompt_cost": 0.010}},
                    {"cost_details": {"upstream_inference_completions_cost": 0.003}}):
@@ -198,6 +201,8 @@ def check(binary):
                 assert [called for _, called, _ in requests] == [False, True], (protocol, requests)
                 if protocol == "chat":
                     assert b"cost: ~$0.014000]" in run.stderr, run.stderr
+                    call, = [call for message in requests[-1][2]["messages"] for call in message.get("tool_calls", [])]
+                    assert call["extra_content"] == {"fixture": {"thought_signature": "opaque"}, "trace": ["second"]}
                 elif protocol == "responses":
                     assert b"cost: $0.250000" in run.stderr, run.stderr
                     kind = "custom_tool_call" if custom else "function_call"

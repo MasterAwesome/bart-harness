@@ -92,7 +92,7 @@ fn serialize_body(
             serde_json::to_vec(&options.payload(input)).map_err(Error::encode_request)
         }
         HttpProtocol::Chat => {
-            let body = chat::body(request, endpoint).map_err(Error::media_file)?;
+            let body = chat::body(request).map_err(Error::media_file)?;
             serde_json::to_vec(&body).map_err(Error::encode_request)
         }
         HttpProtocol::Messages => {

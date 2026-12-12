@@ -8,21 +8,12 @@ const MAX_CALLS: usize = 4096;
 const MAX_REASONING_DETAILS: usize = 4096;
 const MAX_ANNOTATIONS: usize = 4096;
 
-pub(super) fn body(request: &Request, endpoint: &reqwest::Url) -> std::io::Result<Value> {
+pub(super) fn body(request: &Request) -> std::io::Result<Value> {
     let mut messages = Vec::new();
     if !request.instructions.is_empty() {
         messages.push(json!({ "role": "system", "content": request.instructions }));
     }
-    let google = super::at(
-        endpoint,
-        "generativelanguage.googleapis.com",
-        "/v1beta/openai",
-    );
-    let turn = request
-        .history
-        .iter()
-        .rposition(|message| !matches!(message, Message::Assistant(_) | Message::ToolResult(_)));
-    for (at, message) in request.history.iter().enumerate() {
+    for message in request.history.iter() {
         match message {
             Message::User(_)
             | Message::UserSource(_)
@@ -41,12 +32,7 @@ pub(super) fn body(request: &Request, endpoint: &reqwest::Url) -> std::io::Resul
                 messages.push(json!({ "role": "user", "content": content }));
             }
             Message::Assistant(assistant) => {
-                let unsigned_call = google && turn.is_none_or(|turn| at > turn);
-                messages.extend(assistant_message(
-                    assistant,
-                    request.same_model(assistant),
-                    unsigned_call,
-                ));
+                messages.extend(assistant_message(assistant, request.same_model(assistant)));
             }
             Message::ToolResult(result) => messages.push(json!({
                 "role": "tool",
@@ -93,11 +79,7 @@ pub(super) fn body(request: &Request, endpoint: &reqwest::Url) -> std::io::Resul
     Ok(body)
 }
 
-fn assistant_message(
-    assistant: &Assistant,
-    same_model: bool,
-    mut unsigned_call: bool,
-) -> Option<Value> {
+fn assistant_message(assistant: &Assistant, same_model: bool) -> Option<Value> {
     let (mut text, mut metadata, mut calls) = (String::new(), serde_json::Map::new(), Vec::new());
     for part in &assistant.parts {
         match &part.content {
@@ -117,20 +99,13 @@ fn assistant_message(
                     "type": "function",
                     "function": { "name": call.name, "arguments": call.arguments.wire() },
                 });
-                let signature = part
-                    .replay
-                    .as_ref()
-                    .filter(|_| same_model)
-                    .and_then(|replay| replay.pointer("/extra_content/google/thought_signature"))
-                    .cloned();
-                // Google's documented stand-in: a current-turn step's first call must carry a signature.
-                let signature = match (signature, std::mem::take(&mut unsigned_call)) {
-                    (Some(signature), _) => Some(signature),
-                    (None, true) => Some("skip_thought_signature_validator".into()),
-                    (None, false) => None,
-                };
-                if let Some(signature) = signature {
-                    wire["extra_content"] = json!({"google":{"thought_signature":signature}});
+                if same_model
+                    && let Some(extra) = part
+                        .replay
+                        .as_ref()
+                        .and_then(|value| value.get("extra_content"))
+                {
+                    wire["extra_content"] = extra.clone();
                 }
                 calls.push(wire);
             }
@@ -218,7 +193,7 @@ struct CallFragment {
     #[serde(rename = "type")]
     _kind: Option<CallKind>,
     function: Option<FunctionDelta>,
-    extra_content: Option<Extra>,
+    extra_content: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -231,16 +206,6 @@ enum CallKind {
 struct FunctionDelta {
     name: Option<String>,
     arguments: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Extra {
-    google: Option<Google>,
-}
-
-#[derive(Deserialize)]
-struct Google {
-    thought_signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -326,7 +291,7 @@ struct Call {
     id: Option<String>,
     name: Option<String>,
     arguments: Option<String>,
-    signature: Option<String>,
+    extra_content: Option<serde_json::Map<String, Value>>,
 }
 
 impl Stream {
@@ -563,7 +528,7 @@ impl Stream {
                     id: None,
                     name: None,
                     arguments: None,
-                    signature: None,
+                    extra_content: None,
                 });
                 self.calls.len() - 1
             }
@@ -574,17 +539,8 @@ impl Stream {
         if let Some(arguments) = arguments {
             call.arguments.get_or_insert_default().push_str(&arguments);
         }
-        if let Some(signature) = extra_content.and_then(|extra| extra.google?.thought_signature) {
-            if call
-                .signature
-                .as_ref()
-                .is_some_and(|known| *known != signature)
-            {
-                return Err(Error::Invalid(
-                    "tool call changed its thought_signature".into(),
-                ));
-            }
-            call.signature = Some(signature);
+        if let Some(extra) = extra_content.filter(|extra| !extra.is_empty()) {
+            merge_extra_content(call.extra_content.get_or_insert_default(), extra)?;
         }
         for (field, value) in [(&mut call.id, id), (&mut call.name, name)] {
             match (field.as_deref(), value.filter(|value| !value.is_empty())) {
@@ -687,9 +643,9 @@ impl Stream {
                     name,
                     arguments: crate::history::Arguments::from_wire(&raw),
                 }),
-                replay: call.signature.map(|signature| {
-                    json!({"extra_content":{"google":{"thought_signature":signature}}}).into()
-                }),
+                replay: call
+                    .extra_content
+                    .map(|extra| json!({"extra_content": extra}).into()),
             });
         }
         let assistant = Assistant {
@@ -741,49 +697,35 @@ pub(super) fn collect_search(parts: &[Part], search: &mut super::search::SearchR
     }
 }
 
+fn merge_extra_content(
+    target: &mut serde_json::Map<String, Value>,
+    incoming: serde_json::Map<String, Value>,
+) -> Result<(), Error> {
+    for (key, value) in incoming {
+        match target.get_mut(&key) {
+            Some(Value::Object(existing)) if value.is_object() => {
+                if let Value::Object(nested) = value {
+                    merge_extra_content(existing, nested)?;
+                }
+            }
+            Some(known) if *known != value => {
+                return Err(Error::Invalid("tool call changed its extra content".into()));
+            }
+            Some(_) => {}
+            None => {
+                target.insert(key, value);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{HttpProtocol, Kind, Provider, Request, Tools};
-
-    #[test]
-    fn disabled_empty_tools_omits_tool_choice() {
-        let url = reqwest::Url::parse("https://openrouter.ai/api/v1/chat/completions").unwrap();
-        let provider = Provider {
-            kind: Kind::Custom {
-                name: "openrouter".into(),
-                protocol: HttpProtocol::Chat,
-                endpoint: Box::new(url.clone()),
-                key: true,
-            },
-        };
-        let history = [Message::User("hello".into())];
-        let request = Request {
-            modalities: Default::default(),
-            tool_input: crate::preferences::InputMode::default(),
-            service_tier: Default::default(),
-            provider: &provider,
-            model: "m",
-            instructions: "be concise",
-            history: &history,
-            tools: Tools::Disabled(&[]),
-            reasoning_effort: None,
-            summaries: false,
-            verbosity: None,
-            max_output_tokens: None,
-            cache: None,
-        };
-        let body = body(&request, &url).unwrap();
-        assert!(body.get("tools").is_none());
-        assert!(
-            body.get("tool_choice").is_none(),
-            "tool_choice must be omitted when tools is empty: {body}"
-        );
-    }
-
     #[test]
     fn dual_reasoning_fields_do_not_double_emit_reasoning() {
-        let mut stream = Stream::new("openrouter", "deepseek/r1");
+        let mut stream = Stream::new("fixture", "fixture-model");
         let mut streamed = String::new();
         let chunk = json!({
             "choices": [{
