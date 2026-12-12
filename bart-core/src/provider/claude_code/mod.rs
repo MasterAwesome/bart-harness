@@ -77,7 +77,7 @@ impl Route {
         if let Some(connection) = slot.as_mut() {
             let reusable = connection.identity == identity
                 && connection.settle().await
-                && connection.matches(request.history);
+                && connection.matches(&request.history);
             if !reusable && let Some(old) = slot.take() {
                 old.peer.stop().await;
             }
@@ -291,10 +291,9 @@ impl Connection {
     }
 
     fn matches(&self, history: &[Message]) -> bool {
-        if !history.starts_with(&self.history) {
+        let Some(suffix) = history.strip_prefix(self.history.as_slice()) else {
             return false;
-        }
-        let suffix = &history[self.history.len()..];
+        };
         if suffix
             .iter()
             .any(|message| matches!(message, Message::Assistant(_)))
@@ -352,9 +351,11 @@ impl Connection {
         let parked = self.active.is_some();
         let fresh = |message: &&Message| !parked || !result_attachment(message);
         if suffix.iter().any(|message| fresh(&message)) {
-            let slot = prepare::slot().await;
-            let input: Vec<_> = suffix.iter().filter(fresh).cloned().collect();
-            let frame = slot.run(move || project(&input)).await?;
+            let frame = prepare::run(
+                || suffix.iter().filter(fresh).cloned().collect::<Vec<_>>(),
+                |input| project(&input),
+            )
+            .await?;
             let sent = self.peer.send_line(frame).await?;
             if let Some(trace) = &mut trace {
                 trace.body(sent);
@@ -372,7 +373,7 @@ impl Connection {
                     ))
                 })??;
         }
-        self.history = request.history.to_vec();
+        self.history.extend_from_slice(suffix);
         self.state = State::Streaming;
         let stopper = self.peer.stopper();
         let response = self.respond(request, observer, trace).await;

@@ -69,8 +69,8 @@ struct ChatArgs {
         help = "Run a session over JSON lines: messages on stdin, events on stdout"
     )]
     json: bool,
-    #[arg(long, value_parser = ["none", "manual", "auto"], help = "Cell approval mode (none, manual, or auto reviewer)")]
-    approval: Option<String>,
+    #[arg(long, value_parser = approval_mode, help = "Cell approval mode (none, manual, or auto reviewer)")]
+    approval: Option<Mode>,
     #[arg(
         long,
         help = "Run the interpreter under bubblewrap with this directory writable (Linux)"
@@ -377,9 +377,7 @@ pub(crate) fn parse(
                 keep_background_jobs: chat.keep_background_jobs,
                 json: chat.json,
                 jail: chat.jail.then_some(network),
-                approval: chat
-                    .approval
-                    .map(|name| Mode::parse(&name).expect("clap checked the approval name")),
+                approval: chat.approval,
                 temporary: chat.temporary,
                 resume: match (chat.resume, chat.session) {
                     (_, Some(id)) => Resume::Session(id),
@@ -389,6 +387,10 @@ pub(crate) fn parse(
             })
         }
     })
+}
+
+fn approval_mode(name: &str) -> Result<Mode, &'static str> {
+    Mode::parse(name).ok_or("expected none, manual, or auto")
 }
 
 fn nonblank(text: &str) -> Result<String, String> {

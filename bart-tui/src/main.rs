@@ -26,7 +26,7 @@ use std::{
 };
 
 use crate::{
-    agent::Settings,
+    agent::{SessionSource, Settings},
     approval::Mode,
     auth::{Credential, Store, chatgpt},
     cli::{Chat, Invocation, Login, LoginMethod, Resume},
@@ -132,7 +132,7 @@ async fn run(invocation: Invocation, temporary_root: Option<&Path>) -> Result<()
         Invocation::Login(target) => login(&config, &store, target, &mut io::stdin()).await,
         Invocation::Logout(name) => provider::logout(&config, &store, &name).await,
         Invocation::Models(name) => {
-            let client = http_client::new();
+            let client = http_client::new()?;
             if let Some(name) = name {
                 return list_models(&client, &store, &Provider::named(&name, &config)?, true).await;
             }
@@ -150,16 +150,7 @@ async fn run(invocation: Invocation, temporary_root: Option<&Path>) -> Result<()
         }
         Invocation::Mcp(command) => mcp::command(command, &config, &store).await,
         Invocation::Update => update::run().await,
-        Invocation::Chat(options) => {
-            Box::pin(chat(
-                &config,
-                store,
-                crate::http_client::new(),
-                options,
-                temporary_root,
-            ))
-            .await
-        }
+        Invocation::Chat(options) => Box::pin(chat(store, options, temporary_root)).await,
     }
 }
 
@@ -268,7 +259,7 @@ async fn login(
             }
         }),
         Auth::Chatgpt => {
-            let client = crate::http_client::new();
+            let client = http_client::new()?;
             let tokens = match method {
                 LoginMethod::Device => chatgpt::login_device(&client, |url, code| {
                     crate::terminal_text::stderr_line(format_args!(
@@ -304,13 +295,8 @@ async fn login(
     Ok(())
 }
 
-async fn chat(
-    config: &Path,
-    store: Store,
-    client: Client,
-    options: Chat,
-    temporary_root: Option<&Path>,
-) -> Result<(), String> {
+async fn chat(store: Store, options: Chat, temporary_root: Option<&Path>) -> Result<(), String> {
+    let config = store.config_dir();
     let Chat {
         provider,
         model,
@@ -356,10 +342,7 @@ async fn chat(
     let last = choice::load(&state).map_err(|error| format!("cannot load last choice: {error}"))?;
     let state = temporary_root.map_or(state, Path::to_owned);
     let sessions = Sessions::new(&state.join("sessions"), &cwd);
-    let resume_sessions = sessions.clone();
-    let resumed = tokio::task::spawn_blocking(move || resumed(&resume_sessions, resume))
-        .await
-        .map_err(|error| error.to_string())??;
+    let resumed = resumed(&sessions, resume).await?.map(Box::new);
     let previous = resumed.as_ref().map(|resumed| &resumed.previous);
     let explicit = provider.is_some() || carried.is_some();
     let provider = provider
@@ -392,25 +375,14 @@ async fn chat(
             .cloned()
     });
     let settings = chosen(provider, explicit, model, reasoning_effort, config)?;
-    let opener = agent::Opener {
-        executable: env::current_exe().map_err(|error| error.to_string())?,
-        sessions: sessions.clone(),
-        cwd: cwd.clone(),
-        client: client.clone(),
-        store: store.clone(),
-    };
+    let executable = env::current_exe().map_err(|error| error.to_string())?;
     if interactive {
         return tui::run(
             tui::Launch {
                 settings,
                 preferences,
                 resumed,
-                opener,
-                sessions,
-                client,
-                store,
-                config: config.to_path_buf(),
-                state,
+                shared: tui::Shared::new(sessions, cwd, executable, store, state),
                 temporary,
             },
             terminations,
@@ -421,7 +393,15 @@ async fn chat(
         "a headless run needs --provider and --model the first time; see bart --help".to_owned()
     })?;
     crate::terminal_text::stderr_line(format_args!("{}", settings.describe(confinement)));
-    let (session, id) = opener.open(settings, preferences, resumed).await?;
+    let opener = agent::Opener {
+        executable,
+        sessions,
+        cwd,
+        client: http_client::new()?,
+        store,
+    };
+    let source = resumed.map_or(SessionSource::New, SessionSource::Resume);
+    let (session, id) = opener.open(settings, preferences, source).await?;
     let mode = match prompt {
         Some(prompt) => headless::Mode::Prompt {
             prompt: agent::Input::with_files(prompt, attach)?,
@@ -437,14 +417,15 @@ async fn chat(
     Box::pin(headless::run(session, mode, terminations)).await
 }
 
-fn resumed(sessions: &Sessions, resume: Resume) -> Result<Option<Resumed>, String> {
-    let id = match resume {
+async fn resumed(sessions: &Sessions, resume: Resume) -> Result<Option<Resumed>, String> {
+    let requested = match resume {
         Resume::No => return Ok(None),
-        Resume::Latest => sessions
-            .latest()
-            .map_err(|error| format!("cannot list sessions: {error}"))?
-            .ok_or("no earlier session ran in this directory")?,
-        Resume::Session(id) => {
+        Resume::Latest => None,
+        Resume::Session(id) => Some(id),
+    };
+    let sessions = sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(id) = requested {
             let located = sessions.locate(&id).map_err(|error| error.to_string())?;
             let current = std::env::current_dir().map_err(|error| error.to_string())?;
             let check_directory = |cwd: &Path| {
@@ -465,11 +446,17 @@ fn resumed(sessions: &Sessions, resume: Resume) -> Result<Option<Resumed>, Strin
             check_directory(&resumed.previous.cwd)?;
             return Ok(Some(resumed));
         }
-    };
-    sessions
-        .resume(&id)
-        .map(Some)
-        .map_err(|error| format!("cannot resume session {id}: {error}"))
+        let id = sessions
+            .latest()
+            .map_err(|error| format!("cannot list sessions: {error}"))?
+            .ok_or("no earlier session ran in this directory")?;
+        sessions
+            .resume(&id)
+            .map(Some)
+            .map_err(|error| format!("cannot resume session {id}: {error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn state_dir() -> Result<PathBuf, String> {

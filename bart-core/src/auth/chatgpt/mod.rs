@@ -12,6 +12,7 @@ use super::{Error, Secret, callback};
 const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_mins(15);
 use crate::http_client::TOKEN_REQUEST_TIMEOUT;
+const AUTH_CLAIMS: &str = "https://api.openai.com/auth";
 const ISSUER: &str = "https://auth.openai.com";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CALLBACK_PORT: u16 = 1455;
@@ -225,15 +226,13 @@ async fn post_json(
 }
 
 async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>, Error> {
-    use crate::http_body::{self, Mode};
+    use crate::http_body;
     http_body::read(
         response,
         MAX_TOKEN_RESPONSE_BYTES,
-        Mode::Complete,
         time::Instant::now() + TOKEN_REQUEST_TIMEOUT,
     )
     .await
-    .complete()
     .map_err(|error| match error {
         http_body::Error::Transport(error) => Error::Transport(error),
         http_body::Error::Overflow => Error::Login("the response is too large".into()),
@@ -407,7 +406,7 @@ fn claims(jwt: &str) -> Option<Value> {
 fn account_id(claims: &Value) -> Option<String> {
     claims["chatgpt_account_id"]
         .as_str()
-        .or_else(|| claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str())
+        .or_else(|| claims[AUTH_CLAIMS]["chatgpt_account_id"].as_str())
         .or_else(|| claims["organizations"][0]["id"].as_str())
         .map(str::to_owned)
 }
@@ -420,7 +419,7 @@ enum Residency {
 }
 
 fn residency(claims: &Value) -> Residency {
-    match claims["https://api.openai.com/auth"]["chatgpt_compute_residency"]
+    match claims[AUTH_CLAIMS]["chatgpt_compute_residency"]
         .as_str()
         .or_else(|| claims["chatgpt_compute_residency"].as_str())
     {

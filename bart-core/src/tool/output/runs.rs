@@ -257,13 +257,11 @@ impl super::Storage {
             .saturating_sub(usage.saturating_sub(before))
             .saturating_sub(JOURNAL_HEADROOM);
         let result = (|| {
-            if store.is_none() {
-                *store = Some(Store::open(&path, limit)?);
-            }
-            store
-                .as_mut()
-                .expect("open run store")
-                .save(key, views, limit)
+            let store = match store.as_mut() {
+                Some(store) => store,
+                None => store.insert(Store::open(&path, limit)?),
+            };
+            store.save(key, views, limit)
         })();
         *usage = usage
             .saturating_sub(before)
@@ -381,7 +379,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let key = Key::new(1, 1).unwrap();
-        let storage = Storage::open(path).unwrap();
+        let storage = Storage::open(path, None).unwrap();
         let first = [
             Some(b"sealed".as_slice()),
             Some(b"sealed".as_slice()),
@@ -403,7 +401,7 @@ mod tests {
         snapshot(&path.join(DATABASE), &fork.path().join(DATABASE)).unwrap();
         drop(storage);
         for home in [path, fork.path()] {
-            let storage = Storage::open(home).unwrap();
+            let storage = Storage::open(home, None).unwrap();
             assert_eq!(
                 storage.read_run(key, View::Stdout, 0, 1024).unwrap(),
                 b"sealed"

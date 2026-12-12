@@ -3,12 +3,12 @@ use crate::tui::widgets::confirm::FrameStamp;
 use crate::tui::{
     text::{self, Clean},
     widgets::{
-        confirm::{Actions, Confirm, Outcome},
+        confirm::{Actions, Confirm},
         menu::{Hint, Menu, Section, row},
     },
 };
-use crossterm::event::KeyEvent;
 use std::sync::Arc;
+use termina::event::KeyEvent;
 pub(in crate::tui) struct RewindPicker {
     menu: Menu,
     pub(super) confirm: Option<(usize, Confirm)>,
@@ -51,31 +51,17 @@ impl RewindPicker {
         }
     }
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {
-        if let Some((_, confirm)) = &self.confirm {
-            return match confirm.key(key, frame) {
-                Outcome::Accept => {
-                    let (target, _) = self.confirm.take().expect("confirmation active");
-                    Choice::Rewind(target)
-                }
-                Outcome::Cancel => {
-                    self.confirm = None;
-                    Choice::Stay
-                }
-                _ => Choice::Stay,
-            };
+        if let Some(choice) = super::confirmation(&mut self.confirm, key, frame, Choice::Rewind) {
+            return choice;
         }
         match self.menu.key(key).into() {
             Choice::Back => Choice::Cancelled,
             Choice::Activate(at) => {
-                let row = self
-                    .menu
-                    .sections
-                    .iter()
-                    .flat_map(|s| &s.rows)
-                    .find(|r| r.key == at)
-                    .expect("rewind row");
+                let (Ok(target), Some(row)) = (at.parse(), self.menu.selected_row()) else {
+                    return Choice::Stay;
+                };
                 self.confirm = Some((
-                    at.parse().expect("rewind target"),
+                    target,
                     Confirm::new(
                         &Clean::new(&format!(
                             "Preview: {}\nThe selected message and all later conversation will be removed. Python state will be discarded. Background jobs will be stopped. External files and effects are not undone.",

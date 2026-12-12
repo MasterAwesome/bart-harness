@@ -4,7 +4,7 @@ use serde_json::json;
 use super::*;
 use crate::approval::Mode;
 use crate::{
-    history::{InlineMedia, Part, ToolResult},
+    history::{Assistant, Content, InlineMedia, Part, ToolResult},
     tool::test_support::TempDir,
 };
 
@@ -22,7 +22,7 @@ fn assistant(provider: &str, parts: Vec<crate::history::Part>) -> Message {
 }
 
 fn tool_result(id: &str, output: &str, jobs: Vec<u32>) -> Message {
-    Message::ToolResult(ToolResult {
+    Message::from(ToolResult {
         activities: Default::default(),
         diffs: Vec::new(),
         notes: String::new(),
@@ -80,7 +80,7 @@ fn session_in(provider: Provider, project: &std::path::Path, dir: &std::path::Pa
     session
 }
 
-async fn python(session: &Session, code: &str) -> Output {
+async fn python(session: &Session, code: &str) -> crate::tool::Output {
     let mut live = session.context.live.start("python", code, None);
     let output = tool::run(
         &call("python", "python", json!({"code":code})),
@@ -353,16 +353,14 @@ async fn reviewer_requests_are_isolated_from_session_bytes_and_compaction() {
         .unwrap();
         if mode == Mode::Auto {
             session
-                .routing
-                .preferences_mut()
-                .effective
-                .permissions
-                .approval
-                .auto(crate::choice::Choice {
+                .live_settings()
+                .prefer(&Change::Reviewer(crate::choice::Choice {
                     provider: "reviewer".into(),
                     model: "codex-auto-review".into(),
                     effort: Some("low".into()),
-                });
+                }))
+                .await
+                .unwrap();
         }
         session
             .turn("Do the task.".to_owned().into(), |event: Event<'_>| {
@@ -437,16 +435,14 @@ async fn headless_auto_tells_the_model_about_denials_and_stops_on_failed_reviews
         )
         .await;
         session
-            .routing
-            .preferences_mut()
-            .effective
-            .permissions
-            .approval
-            .auto(crate::choice::Choice {
+            .live_settings()
+            .prefer(&Change::Reviewer(crate::choice::Choice {
                 provider: "mock".into(),
                 model: "codex-auto-review".into(),
                 effort: Some("low".into()),
-            });
+            }))
+            .await
+            .unwrap();
         let result = session
             .turn("go".to_owned().into(), |_: Event<'_>| {})
             .await;
@@ -457,6 +453,28 @@ async fn headless_auto_tells_the_model_about_denials_and_stops_on_failed_reviews
         assert!(session.journal().history().iter().any(|m| matches!(m,
                 Message::ToolResult(r) if r.is_error && r.output.contains("reviewer"))));
     }
+}
+
+#[tokio::test]
+async fn live_settings_publish_only_saved_changes() {
+    let dir = TempDir::new("live-settings");
+    let session = session(dir.path());
+    let live = session.live_settings();
+    live.prefer(&Change::Approval(Mode::Manual)).await.unwrap();
+    assert!(live.prefer(&Change::Sandbox(true)).await.is_err());
+    let (approval, diffs) = tokio::join!(
+        live.prefer(&Change::Approval(Mode::None)),
+        live.prefer(&Change::Diffs(false)),
+    );
+    approval.unwrap();
+    diffs.unwrap();
+    let current = session.preferences();
+    assert_eq!(current.saved, Current::load(dir.path()).unwrap().saved);
+    assert_eq!(current.effective.permissions.approval.mode(), Mode::None);
+    assert!(!current.effective.diffs);
+    std::fs::write(dir.path().join("settings.json"), b"{").unwrap();
+    assert!(live.prefer(&Change::Approval(Mode::Manual)).await.is_err());
+    assert_eq!(session.preferences(), current);
 }
 
 #[tokio::test]
@@ -482,7 +500,7 @@ async fn manual_approval_runs_approved_cells_and_a_denial_ends_the_turn() {
     let mut session = session_on(provider, dir.path());
     session.interactive();
     let registry = session.context.mcp();
-    let (_, warning) = session
+    let warning = session
         .prefer(&Change::Approval(Mode::Manual), |_: Event<'_>| {})
         .await
         .unwrap();
@@ -837,7 +855,7 @@ async fn resuming_reports_jobs_that_died_with_the_previous_process() {
         }),
         result("c", &[]),
         result("d", &[6]),
-        Message::ToolResult(ToolResult {
+        Message::from(ToolResult {
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -974,35 +992,29 @@ async fn orphaned_calls_get_results_right_after_their_message() {
     }
 }
 #[tokio::test]
-async fn completed_results_survive_cancellation_of_a_later_cell() {
+async fn recovery_preserves_completed_interrupted_and_unstarted_calls() {
+    check_recovered_calls(true).await;
+    check_recovered_calls(false).await;
+}
+
+async fn check_recovered_calls(graceful: bool) {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("agent-batch-cancel");
+    std::fs::write(
+        dir.path().join("pixel.png"),
+        crate::history::test_support::PNG,
+    )
+    .unwrap();
     let calls = [
-        ("first", "write('done', 'yes')"),
+        ("first", "write('done', 'yes')\nread('pixel.png')"),
         (
             "second",
             "import time; write('ready', 'yes'); time.sleep(30)",
         ),
+        ("third", "write('unexpected', 'yes')"),
     ];
-    let fragments: Vec<_> = calls
-        .iter()
-        .enumerate()
-        .map(|(index, (id, code))| {
-            json!({
-                "index": index, "id": id, "type": "function", "function": {
-                    "name": "python", "arguments": json!({ "code": code }).to_string(),
-                },
-            })
-        })
-        .collect();
-    let (provider, _) = serve(dir.path(), vec![Reply {
-            status: 200, authorization: None,
-            delay: Duration::ZERO, ends: true,
-            chunks: vec![
-                json!({ "choices": [{ "index": 0, "delta": { "tool_calls": fragments } }] }),
-                json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
-            ],
-        },Reply::text("recovered")]).await;
+    let response = Reply::python_calls(calls.iter().map(|(id, code)| (*id, json!({"code": code}))));
+    let (provider, requests) = serve(dir.path(), vec![response, Reply::text("recovered")]).await;
     let sessions = crate::record::Sessions::new(&dir.path().join("records"), dir.path());
     let mut session = session_on(provider.clone(), dir.path());
     let (id, record) = sessions
@@ -1010,18 +1022,19 @@ async fn completed_results_survive_cancellation_of_a_later_cell() {
         .unwrap();
     session.journal = Journal::new(Some(record));
     {
-        let turn = session.turn("do both".to_owned().into(), |_: Event<'_>| {});
-        tokio::pin!(turn);
+        let turn = session.turn("do all three".to_owned().into(), |_: Event<'_>| {});
         tokio::select! {
-            result=&mut turn=>panic!("turn ended before cancellation: {result:?}"),
-            ()=async {tokio::time::timeout(Duration::from_secs(5),async {while !dir.path().join("ready").exists(){tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();}=>{}
+            result = turn => panic!("turn ended before cancellation: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.path().join("ready").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }) => ready.unwrap(),
         }
     }
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("done")).unwrap(),
-        "yes\n"
-    );
-    assert_eq!(session.finish().await, Default::default());
+    if graceful {
+        assert_eq!(session.finish().await, Default::default());
+    }
     drop(session);
     let resumed = sessions.resume(&id).unwrap();
     let mut session = session_on(provider, dir.path());
@@ -1037,32 +1050,47 @@ async fn completed_results_survive_cancellation_of_a_later_cell() {
         )
         .await;
     turn(&mut session, "recover").await;
-    let results = session
-        .journal()
+    assert_eq!(session.finish().await, Default::default());
+    drop(session);
+    let reopened = sessions.resume(&id).unwrap();
+    let results: Vec<_> = reopened
+        .conversation
         .history()
         .iter()
-        .filter_map(|message| {
-            if let Message::ToolResult(result) = message {
-                Some(result)
-            } else {
-                None
-            }
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some((result.call_id.as_str(), result.is_error)),
+            _ => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     assert_eq!(
-        results
-            .iter()
-            .filter(|result| result.call_id == "first" && !result.is_error)
-            .count(),
-        1
+        results,
+        [("first", false), ("second", true), ("third", true)]
     );
     assert_eq!(
-        results
-            .iter()
-            .filter(|result| result.call_id == "second" && result.is_error)
-            .count(),
-        1
+        std::fs::read_to_string(dir.path().join("done")).unwrap(),
+        "yes\n"
     );
+    assert!(!dir.path().join("unexpected").exists());
+    let sent = requests.lock().unwrap();
+    let messages = sent[1]["messages"].as_array().unwrap();
+    let replies: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(replies.len(), 3);
+    let attachment = messages
+        .iter()
+        .position(|m| {
+            m.to_string()
+                .contains(crate::history::test_support::PNG_BASE64)
+        })
+        .unwrap();
+    assert!(attachment > messages.iter().rposition(|m| m["role"] == "tool").unwrap());
+    assert_eq!(replies[0]["tool_call_id"], "first");
+    assert_eq!(replies[1]["tool_call_id"], "second");
+    assert!(replies[1]["content"].as_str().unwrap().contains("unknown"));
+    assert_eq!(replies[2]["tool_call_id"], "third");
+    assert!(replies[2]["content"].as_str().unwrap().contains("not run"));
 }
 
 #[tokio::test]
@@ -1438,6 +1466,77 @@ fn responses_reply(model: &str, item: &serde_json::Value) -> crate::provider::mo
     }
 }
 
+#[tokio::test]
+async fn an_explicit_tier_follows_the_selected_model_and_never_falls_back_silently() {
+    use crate::provider::{Custom, HttpProtocol, mock::serve_catalog};
+
+    let dir = TempDir::new("routing-service-tier");
+    let text = json!({"type":"message", "id":"msg", "role":"assistant", "status":"completed", "content":[{"type":"output_text", "text":"done"}]});
+    let (mock, requests, _, _) = serve_catalog(
+        dir.path(),
+        vec![responses_reply("a", &text), responses_reply("b", &text)],
+        json!({"data": [
+            {"id":"a","context_window":64000,"service_tiers":["flex"]},
+            {"id":"b","context_window":64000,"service_tiers":["flex"]}
+        ]}),
+    )
+    .await;
+    let provider = Provider::custom(
+        "mock",
+        &Custom {
+            protocol: HttpProtocol::Responses,
+            url: mock.endpoint().unwrap().to_string(),
+            key: false,
+        },
+    )
+    .unwrap();
+    let mut session = session_on(provider.clone(), dir.path());
+    let mut settings = Settings {
+        provider,
+        model: "a".into(),
+        reasoning_effort: None,
+    };
+    session
+        .switch(settings.clone(), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    session
+        .prefer(&Change::ServiceTier(Some("flex".into())), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    assert!(
+        session
+            .prefer(
+                &Change::ServiceTier(Some("unknown".into())),
+                |_: Event<'_>| {}
+            )
+            .await
+            .is_err()
+    );
+    assert!(!dir.path().join("settings.json").exists());
+    session
+        .live_settings()
+        .prefer(&Change::Diffs(false))
+        .await
+        .unwrap();
+    let saved = Current::load(dir.path()).unwrap().saved;
+    assert!(!saved.diffs);
+    assert_eq!(saved.service_tier, None);
+    settings.reasoning_effort = Some("high".into());
+    session
+        .switch(settings.clone(), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    turn(&mut session, "first").await;
+    settings.model = "b".into();
+    session.switch(settings, |_: Event<'_>| {}).await.unwrap();
+    turn(&mut session, "second").await;
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["service_tier"], "flex");
+    assert!(sent[1].get("service_tier").is_none());
+}
+
 async fn authenticate_codex(session: &Session) {
     let credential = serde_json::from_value(json!({"type":"chatgpt", "access":"local-test-access", "refresh":"local-test-refresh", "expires_at":i64::MAX, "account_id":"local-test-account", "residency":null, "installation_id":"5b0f3c1e-7a2d-4e8b-9c61-2f4d8a7e9b13"})).unwrap();
     session
@@ -1653,11 +1752,12 @@ async fn delivered_cell_timing_preserves_the_bounded_output_body() {
         .turn("run twice".to_owned().into(), |event: Event<'_>| {
             if let Event::ToolFinished {
                 call,
-                output,
+                text,
                 elapsed,
+                ..
             } = event
             {
-                displayed.push((call.id.clone(), output.text.clone(), elapsed));
+                displayed.push((call.id.clone(), text.to_owned(), elapsed));
             }
         })
         .await
@@ -1727,10 +1827,7 @@ async fn a_failed_record_stops_recording_once_and_the_session_carries_on() {
     assert_eq!(stopped, 1, "the user hears once that recording stopped");
     assert!(session.journal().recording_warning().is_some());
     assert_eq!(session.journal().history().len(), 4);
-    session
-        .rename(Some("named"), |_: Event<'_>| {})
-        .await
-        .unwrap();
+    session.rename("named", |_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.journal().name(), Some("named"));
     session.rewind(2, |_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.journal().history().len(), 3);
@@ -1762,7 +1859,7 @@ async fn invalid_provider_data_fails_the_turn_without_a_retry() {
 }
 
 #[tokio::test]
-async fn failing_open_does_not_leave_a_fresh_record_or_delete_a_resumed_one() {
+async fn invalid_configuration_leaves_only_the_original_session() {
     let dir = TempDir::new("open-failure");
     let opener = Opener {
         executable: crate::tool::test_support::executable(),
@@ -1777,15 +1874,21 @@ async fn failing_open_does_not_leave_a_fresh_record_or_delete_a_resumed_one() {
         reasoning_effort: None,
     };
     let (mut prior, id) = opener
-        .open(settings.clone(), Current::default(), None)
+        .clone()
+        .open(settings.clone(), Current::default(), SessionSource::New)
         .await
         .unwrap();
     assert_eq!(prior.finish().await, Default::default());
     drop(prior);
     std::fs::write(crate::mcp::path(dir.path()), "invalid config").unwrap();
-    for resumed in [None, Some(opener.sessions.resume(&id).unwrap())] {
+    for source in [
+        SessionSource::New,
+        SessionSource::Fork(id.clone()),
+        SessionSource::Resume(Box::new(opener.sessions.resume(&id).unwrap())),
+    ] {
         let error = opener
-            .open(settings.clone(), Current::default(), resumed)
+            .clone()
+            .open(settings.clone(), Current::default(), source)
             .await
             .err()
             .expect("invalid config");
@@ -1820,7 +1923,12 @@ async fn a_resumed_session_keeps_the_prompt_it_was_created_with() {
         store: Store::new(dir.path().join("auth.json")),
     };
     let (mut session, id) = opener
-        .open(settings(), known_window(provider.name()), None)
+        .clone()
+        .open(
+            settings(),
+            known_window(provider.name()),
+            SessionSource::New,
+        )
         .await
         .unwrap();
     let session_path = opener.sessions.dir(&id).join("session.jsonl");
@@ -1842,7 +1950,11 @@ async fn a_resumed_session_keeps_the_prompt_it_was_created_with() {
     std::fs::write(&agents, "Indent with spaces.").unwrap();
     let resumed = opener.sessions.resume(&id).unwrap();
     let (mut session, _) = opener
-        .open(settings(), known_window(provider.name()), Some(resumed))
+        .open(
+            settings(),
+            known_window(provider.name()),
+            SessionSource::Resume(Box::new(resumed)),
+        )
         .await
         .unwrap();
     turn(&mut session, "third").await;
@@ -2781,7 +2893,7 @@ async fn summarizing_after_a_summary_updates_the_handoff_and_archives_evidence()
                     replay: None,
                 }],
             ),
-            Message::ToolResult(ToolResult {
+            Message::from(ToolResult {
                 activities: Default::default(),
                 diffs: Vec::new(),
                 call_id: "new-call".into(),
@@ -3113,7 +3225,7 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
             crate::mcp::Registry::start(
                 &config,
                 crate::tool::test_support::place(dir.path(), Confinement::Unrestricted),
-                &crate::http_client::new(),
+                &crate::http_client::new().unwrap(),
                 &crate::auth::Store::new(dir.path().join("auth.json")),
             )
         })
@@ -3616,14 +3728,18 @@ async fn native_pauses_cross_the_proactive_threshold_and_refusals_are_retained_n
         let mut session = session_on(provider, dir.path());
         session.routing.assume(Some(model(32_000)));
         let mut published = 0;
-        session
+        let result = session
             .turn("Audit.".to_owned().into(), |event: Event<'_>| {
                 if matches!(event, Event::Responded(_)) {
                     published += 1;
                 }
             })
-            .await
-            .unwrap();
+            .await;
+        if refusal {
+            assert!(matches!(result, Err(Error::Refused)), "{result:?}");
+        } else {
+            result.unwrap();
+        }
         assert_eq!(session.journal.compactions(), 0);
         assert_eq!(requests.lock().unwrap().len(), if refusal { 1 } else { 2 });
         assert_eq!(published, if refusal { 1 } else { 2 });
@@ -3711,10 +3827,14 @@ async fn assert_in_flight_job_notification(refusal: bool) {
         responded += usize::from(matches!(event, Event::Responded(_)));
         notifications += usize::from(matches!(event, Event::Notification(_)));
     });
-    tokio::time::timeout(Duration::from_secs(10), run)
+    let result = tokio::time::timeout(Duration::from_secs(10), run)
         .await
-        .unwrap()
         .unwrap();
+    if refusal {
+        assert!(matches!(result, Err(Error::Refused)), "{result:?}");
+    } else {
+        result.unwrap();
+    }
     let captured = seen.lock().unwrap().clone();
     assert_eq!(
         (captured.len(), responded),
@@ -3723,6 +3843,7 @@ async fn assert_in_flight_job_notification(refusal: bool) {
     if refusal {
         assert_eq!(notifications, 0);
         assert!(session.context.jobs.has_notifications());
+        assert!(futures_util::FutureExt::now_or_never(session.jobs_ready()).is_none());
     } else {
         assert_eq!(notifications, 1);
         assert!(!session.context.jobs.has_notifications());
@@ -3747,6 +3868,50 @@ async fn assert_in_flight_job_notification(refusal: bool) {
 async fn turn_delivers_job_notifications_arriving_during_final_reply_unless_refused() {
     assert_in_flight_job_notification(false).await;
     assert_in_flight_job_notification(true).await;
+}
+
+#[tokio::test]
+async fn interrupt_keeps_job_output_for_the_next_explicit_input() {
+    use crate::provider::mock::{Reply, serve};
+    use futures_util::FutureExt as _;
+    let dir = TempDir::new("interrupt-job");
+    let (provider, requests) = serve(dir.path(), vec![Reply::text("handled")]).await;
+    let mut session = session_on(provider, dir.path());
+    let job = python(
+        &session,
+        "bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done; printf PAUSED_JOB'])",
+    )
+    .await;
+    assert!(!job.is_error(), "{}", job.text);
+    session.interrupt(|_: Event<'_>| {}).await;
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), session.jobs().wake_ready())
+        .await
+        .unwrap();
+    assert!(session.jobs_ready().now_or_never().is_none());
+    session.wake(|_: Event<'_>| {}).await.unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+    let mut notices = Vec::new();
+    session
+        .turn("resume".to_owned().into(), |event: Event<'_>| {
+            if let Event::Notification(note) = event {
+                notices.extend(note.terminal_job());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(
+        requests.lock().unwrap()[0]
+            .to_string()
+            .contains("PAUSED_JOB")
+    );
+    let job = python(&session, "bg_run(['sh', '-c', 'printf AWAKE'])").await;
+    assert!(!job.is_error(), "{}", job.text);
+    tokio::time::timeout(Duration::from_secs(5), session.jobs_ready())
+        .await
+        .unwrap();
+    session.finish().await;
 }
 
 #[tokio::test]
@@ -3842,10 +4007,7 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
 
     // Attach the held registry under a distinct confinement so Change::Sandbox(false)
     // transitions confinement to Unrestricted portably (without requiring bwrap).
-    let initial = Confinement::Jailed(
-        crate::confinement::Network::On,
-        crate::confinement::Escape::Withheld,
-    );
+    let initial = Confinement::Jailed(crate::confinement::Network::On);
     let context = Context::new(
         project.clone(),
         crate::tool::test_support::place(&project, initial).executable,
@@ -3872,7 +4034,7 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
         None,
     );
 
-    let (_, warning) = session
+    let warning = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
         .await
         .unwrap();
@@ -3893,7 +4055,7 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
     );
 
     drop(socket);
-    let (_, warning) = session
+    let warning = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
         .await
         .unwrap();
@@ -3917,7 +4079,7 @@ async fn failed_mcp_reconfinement_recovers_when_retrying_the_same_setting() {
     assert!(tools.contains("echo"), "{tools}");
     assert!(marker.exists());
 
-    let (_, warning) = session
+    let warning = session
         .prefer(&Change::Sandbox(false), |_: Event<'_>| {})
         .await
         .unwrap();

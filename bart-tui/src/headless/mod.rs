@@ -319,13 +319,14 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             }
             Event::ToolFinished {
                 call,
-                output,
+                result,
+                text,
                 elapsed,
             } => {
-                let lines = output.text.lines().count();
+                let lines = text.lines().count();
                 self.stderr_line(format_args!(
                     "{} {} ({:.1}s, {lines} line{})",
-                    if output.is_error() { "✗" } else { "✓" },
+                    if result.is_error { "✗" } else { "✓" },
                     call.name,
                     elapsed.as_secs_f64(),
                     if lines == 1 { "" } else { "s" }
@@ -396,7 +397,6 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             | Event::ProviderObservation(_)
             | Event::Responded(None)
             | Event::Approval(_)
-            | Event::Refused
             | Event::InputAccepted(_)
             | Event::InputRejected(_)
             | Event::Renamed(_) => {}

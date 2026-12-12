@@ -1,6 +1,7 @@
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 const MAX_BYTES: u64 = 64 * 1024;
 
@@ -152,15 +153,8 @@ impl Permissions {
         if !cfg!(target_os = "linux") {
             return Err("sandbox needs Linux".into());
         }
-        let escape = match self.approval.mode() {
-            crate::approval::Mode::None => crate::confinement::Escape::Withheld,
-            crate::approval::Mode::Manual | crate::approval::Mode::Auto => {
-                crate::confinement::Escape::Offered
-            }
-        };
         Ok(crate::confinement::Confinement::Jailed(
             self.sandbox.network,
-            escape,
         ))
     }
 }
@@ -228,13 +222,19 @@ impl Preferences {
         model: &str,
         key: crate::provider::Capability,
     ) -> Option<bool> {
-        self.models
-            .get(provider.name())?
-            .get(model)?
-            .media
-            .get(&provider.media_scope())?
-            .get(&key)
-            .copied()
+        self.media_overrides(provider, model)?.get(&key).copied()
+    }
+
+    fn media_overrides(
+        &self,
+        provider: &crate::provider::Provider,
+        model: &str,
+    ) -> Option<&BTreeMap<crate::provider::Capability, bool>> {
+        let scopes = &self.models.get(provider.name())?.get(model)?.media;
+        if scopes.is_empty() {
+            return None;
+        }
+        scopes.get(&provider.media_scope())
     }
 
     pub fn modalities(
@@ -244,11 +244,11 @@ impl Preferences {
         catalog: Option<&crate::provider::Model>,
     ) -> crate::provider::Modalities {
         let mut result = provider.detected(catalog);
-        for key in crate::provider::Capability::INPUTS {
-            if let Some(enable) = self.media_override(provider, model, key)
-                && result.get(key) != Some(false)
-            {
-                result.set(key, enable);
+        if let Some(overrides) = self.media_overrides(provider, model) {
+            for (&key, &enable) in overrides {
+                if result.get(key) != Some(false) {
+                    result.set(key, enable);
+                }
             }
         }
         result
@@ -363,6 +363,11 @@ pub enum Change {
 }
 
 impl Change {
+    #[must_use]
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Approval(_) | Self::Reviewer(_) | Self::Diffs(_))
+    }
+
     pub fn apply(&self, preferences: &mut Preferences) -> Result<(), &'static str> {
         match self {
             Self::ContextWindow {
@@ -422,6 +427,82 @@ impl Change {
             Self::Search(route) => preferences.search.clone_from(route),
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct State(watch::Sender<Arc<Current>>);
+
+impl From<Current> for State {
+    fn from(current: Current) -> Self {
+        Self(watch::channel(Arc::new(current)).0)
+    }
+}
+
+impl State {
+    pub(crate) fn snapshot(&self) -> Arc<Current> {
+        Arc::clone(&self.0.borrow())
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Current>> {
+        self.0.subscribe()
+    }
+
+    pub(crate) fn set_tier(&self, tier: Option<String>) {
+        self.0.send_if_modified(|current| {
+            if current.effective.service_tier == tier {
+                return false;
+            }
+            Arc::make_mut(current).effective.service_tier = tier;
+            true
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn modify(&self, change: impl FnOnce(&mut Current)) {
+        self.0.send_modify(|state| change(Arc::make_mut(state)));
+    }
+
+    pub(crate) async fn save<T: Send + 'static>(
+        &self,
+        config: &Path,
+        change: &Change,
+        prepare: impl FnOnce(&Preferences) -> Result<T, String> + Send + 'static,
+    ) -> Result<(T, Option<String>), String> {
+        let config = config.to_owned();
+        let lock = crate::persist::lock(&config.join("settings.json"))
+            .await
+            .map_err(|error| format!("cannot lock settings: {error}"))?;
+        let state = self.clone();
+        let change = change.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let mut next = Current {
+                saved: Preferences::load(&config)
+                    .map_err(|error| format!("cannot read settings: {error}"))?,
+                effective: state.snapshot().effective.clone(),
+            };
+            next.apply(&change)?;
+            let prepared = prepare(&next.effective)?;
+            let warning = match next.saved.save(&config) {
+                Ok(()) => None,
+                Err(crate::persist::ReplaceError::Replaced(error)) => Some(format!(
+                    "settings applied, but crash durability is uncertain: {error}"
+                )),
+                Err(crate::persist::ReplaceError::Unchanged(error)) => {
+                    return Err(format!("cannot save settings: {error}"));
+                }
+            };
+            state.0.send_modify(|published| {
+                next.effective
+                    .service_tier
+                    .clone_from(&published.effective.service_tier);
+                *published = Arc::new(next);
+            });
+            Ok((prepared, warning))
+        })
+        .await
+        .map_err(|error| format!("settings worker failed: {error}"))?
     }
 }
 

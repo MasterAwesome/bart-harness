@@ -70,22 +70,38 @@ struct Text {
 pub(super) struct Payload<'a> {
     #[serde(flatten)]
     routing: &'a Routing,
-    input: Vec<Value>,
+    input: Vec<Input<'a>>,
     #[serde(flatten)]
     rest: &'a StableOptions,
 }
 
-impl Options {
-    pub(super) fn payload(&self, input: Vec<Value>) -> Payload<'_> {
-        Payload {
-            routing: &self.routing,
-            input,
-            rest: &self.rest,
-        }
-    }
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Input<'a> {
+    Replay(&'a Value),
+    Message(Value),
+    Call {
+        arguments: &'a str,
+        call_id: &'a str,
+        name: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+    Output {
+        call_id: &'a str,
+        output: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+}
 
-    pub(super) fn input(&self, request: &Request, start: usize) -> std::io::Result<Vec<Value>> {
-        let mut items = Vec::new();
+impl Options {
+    pub(super) fn payload<'a>(
+        &'a self,
+        request: &'a Request<'_>,
+        start: usize,
+    ) -> Result<Payload<'a>, Error> {
+        let mut items = Vec::with_capacity(request.history.len().saturating_sub(start));
         let persistent = matches!(self.rest.reasoning, Some(Reasoning::Persistent { .. }));
         for (index, message) in request.history.iter().enumerate().skip(start) {
             match message {
@@ -95,19 +111,21 @@ impl Options {
                 | Message::Skill(_)
                 | Message::Notification(_) => {
                     let text = message.model_text();
-                    items.push(json!({
+                    items.push(Input::Message(json!({
                         "type": "message",
                         "role": "user",
                         "content": [{ "type": "input_text", "text": text }],
-                    }));
+                    })));
                 }
                 Message::Media(image) => {
                     let mut content = Vec::new();
                     if !image.label.is_empty() {
                         content.push(json!({ "type": "input_text", "text": image.label }));
                     }
-                    content.push(super::media::responses_part(image, request.provider)?);
-                    items.push(json!({ "type": "message", "role": "user", "content": content }));
+                    content.push(super::media::responses_part(image).map_err(Error::media_file)?);
+                    items.push(Input::Message(json!({
+                        "type": "message", "role": "user", "content": content
+                    })));
                 }
                 Message::Assistant(assistant) => {
                     let same_model = request.same_model(assistant);
@@ -119,7 +137,7 @@ impl Options {
                                     && (self.tool_input == InputMode::Custom
                                         || item["type"] != "custom_tool_call") =>
                             {
-                                items.push((**item).clone());
+                                items.push(Input::Replay(item));
                             }
                             _ => items.extend(rebuild(&part.content)),
                         }
@@ -128,15 +146,23 @@ impl Options {
                 Message::ToolResult(result) => {
                     let custom = self.tool_input == InputMode::Custom
                         && custom_output(request, index, &result.call_id);
-                    items.push(json!({
-                        "type": if custom { "custom_tool_call_output" } else { "function_call_output" },
-                        "call_id": result.call_id,
-                        "output": result.output,
-                    }));
+                    items.push(Input::Output {
+                        call_id: &result.call_id,
+                        output: &result.output,
+                        kind: if custom {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        },
+                    });
                 }
             }
         }
-        Ok(items)
+        Ok(Payload {
+            routing: &self.routing,
+            input: items,
+            rest: &self.rest,
+        })
     }
 }
 
@@ -247,28 +273,28 @@ fn tool(definition: &Definition, input: InputMode) -> Value {
     })
 }
 
-fn rebuild(content: &Content) -> Option<Value> {
+fn rebuild(content: &Content) -> Option<Input<'_>> {
     match content {
-        Content::Text(text) => {
-            Some(json!({ "type": "message", "role": "assistant", "content": text }))
-        }
+        Content::Text(text) => Some(Input::Message(json!({
+            "type": "message", "role": "assistant", "content": text
+        }))),
         Content::ToolCall(ToolCall {
             id,
             name,
             arguments,
-        }) => Some(json!({
-            "type": "function_call",
-            "call_id": id,
-            "name": name,
-            "arguments": arguments.wire(),
-        })),
+        }) => Some(Input::Call {
+            arguments: arguments.wire(),
+            call_id: id,
+            name,
+            kind: "function_call",
+        }),
         Content::Reasoning(_) | Content::Media(_) | Content::Other => None,
     }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-enum Event<P> {
+pub(super) enum Event<P> {
     #[serde(rename = "response.output_item.added")]
     Added {
         #[serde(rename = "sequence_number")]
@@ -305,49 +331,44 @@ enum Event<P> {
     #[serde(rename = "response.incomplete")]
     Incomplete { response: Value },
     #[serde(rename = "response.failed")]
-    Failed { response: FailedResponse },
+    Failed(Value),
     #[serde(rename = "error")]
-    Error {
-        error: Option<ApiError>,
-        code: Option<String>,
-        message: Option<String>,
+    Error(Value),
+    #[serde(rename = "codex.rate_limits")]
+    RateLimits {
+        #[serde(default)]
+        rate_limits: Value,
+    },
+    #[serde(rename = "response.metadata", alias = "codex.response.metadata")]
+    Metadata {
+        #[serde(default)]
+        headers: Value,
     },
     #[serde(other)]
     Ignored,
 }
 
 #[derive(Deserialize)]
-struct ItemHead {
+pub(super) struct ItemHead {
     id: String,
     #[serde(rename = "type")]
     kind: String,
 }
 
-#[derive(Deserialize)]
-struct FailedResponse {
-    error: Option<ApiError>,
-}
-
-#[derive(Deserialize)]
-struct ApiError {
-    code: Option<String>,
-    message: Option<String>,
-}
-
-impl ApiError {
-    fn failure(self) -> Error {
-        if self.code.as_deref() == Some(super::CONTEXT_LENGTH_EXCEEDED) {
-            return Error::ContextOverflow(self.message.unwrap_or_else(|| "no message".into()));
-        }
-        Error::Failed {
-            code: self.code.unwrap_or_else(|| "unknown".into()),
-            message: self.message.unwrap_or_else(|| "no message".into()),
-        }
+pub(super) fn failure(error: &Value) -> Error {
+    let code = error["code"].as_str();
+    let message = error["message"].as_str().unwrap_or("no message").to_owned();
+    if code == Some(super::CONTEXT_LENGTH_EXCEEDED) {
+        return Error::ContextOverflow(message);
+    }
+    Error::Failed {
+        code: code.unwrap_or("unknown").to_owned(),
+        message,
     }
 }
 
 #[derive(Deserialize)]
-struct Terminal<P> {
+pub(super) struct Terminal<P> {
     id: String,
     object: String,
     #[serde(rename = "created_at")]
@@ -530,7 +551,17 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         if data == "[DONE]" {
             return Ok(None);
         }
-        match serde_json::from_str::<Event<P>>(data).map_err(|error| invalid(&error))? {
+        let event = serde_json::from_str(data).map_err(|error| invalid(&error))?;
+        self.receive(event, on_delta)
+            .map(|done| done.map(|(assistant, _)| assistant))
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        event: Event<P>,
+        on_delta: &mut dyn FnMut(Delta<'_>),
+    ) -> Result<Option<(Assistant, String)>, Error> {
+        match event {
             Event::Added {
                 output_index, item, ..
             } => {
@@ -578,7 +609,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                     let terminal =
                         Terminal::deserialize(&response).map_err(|error| invalid(&error))?;
                     terminal.validate("incomplete")?;
-                    let assistant = self.finish(terminal, false, true)?;
+                    let (assistant, _) = self.finish(terminal, false, true)?;
                     return Err(Error::OutputLimit {
                         reason: reason.into(),
                         partial: Box::new(assistant),
@@ -586,23 +617,19 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                 }
                 return Err(Error::Incomplete(reason.into()));
             }
-            Event::Failed { response } => {
-                return Err(response.error.map_or_else(
-                    || Error::Failed {
-                        code: "unknown".into(),
-                        message: "no message".into(),
-                    },
-                    ApiError::failure,
+            Event::Failed(event) => return Err(failure(&event["response"]["error"])),
+            Event::Error(event) => {
+                return Err(failure(
+                    event
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .unwrap_or(&event),
                 ));
             }
-            Event::Error {
-                error,
-                code,
-                message,
-            } => {
-                return Err(error.unwrap_or(ApiError { code, message }).failure());
-            }
-            Event::SummaryPart { .. } | Event::Ignored => {}
+            Event::RateLimits { .. }
+            | Event::Metadata { .. }
+            | Event::SummaryPart { .. }
+            | Event::Ignored => {}
         }
         Ok(None)
     }
@@ -655,7 +682,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         response: Terminal<P>,
         continues: bool,
         allow_incomplete: bool,
-    ) -> Result<Assistant, Error> {
+    ) -> Result<(Assistant, String), Error> {
         if let Some((index, _, _)) = self.open.first() {
             if allow_incomplete {
                 return Err(Error::Incomplete("max_output_tokens".into()));
@@ -697,7 +724,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                     .is_some_and(|content| content.iter().any(|piece| piece["type"] == "refusal"))
             })
         });
-        Ok(Assistant {
+        let assistant = Assistant {
             protocol: crate::provider::Protocol::Responses,
             provider: self.provider.clone(),
             model: self.model.clone(),
@@ -706,7 +733,8 @@ impl<P: TerminalPolicy> ResponseStream<P> {
             continues,
             refused,
             served_model: Some(response.model).filter(|served| *served != self.model),
-        })
+        };
+        Ok((assistant, response.id))
     }
 }
 

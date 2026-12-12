@@ -18,7 +18,7 @@ use crate::history::{Notification, NotificationKind};
 
 use super::{
     Context,
-    {output::Collector, process::Process},
+    {output::CommandOutput, process::Process},
 };
 
 const MAX_OUTSTANDING: usize = 16;
@@ -66,34 +66,17 @@ impl Request {
             #[serde(default)]
             env: std::collections::BTreeMap<String, String>,
             cwd: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct EscapingWire {
-            argv: Vec<String>,
-            notify: Option<String>,
-            #[serde(default)]
-            env: std::collections::BTreeMap<String, String>,
-            cwd: Option<String>,
+            #[serde(default = "super::execution::sandbox_default")]
             sandbox: bool,
             reason: Option<String>,
         }
-        let invalid = |error: serde_json::Error| format!("invalid bg_run request: {error}");
-        let (argv, notify, outside, env, cwd) = match escape {
-            super::Escape::Withheld => {
-                let wire: Wire = serde_json::from_value(arguments).map_err(invalid)?;
-                (wire.argv, wire.notify, None, wire.env, wire.cwd)
-            }
-            super::Escape::Offered => {
-                let wire: EscapingWire = serde_json::from_value(arguments).map_err(invalid)?;
-                let outside = super::execution::outside(wire.sandbox, wire.reason)?;
-                (wire.argv, wire.notify, outside, wire.env, wire.cwd)
-            }
-        };
-        let command = super::execution::Argv::parse(argv)?
-            .with_env(env)?
-            .with_cwd(cwd)?;
-        let pattern = notify.map(|pattern| {
+        let wire: Wire = serde_json::from_value(arguments)
+            .map_err(|error| format!("invalid bg_run request: {error}"))?;
+        let outside = super::execution::outside(escape, wire.sandbox, wire.reason)?;
+        let command = super::execution::Argv::parse(wire.argv)?
+            .with_env(wire.env)?
+            .with_cwd(wire.cwd)?;
+        let pattern = wire.notify.map(|pattern| {
             if pattern.len() > super::execution::COMMAND_BYTES {
                 return Err("notify pattern must be at most 32 KiB".to_owned());
             }
@@ -216,16 +199,16 @@ impl Jobs {
         self: &Arc<Self>,
         reservation: Reservation,
         process: Process,
-        mut collector: Collector,
+        mut collector: CommandOutput,
         live: &Arc<super::Live>,
         deadline: std::time::Instant,
-    ) -> Result<u32, Box<(Reservation, Process, Collector)>> {
+    ) -> Result<u32, Box<(Reservation, Process, CommandOutput)>> {
         let state = self.state();
         if reservation.cancel.is_cancelled() || std::time::Instant::now() >= deadline {
             return Err(Box::new((reservation, process, collector)));
         }
         let id = reservation.id;
-        if collector.link(crate::tool::output::Name::Job(id)).is_err() {
+        if collector.link(id).is_err() {
             return Err(Box::new((reservation, process, collector)));
         }
         collector.line(concat!(
@@ -241,25 +224,20 @@ impl Jobs {
         mut state: MutexGuard<'_, State>,
         reservation: Reservation,
         process: Process,
-        collector: Collector,
+        collector: CommandOutput,
         live: &Arc<super::Live>,
         mut pattern: Option<Regex>,
     ) {
         let id = reservation.id;
-        let command = state
-            .running
-            .get(&id)
-            .expect("reserved job slot")
-            .command
-            .clone();
         let (send, receive) = tokio::sync::oneshot::channel();
         let job = state.running.get_mut(&id).expect("reserved job slot");
+        let command = job.command.clone();
         job.handoff = Some(send);
         job.background = true;
         let [stdout_file, stderr_file, combined_file] = process.saved_streams(&collector);
         job.capture = Some(serde_json::json!({
             "return_code": null, "outcome": null, "timed_out": false, "state": super::process::RUNNING,
-            "reference": super::output::Name::Job(id).reference(),
+            "reference": super::output::CommandName::Job(id).reference(),
             "cleanup_error": null, "retained_job": null,
             "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file, "combined_file": combined_file,
         }));
@@ -368,14 +346,9 @@ impl Jobs {
         } = request;
         let reservation = self.reserve(&command)?;
         let id = reservation.id;
-        let mut collector = Collector::open(
-            context.output_budget,
-            &context.artifacts,
-            crate::tool::output::Name::Job(id),
-        )
-        .await
-        .map_err(|error| format!("cannot create the job's output file: {error}"))?;
-        collector.start_streams().await;
+        let collector = CommandOutput::open_job(context.output_budget, &context.artifacts, id)
+            .await
+            .map_err(|error| format!("cannot create the job's output file: {error}"))?;
         let process = match Process::spawn_background(&command, context, launch).await {
             Ok(process) => process,
             Err(error) => {
@@ -411,7 +384,7 @@ impl Jobs {
                 .ok_or_else(|| format!("job[{id}] has no retained result; it may be unknown or lost during session shutdown"))?;
             let result: super::process::ProgramResult = serde_json::from_slice(&bytes)
                 .map_err(|_| format!("job[{id}] result is incomplete or invalid"))?;
-            Ok(result.payload(super::output::Name::Job(id)))
+            Ok(result.payload(super::output::CommandName::Job(id)))
         }).await.map_err(|error| format!("job result worker failed: {error}"))?
     }
 

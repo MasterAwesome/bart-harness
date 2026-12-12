@@ -1,5 +1,5 @@
 use crate::tui::text::Clean;
-use std::{borrow::Cow, fmt::Write as _, ops::Range, path::Path};
+use std::{fmt::Write as _, ops::Range, path::Path};
 
 use super::MAX_DRAFT_BYTES;
 use crate::tool::thousands;
@@ -8,7 +8,7 @@ const PREFIX: &str = "[Attached; ";
 pub(super) const FOLD_BYTES: usize = 2048;
 
 pub(super) fn folds(text: &str) -> bool {
-    text.len() >= FOLD_BYTES || text.lines().count() > 10
+    text.len() >= FOLD_BYTES || text.lines().nth(10).is_some()
 }
 
 #[derive(Clone)]
@@ -17,21 +17,18 @@ pub(super) struct Reference {
     pub(super) chars: usize,
 }
 
-pub(super) fn normalized_bytes(text: &str) -> usize {
-    text.len()
-        - text
-            .as_bytes()
-            .windows(2)
-            .filter(|pair| *pair == b"\r\n")
-            .count()
-}
+pub(super) const MAX_RAW_BYTES: usize = 2 * MAX_DRAFT_BYTES;
 
-pub(super) fn normalize(text: &str) -> Cow<'_, str> {
+pub(super) fn normalize(raw: Vec<u8>) -> Option<String> {
+    let mut text = String::from_utf8(raw)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(text)
+        text = text.replace("\r\n", "\n");
+        if text.contains('\r') {
+            text = text.replace('\r', "\n");
+        }
     }
+    (text.len() <= MAX_DRAFT_BYTES).then_some(text)
 }
 
 pub(super) fn accepts(text: &str, current: usize, limit: usize) -> bool {
@@ -57,38 +54,17 @@ impl Reference {
     }
 }
 
-pub(super) fn references(text: &str) -> Vec<(Range<usize>, Reference)> {
-    let mut found = Vec::new();
-    let mut offset = 0;
-    while let Some(start) = text[offset..].find(PREFIX) {
-        let start = offset + start;
-        offset = start + PREFIX.len();
-        if let Some((length, reference)) = parse(&text[offset..]) {
-            let mut end = offset + length;
-            if text[end..].starts_with('\n') {
-                end += 1;
-            }
-            found.push((start..end, reference));
-            offset = end;
-        }
-    }
-    found
-}
-
-fn parse(text: &str) -> Option<(usize, Reference)> {
-    let close = text.find("]]")?;
-    let (chars, id) = text[..close].split_once(" chars; paste[")?;
-    let chars = chars.replace(',', "").parse().ok()?;
-    let id = id.parse().ok()?;
-    (id > 0 && chars <= MAX_DRAFT_BYTES).then_some((close + 2, Reference { id, chars }))
-}
-
-pub(super) fn content_bytes(text: &str) -> usize {
-    text.len()
-        + references(text)
-            .iter()
-            .map(|(_, reference)| reference.chars)
-            .sum::<usize>()
+pub(super) fn references(text: &str) -> impl Iterator<Item = (Range<usize>, Reference)> {
+    text.match_indices(PREFIX).filter_map(move |(start, _)| {
+        let (chars, rest) = text[start + PREFIX.len()..].split_once(' ')?;
+        let rest = rest.strip_prefix("chars; paste[")?;
+        let (id, rest) = rest.split_at(rest.find(['[', ']'])?);
+        let tail = rest.strip_prefix("]]")?;
+        let end = text.len() - tail.len() + usize::from(tail.starts_with('\n'));
+        let id = id.parse().ok()?;
+        let chars = chars.replace(',', "").parse().ok()?;
+        (id > 0 && chars <= MAX_DRAFT_BYTES).then_some((start..end, Reference { id, chars }))
+    })
 }
 
 pub(super) type Previews = std::collections::HashMap<usize, Clean>;
@@ -120,42 +96,57 @@ pub(super) fn load_preview(dir: &Path, id: usize) -> Clean {
 }
 
 pub(super) fn preview(id: usize, content: &str) -> Clean {
-    let lines: Vec<_> = content.lines().collect();
-    let mut shown = format!("[Pasted #{id} +{} {}]", lines.len(), line_unit(lines.len()));
-    for (index, line) in lines.iter().enumerate() {
-        if lines.len() > 10 && (5..lines.len() - 5).contains(&index) {
-            if index == 5 {
-                let _ = write!(shown, "\n… {} more lines …", lines.len() - 10);
-            }
-            continue;
-        }
+    let count = line_count(content);
+    let mut shown = label(id, count);
+    let append = |shown: &mut String, line: &str| {
         shown.push('\n');
-        shown.push_str(&super::text::clip_end(&Clean::new(line), 76));
+        let cleaned;
+        let line = if crate::terminal_text::plain_lines(line) {
+            line
+        } else {
+            cleaned = Clean::new(line);
+            &cleaned
+        };
+        shown.push_str(&super::text::clip_end(line, 76));
+    };
+    for line in content.lines().take(if count > 10 { 5 } else { 10 }) {
+        append(&mut shown, line);
+    }
+    if count > 10 {
+        let _ = write!(shown, "\n… {} more lines …", count - 10);
+        let last: Vec<_> = content.lines().rev().take(5).collect();
+        for line in last.into_iter().rev() {
+            append(&mut shown, line);
+        }
     }
     Clean::new(&shown)
 }
 
-pub(super) fn display(text: &str, previews: &Previews) -> Vec<(String, bool)> {
-    let mut parts = Vec::new();
+pub(super) fn display(text: &str, previews: &Previews, mut emit: impl FnMut(&str, bool)) {
     let mut end = 0;
     for (range, reference) in references(text) {
-        parts.push((text[end..range.start].to_owned(), false));
-        let mut shown = previews
-            .get(&reference.id)
-            .cloned()
-            .unwrap_or_else(|| preview(reference.id, ""))
-            .to_string();
-        if range.end < text.len() {
-            shown.push('\n');
+        emit(&text[end..range.start], false);
+        match previews.get(&reference.id) {
+            Some(shown) => emit(shown, true),
+            None => emit(&label(reference.id, 0), true),
         }
-        parts.push((shown, true));
+        if range.end < text.len() {
+            emit("\n", true);
+        }
         end = range.end;
     }
-    parts.push((text[end..].to_owned(), false));
-    parts
+    emit(&text[end..], false);
 }
 
 pub(super) fn composer_token(id: usize, content: &str) -> String {
-    let lines = content.lines().count();
+    label(id, line_count(content))
+}
+
+fn line_count(content: &str) -> usize {
+    memchr::memchr_iter(b'\n', content.as_bytes()).count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'))
+}
+
+fn label(id: usize, lines: usize) -> String {
     format!("[Pasted #{id} +{lines} {}]", line_unit(lines))
 }

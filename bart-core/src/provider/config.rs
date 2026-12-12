@@ -14,7 +14,7 @@ const MAX_PROVIDERS_BYTES: u64 = 64 * 1024;
 impl Provider {
     pub fn named(name: &str, config_dir: &Path) -> Result<Self, String> {
         match name {
-            "chatgpt" => return Ok(Self::builtin()),
+            "chatgpt" => return Self::builtin(),
             "claude" => return Ok(Self::claude()),
             _ => {}
         }
@@ -30,7 +30,7 @@ impl Provider {
 
 pub fn all(config_dir: &Path) -> Result<Vec<Provider>, String> {
     let custom = load_custom(config_dir).map_err(|error| configuration(&error))?;
-    [Provider::builtin(), Provider::claude()]
+    [Provider::builtin()?, Provider::claude()]
         .into_iter()
         .map(Ok)
         .chain(custom.into_iter().map(|(name, raw)| {

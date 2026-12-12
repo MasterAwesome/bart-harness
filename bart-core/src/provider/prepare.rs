@@ -1,55 +1,42 @@
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::Mutex;
 
 use super::{Cache, Error, Provider, Request, Tools};
 use crate::history::{Message, ToolDefinition as Definition};
 
-static SLOTS: Semaphore = Semaphore::const_new(1);
-
-pub(super) struct Slot {
-    _permit: SemaphorePermit<'static>,
-}
-
-pub(super) async fn slot() -> Slot {
-    Slot {
-        _permit: SLOTS
-            .acquire()
-            .await
-            .expect("preparation semaphore is never closed"),
-    }
-}
-
-impl Slot {
-    /// Keep the permit in the worker so cancellation cannot release it early.
-    pub(super) async fn run<T: Send + 'static>(
-        self,
-        job: impl FnOnce() -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        tokio::task::spawn_blocking(move || {
-            let _slot = self;
-            job()
-        })
-        .await
-        .map_err(|error| Error::Failed {
-            code: "request_body_worker".into(),
-            message: format!("cannot prepare request body: {error}"),
-        })?
-    }
+pub(super) async fn run<I: Send + 'static, T: Send + 'static>(
+    snapshot: impl FnOnce() -> I,
+    encode: impl FnOnce(I) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    static WORKER: Mutex<()> = Mutex::const_new(());
+    let guard = WORKER.lock().await;
+    let input = snapshot();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        encode(input)
+    })
+    .await
+    .map_err(|error| Error::Failed {
+        code: "request_body_worker".into(),
+        message: format!("cannot prepare request body: {error}"),
+    })?
 }
 
 pub(super) async fn encode<T: Send + 'static>(
     request: &Request<'_>,
     encode: impl FnOnce(Snapshot) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let slot = slot().await;
-    let snapshot = Snapshot::new(request);
-    slot.run(move || encode(snapshot)).await
+    run(|| Snapshot::new(request), encode).await
+}
+
+pub(super) fn json_body(body: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(body).map_err(Error::encode_request)
 }
 
 pub(super) struct Snapshot {
     provider: Provider,
     model: String,
     instructions: String,
-    pub(super) history: Vec<Message>,
+    pub(super) history: std::sync::Arc<Vec<Message>>,
     tools: OwnedTools,
     modalities: super::Modalities,
     tool_input: crate::preferences::InputMode,
@@ -73,7 +60,7 @@ impl Snapshot {
             provider: request.provider.clone(),
             model: request.model.to_owned(),
             instructions: request.instructions.to_owned(),
-            history: request.history.to_vec(),
+            history: request.history.snapshot(),
             tools: match request.tools {
                 Tools::Functions(tools) => OwnedTools::Functions(tools.to_vec()),
                 Tools::Disabled(tools) => OwnedTools::Disabled(tools.to_vec()),
@@ -92,12 +79,12 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn request<'a>(&'a self, history: &'a [Message]) -> Request<'a> {
+    pub(super) fn request(&self) -> Request<'_> {
         Request {
             provider: &self.provider,
             model: &self.model,
             instructions: &self.instructions,
-            history,
+            history: super::History::Shared(&self.history),
             tools: match &self.tools {
                 OwnedTools::Functions(tools) => Tools::Functions(tools),
                 OwnedTools::Disabled(tools) => Tools::Disabled(tools),

@@ -1,4 +1,7 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use reqwest::{Client, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
@@ -97,7 +100,6 @@ pub(super) struct HttpEndpoint<'a> {
     url: &'a Url,
     protocol: HttpProtocol,
     auth: HttpAuth,
-    codex: bool,
 }
 
 impl<'a> HttpEndpoint<'a> {
@@ -114,11 +116,7 @@ impl<'a> HttpEndpoint<'a> {
     }
 
     pub(super) fn codex(self) -> bool {
-        self.codex
-    }
-
-    pub(super) fn base_url(self) -> &'a Url {
-        self.url
+        self.auth == HttpAuth::Chatgpt
     }
 
     pub(super) fn url(self, path: &str) -> Url {
@@ -155,13 +153,6 @@ pub struct Custom {
     pub protocol: HttpProtocol,
     pub url: String,
     pub key: bool,
-}
-
-fn at(url: &Url, host: &str, base: &str) -> bool {
-    url.scheme() == "https"
-        && url.host_str() == Some(host)
-        && url.port_or_known_default() == Some(443)
-        && url.path().trim_end_matches('/') == base
 }
 
 impl Provider {
@@ -216,7 +207,6 @@ impl Provider {
                 url,
                 protocol: HttpProtocol::Responses,
                 auth: HttpAuth::Chatgpt,
-                codex: true,
             }),
             Kind::Custom {
                 name,
@@ -232,7 +222,6 @@ impl Provider {
                 } else {
                     HttpAuth::None
                 },
-                codex: false,
             }),
             Kind::Claude => None,
         }
@@ -247,45 +236,32 @@ impl Provider {
 
     pub(crate) fn effective_tier<'a>(
         &self,
-        model: Option<&Model>,
-        tier: Option<&'a str>,
+        model: Option<&'a Model>,
+        tier: Option<&str>,
     ) -> Option<&'a str> {
-        tier.filter(|tier| {
-            self.service_tiers(model)
-                .iter()
-                .any(|allowed| allowed.id == *tier)
-        })
+        let tier = tier?;
+        self.service_tiers(model)
+            .iter()
+            .find(|allowed| allowed.id == tier)
+            .map(|allowed| allowed.id.as_str())
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        let Some(http) = self.http() else {
-            return Capabilities {
-                output_limit: true,
-                web_search: false,
-            };
-        };
-        let web_search = http.codex()
-            || match http.protocol() {
-                HttpProtocol::Responses => at(http.url, "api.openai.com", "/v1"),
-                HttpProtocol::Chat => false,
-                HttpProtocol::Messages => at(http.url, "api.anthropic.com", "/v1"),
-                HttpProtocol::Gemini => {
-                    at(http.url, "generativelanguage.googleapis.com", "/v1beta")
-                }
-            };
         Capabilities {
-            output_limit: !http.codex(),
-            web_search,
+            output_limit: !matches!(self.kind, Kind::Chatgpt(_)),
+            web_search: matches!(
+                self.protocol(),
+                Protocol::Responses | Protocol::Messages | Protocol::Gemini
+            ),
         }
     }
 
-    fn builtin() -> Self {
-        Self {
-            kind: Kind::Chatgpt(Box::new(
-                Url::parse("https://chatgpt.com/backend-api/codex")
-                    .expect("built-in HTTP endpoint"),
-            )),
-        }
+    fn builtin() -> Result<Self, String> {
+        let url = Url::parse("https://chatgpt.com/backend-api/codex")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            kind: Kind::Chatgpt(Box::new(url)),
+        })
     }
 
     fn claude() -> Self {
@@ -355,11 +331,37 @@ pub(crate) enum Tools<'a> {
     WebSearch,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum History<'a> {
+    Shared(&'a Arc<Vec<Message>>),
+    Slice(&'a [Message]),
+}
+
+impl History<'_> {
+    fn snapshot(self) -> Arc<Vec<Message>> {
+        match self {
+            Self::Shared(messages) => Arc::clone(messages),
+            Self::Slice(messages) => Arc::new(messages.to_vec()),
+        }
+    }
+}
+
+impl std::ops::Deref for History<'_> {
+    type Target = [Message];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(messages) => messages,
+            Self::Slice(messages) => messages,
+        }
+    }
+}
+
 pub(crate) struct Request<'a> {
     pub(crate) provider: &'a Provider,
     pub(crate) model: &'a str,
     pub(crate) instructions: &'a str,
-    pub(crate) history: &'a [Message],
+    pub(crate) history: History<'a>,
     pub(crate) tools: Tools<'a>,
     pub(crate) modalities: Modalities,
     pub(crate) tool_input: crate::preferences::InputMode,
@@ -540,7 +542,7 @@ fn validate(request: &Request<'_>, assistant: &Assistant) -> Result<(), Error> {
         if matches!(request.tools, Tools::Disabled(_)) && has_disallowed_tool(part) {
             return Err(Error::DisallowedToolCall);
         }
-        if let crate::history::Content::ToolCall(call) = &part.content {
+        if let Some(call) = part.call() {
             if call.id.is_empty() || call.name.is_empty() {
                 return Err(Error::Invalid("tool call without id or name".into()));
             }
@@ -726,7 +728,10 @@ mod tests {
             assert_eq!(custom.protocol, expected);
             let provider = Provider::custom("custom", &custom).unwrap();
             assert_eq!(provider.protocol(), Protocol::from(expected));
-            assert!(provider.http().is_some());
+            assert_eq!(
+                provider.capabilities().web_search,
+                expected != HttpProtocol::Chat
+            );
         }
 
         assert!(
@@ -741,18 +746,6 @@ mod tests {
         assert_eq!(claude.protocol(), Protocol::Claude);
         assert!(claude.http().is_none());
 
-        let anthropic = Provider::custom(
-            "anthropic",
-            &Custom {
-                protocol: HttpProtocol::Messages,
-                url: "https://api.anthropic.com/v1".into(),
-                key: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(anthropic.protocol(), Protocol::Messages);
-        assert_eq!(anthropic.http().unwrap().protocol(), HttpProtocol::Messages);
-        assert!(anthropic.capabilities().web_search);
         assert!(!claude.capabilities().web_search);
 
         for (wire, expected) in [

@@ -204,13 +204,13 @@ impl Provider {
     }
 }
 
-pub(super) fn project<'a>(request: &'a super::Request) -> Cow<'a, [Message]> {
-    let mut history = Cow::Borrowed(request.history);
-    let route = request.provider.media_route(request.model);
+pub(super) fn project(request: &super::Request) -> std::sync::Arc<Vec<Message>> {
+    let mut history = Cow::Borrowed(&request.history[..]);
+    let route = std::cell::LazyCell::new(|| request.provider.media_route(request.model));
     for (index, message) in request.history.iter().enumerate() {
         match message {
             Message::Media(file)
-                if file.route.is_some_and(|origin| origin != route)
+                if file.route.is_some_and(|origin| origin != *route)
                     || request.modalities.require_input(&file.media_type).is_err() =>
             {
                 history.to_mut()[index] = Message::Instruction(
@@ -244,7 +244,10 @@ pub(super) fn project<'a>(request: &'a super::Request) -> Cow<'a, [Message]> {
             _ => {}
         }
     }
-    ordered(history, true)
+    match ordered(history, true) {
+        Cow::Borrowed(_) => request.history.snapshot(),
+        Cow::Owned(messages) => std::sync::Arc::new(messages),
+    }
 }
 
 pub(super) fn ordered(history: Cow<'_, [Message]>, labels: bool) -> Cow<'_, [Message]> {
@@ -313,19 +316,11 @@ pub(super) fn chat_part(file: &Media) -> std::io::Result<Value> {
     })
 }
 
-pub(super) fn responses_part(file: &Media, provider: &Provider) -> std::io::Result<Value> {
+pub(super) fn responses_part(file: &Media) -> std::io::Result<Value> {
     Ok(match Capability::input(&file.media_type) {
         Capability::Image => json!({"type":"input_image","image_url":file.url()?}),
-        Capability::Audio if provider.openrouter() => chat_part(file)?,
         Capability::Audio => json!({"type":"input_audio","audio_url":file.url()?}),
         Capability::Video => json!({"type":"input_video","video_url":file.url()?}),
         _ => json!({"type":"input_file","filename":filename(file)?,"file_data":file.url()?}),
     })
-}
-
-impl Provider {
-    pub(super) fn openrouter(&self) -> bool {
-        self.endpoint()
-            .is_some_and(|url| super::at(url, "openrouter.ai", "/api/v1"))
-    }
 }

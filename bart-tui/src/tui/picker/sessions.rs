@@ -5,14 +5,14 @@ use crate::{
     tui::{
         text::Clean,
         widgets::{
-            confirm::{Actions, Confirm, Outcome},
+            confirm::{Actions, Confirm},
             menu::{Hint, Menu, Section, row},
         },
     },
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use std::time::{Duration, SystemTime};
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 
 pub(in crate::tui) struct SessionPicker {
     purpose: Purpose,
@@ -134,18 +134,8 @@ impl SessionPicker {
         }
     }
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {
-        if let Some((_, confirm)) = &self.confirm {
-            return match confirm.key(key, frame) {
-                Outcome::Accept => {
-                    let (target, _) = self.confirm.take().expect("confirmation active");
-                    Choice::Delete(target)
-                }
-                Outcome::Cancel => {
-                    self.confirm = None;
-                    Choice::Stay
-                }
-                _ => Choice::Stay,
-            };
+        if let Some(choice) = super::confirmation(&mut self.confirm, key, frame, Choice::Delete) {
+            return choice;
         }
         if key.code == KeyCode::Tab {
             self.all = !self.all;
@@ -153,22 +143,21 @@ impl SessionPicker {
             self.refresh();
             return Choice::Stay;
         }
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('o') && key.modifiers.contains(Modifiers::CONTROL) {
+            let selected = self.menu.selected_key();
             return self
                 .sessions
                 .iter()
-                .find(|s| Some(s.id.as_str()) == self.menu.selected_key())
+                .find(|s| Some(s.id.as_str()) == selected)
                 .and_then(|s| s.description.as_ref().err())
                 .map_or(Choice::Stay, |e| Choice::Details(e.clone()));
         }
         match self.menu.key(key).into() {
             Choice::Back => Choice::Cancelled,
             Choice::Activate(id) => {
-                let session = self
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .expect("menu session");
+                let Some(session) = self.sessions.iter().find(|s| s.id == id) else {
+                    return Choice::Stay;
+                };
                 let current = Some(&id) == self.current.as_ref();
                 if session.in_use && !current {
                     return Choice::Stay;
@@ -242,7 +231,7 @@ mod tests {
             summary("locked", true, true),
             summary("away", false, false),
         ];
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let key = |code| KeyEvent::new(code, Modifiers::NONE);
         let mut resume = SessionPicker::new(Purpose::Resume, list.clone(), Some("active".into()));
         resume.paste("active").unwrap();
         assert_eq!(resume.menu().selected_key(), None);
@@ -251,7 +240,7 @@ mod tests {
         assert_eq!(delete.menu().selected_key(), Some("locked"));
         delete.key(key(KeyCode::Enter), None);
         assert!(delete.confirm.is_none());
-        delete.key(key(KeyCode::Esc), None);
+        delete.key(key(KeyCode::Escape), None);
         delete.paste("away").unwrap();
         assert_eq!(delete.menu().selected_key(), None);
         delete.key(key(KeyCode::Tab), None);

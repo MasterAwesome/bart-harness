@@ -176,7 +176,7 @@ pub enum Message {
     Instruction(Arc<str>),
     Skill(Skill),
     Assistant(Assistant),
-    ToolResult(ToolResult),
+    ToolResult(Arc<ToolResult>),
     Notification(Notification),
     Media(Media),
 }
@@ -344,6 +344,25 @@ pub struct Part {
     pub replay: Option<Arc<Value>>,
 }
 
+impl Part {
+    pub(crate) fn call(&self) -> Option<&ToolCall> {
+        match &self.content {
+            Content::ToolCall(call) => Some(call),
+            _ => None,
+        }
+    }
+}
+
+impl Assistant {
+    pub(crate) fn calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.parts.iter().filter_map(Part::call)
+    }
+
+    pub(crate) fn has_multiple_calls(&self) -> bool {
+        self.calls().nth(1).is_some()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Content {
@@ -456,6 +475,29 @@ pub struct ToolResult {
     pub cell: Option<u64>,
 }
 
+impl From<ToolResult> for Message {
+    fn from(result: ToolResult) -> Self {
+        Self::ToolResult(Arc::new(result))
+    }
+}
+
+impl ToolResult {
+    pub(crate) fn failed(call: &ToolCall, output: Arc<str>) -> Self {
+        Self {
+            call_id: call.id.clone(),
+            output,
+            is_error: true,
+            diffs: Vec::new(),
+            activities: Activities::default(),
+            notes: String::new(),
+            jobs: Vec::new(),
+            waited_jobs: Vec::new(),
+            saved: None,
+            cell: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedArtifact {
     pub path: std::path::PathBuf,
@@ -517,11 +559,8 @@ pub fn call_ids(history: &[Message]) -> std::collections::HashSet<&str> {
             Message::Assistant(assistant) => Some(assistant),
             _ => None,
         })
-        .flat_map(|assistant| &assistant.parts)
-        .filter_map(|part| match &part.content {
-            Content::ToolCall(call) => Some(call.id.as_str()),
-            _ => None,
-        })
+        .flat_map(Assistant::calls)
+        .map(|call| call.id.as_str())
         .collect()
 }
 

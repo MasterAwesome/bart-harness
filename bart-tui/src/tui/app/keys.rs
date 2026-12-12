@@ -81,29 +81,45 @@ pub(super) fn parse_slash(text: &str) -> Option<(Slash, Option<String>)> {
 
 impl App {
     pub(super) fn input(&mut self, event: Event) {
-        if self.active_task(Kind::Open) && matches!(event, Event::Key(_) | Event::Paste(_)) {
-            if let Event::Key(key) = event
-                && (key.kind != KeyEventKind::Press || self.global_key(key))
-            {
+        if self.opening() && matches!(event, Event::Key(_) | Event::Paste(_)) {
+            if !self.starting() {
+                if let Event::Key(key) = event
+                    && (key.kind != KeyEventKind::Press || self.global_key(key))
+                {
+                    return;
+                }
+                self.set_status(
+                    StatusKind::Info,
+                    "wait for the session to open before typing",
+                );
                 return;
             }
-            self.set_status(
-                StatusKind::Info,
-                "wait for the session to open before typing",
-            );
-            return;
+            if matches!(event, Event::Key(key) if key.kind != KeyEventKind::Press) {
+                return;
+            }
+            self.work.on_open = None;
+            if let Event::Key(key) = event
+                && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+                && key.modifiers.is_empty()
+                && self.drafts.composer.text() != "/quit"
+                && self.surface.is_none()
+                && !self.scrollback.search().in_mode()
+            {
+                self.work.on_open = Some(key);
+                return;
+            }
         }
         match event {
             Event::Key(mut key) if key.kind == KeyEventKind::Press => {
-                if key.code == KeyCode::Char('[') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    key.code = KeyCode::Esc;
-                    key.modifiers = KeyModifiers::NONE;
+                if key.code == KeyCode::Char('[') && key.modifiers.contains(Modifiers::CONTROL) {
+                    key.code = KeyCode::Escape;
+                    key.modifiers = Modifiers::NONE;
                 }
                 if self.global_key(key) {
                     return;
                 }
                 if self.surface.is_none() {
-                    if key.code == KeyCode::End && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    if key.code == KeyCode::End && key.modifiers.contains(Modifiers::CONTROL) {
                         self.scrollback.follow();
                         return;
                     }
@@ -112,7 +128,8 @@ impl App {
                         return;
                     }
                 }
-                if key.code == KeyCode::Esc
+                if key.code == KeyCode::Escape
+                    && self.surface.is_none()
                     && self
                         .turn
                         .as_ref()
@@ -122,12 +139,10 @@ impl App {
                     self.interrupt(false);
                     return;
                 }
-                if let Some(Surface::Viewer(viewer, _)) = &mut self.surface {
-                    let live = &self.session.as_ref().expect("viewer session").live;
+                if let Some(Surface::Viewer { viewer, live, .. }) = &mut self.surface {
                     match viewer.key(key, self.transcript.details(), live, &mut self.status) {
                         Some(ViewerAction::Close) => {
                             self.close_details();
-                            self.effects.push(Effect::Clear);
                         }
                         Some(ViewerAction::Copy { text, what }) => {
                             self.copy_text(text, what.into());
@@ -136,7 +151,7 @@ impl App {
                     }
                     return;
                 }
-                if key.code == KeyCode::Esc && self.surface.is_none() {
+                if key.code == KeyCode::Escape && self.surface.is_none() {
                     self.cancel_picker_tasks();
                 }
                 if self.surface.is_none() {
@@ -157,7 +172,7 @@ impl App {
                 self.sync_file_completions();
             }
             Event::Paste(text) => {
-                if let Some(Surface::Viewer(viewer, _)) = &mut self.surface {
+                if let Some(Surface::Viewer { viewer, .. }) = &mut self.surface {
                     if let Err(reason) = viewer.paste(&text) {
                         self.set_status(StatusKind::Info, reason);
                     }
@@ -174,8 +189,7 @@ impl App {
                 }
             }
             Event::Mouse(mouse) => self.mouse(mouse),
-            Event::FocusGained => self.effects.push(Effect::Clear),
-            Event::Resize(..) => self.resize_pending(),
+            Event::FocusIn => self.refresh_screen(),
             _ => {}
         }
     }
@@ -190,11 +204,10 @@ impl App {
     }
 
     fn global_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if !key.modifiers.contains(Modifiers::CONTROL) {
             return false;
         }
-        if matches!(key.code, KeyCode::Char('c' | 'C'))
-            && key.modifiers.contains(KeyModifiers::SHIFT)
+        if matches!(key.code, KeyCode::Char('c' | 'C')) && key.modifiers.contains(Modifiers::SHIFT)
         {
             return true;
         }
@@ -230,9 +243,8 @@ impl App {
                 self.set_status(StatusKind::Info, "press ctrl+c again to quit");
             }
             KeyCode::Char('o') => {
-                if matches!(self.surface, Some(Surface::Viewer(..))) {
+                if matches!(self.surface, Some(Surface::Viewer { .. })) {
                     self.close_details();
-                    self.effects.push(Effect::Clear);
                 } else if self.surface.is_none() {
                     self.open_details(None);
                 } else {
@@ -248,6 +260,31 @@ impl App {
         if let Some(Surface::Approval(answer)) = &mut self.surface
             && answer.answer.pending()
         {
+            if let Some(command) = &mut answer.command {
+                match key.code {
+                    KeyCode::Escape => answer.command = None,
+                    KeyCode::Backspace => {
+                        command.pop();
+                        if command.is_empty() {
+                            answer.command = None;
+                        }
+                    }
+                    KeyCode::Char(c)
+                        if !c.is_control() && command.len() <= SETTINGS_COMMAND.len() =>
+                    {
+                        command.push(c);
+                    }
+                    KeyCode::Enter | KeyCode::Tab if command == SETTINGS_COMMAND => {
+                        self.command(Slash::Settings, None);
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            if key.modifiers.is_empty() && key.code == KeyCode::Char('/') {
+                answer.command = Some("/".into());
+                return true;
+            }
             match answer.confirm.key(key, frame) {
                 outcome @ (ConfirmOutcome::Accept | ConfirmOutcome::Cancel) => {
                     let allow = matches!(outcome, ConfirmOutcome::Accept);
@@ -267,16 +304,15 @@ impl App {
                 }
                 ConfirmOutcome::Stay => {}
             }
-            return key.code != KeyCode::Char('c')
-                || !key.modifiers.contains(KeyModifiers::CONTROL);
+            return key.code != KeyCode::Char('c') || !key.modifiers.contains(Modifiers::CONTROL);
         }
 
         false
     }
 
     fn picker_or_command_key(&mut self, key: KeyEvent, frame: Option<view::FrameStamp>) -> bool {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let control = key.modifiers.contains(Modifiers::CONTROL);
+        let alt = key.modifiers.contains(Modifiers::ALT);
         if let Some(Surface::Picker(picker)) = &mut self.surface
             && !(control && key.code == KeyCode::Char('c'))
         {
@@ -340,7 +376,7 @@ impl App {
                     return true;
                 }
                 KeyCode::Enter | KeyCode::Tab
-                    if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+                    if !alt && !key.modifiers.contains(Modifiers::SHIFT) =>
                 {
                     let command = match menu[self.drafts.menu.min(menu.len() - 1)] {
                         Suggestion::Command((command, name, _)) => {
@@ -359,10 +395,7 @@ impl App {
                         }
                     };
                     self.cancel_task(Kind::Image);
-                    self.drafts.composer.clear();
-                    self.drafts.media.clear();
-                    self.drafts.browsing = None;
-                    self.drafts.menu = 0;
+                    self.drafts.clear_command();
                     self.command(command, None);
                     return true;
                 }
@@ -373,19 +406,17 @@ impl App {
             && self.slash_query().is_some()
             && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
             && !alt
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && !key.modifiers.contains(Modifiers::SHIFT)
         {
             return true;
         }
         if key.code == KeyCode::Enter
             && !alt
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && !key.modifiers.contains(Modifiers::SHIFT)
             && let Some((command, argument)) = parse_slash(self.drafts.composer.text())
         {
             self.cancel_task(Kind::Image);
-            self.drafts.composer.clear();
-            self.drafts.media.clear();
-            self.drafts.browsing = None;
+            self.drafts.clear_command();
             self.command(command, argument);
             return true;
         }
@@ -401,7 +432,7 @@ impl App {
                     return true;
                 }
                 KeyCode::Enter | KeyCode::Tab
-                    if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+                    if !alt && !key.modifiers.contains(Modifiers::SHIFT) =>
                 {
                     let path = found[self.drafts.menu.min(found.len() - 1)].path.clone();
                     if !self.drafts.composer.complete_mention(&path) {
@@ -413,7 +444,7 @@ impl App {
                     self.drafts.menu = 0;
                     return true;
                 }
-                KeyCode::Esc => {
+                KeyCode::Escape => {
                     self.drafts.mention_closed = true;
                     return true;
                 }
@@ -424,13 +455,16 @@ impl App {
     }
 
     fn composer_key(&mut self, key: KeyEvent) {
-        let frame = self.review_stamp();
+        let frame = self
+            .confirmation_active()
+            .then(|| self.review_stamp())
+            .flatten();
         self.clear_picker_feedback();
         if self.review_key(key, frame) {
             return;
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let control = key.modifiers.contains(Modifiers::CONTROL);
+        let alt = key.modifiers.contains(Modifiers::ALT);
         if key.code == KeyCode::Up
             && alt
             && !matches!(self.surface, Some(Surface::Picker(_)))
@@ -447,9 +481,9 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Esc if self.turn.is_some() => self.interrupt(true),
-            KeyCode::Esc => self.cancel_task(Kind::Catalog),
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Escape if self.turn.is_some() => self.interrupt(true),
+            KeyCode::Escape => self.cancel_task(Kind::Catalog),
+            KeyCode::Enter if alt || key.modifiers.contains(Modifiers::SHIFT) => {
                 self.insert("\n");
             }
             KeyCode::Char('j') if control => self.insert("\n"),
@@ -480,7 +514,7 @@ impl App {
                 self.prepare_or_commit(Delivery::Queue)
             }
             KeyCode::Up
-                if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::ALT)
+                if (key.modifiers.is_empty() || key.modifiers == Modifiers::ALT)
                     && self.drafts.composer.is_empty()
                     && self.drafts.has_pending() =>
             {
@@ -519,11 +553,11 @@ impl App {
         }
     }
 
-    fn mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+    fn mouse(&mut self, mouse: termina::event::MouseEvent) {
         match Event::Mouse(mouse) {
-            Event::Mouse(mouse) if matches!(self.surface, Some(Surface::Viewer(..))) => {
+            Event::Mouse(mouse) if matches!(self.surface, Some(Surface::Viewer { .. })) => {
                 let stamp = self.review_stamp();
-                let Some(Surface::Viewer(viewer, _)) = &mut self.surface else {
+                let Some(Surface::Viewer { viewer, .. }) = &mut self.surface else {
                     return;
                 };
                 if let Some(text) = viewer.mouse(mouse, stamp) {
@@ -531,7 +565,7 @@ impl App {
                 }
             }
             Event::Mouse(mouse) if self.surface.is_none() => {
-                use crossterm::event::{MouseButton, MouseEventKind};
+                use termina::event::{MouseButton, MouseEventKind};
                 let painted = self.geometry.resized_at.is_none() && self.conversation_painted();
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -597,7 +631,7 @@ impl App {
     }
 
     fn command(&mut self, command: Slash, argument: Option<String>) {
-        if self.active_task(Kind::Open) && command != Slash::Quit {
+        if self.opening() && command != Slash::Quit {
             self.set_status(StatusKind::Info, "session opening is still running");
             return;
         }
@@ -627,23 +661,28 @@ impl App {
                 }
             }
             Slash::Copy => self.copy_answer(argument.as_deref()),
-            _ if self.turn.is_some() => {
-                self.set_status(StatusKind::Info, "finish or interrupt the turn first")
-            }
-            Slash::Rename => match argument {
-                Some(name) => {
-                    self.send_command(Command::Rename(name));
-                    self.turn = Some(Turn::new());
-                }
-                None => self.set_status(StatusKind::Info, "type a name after /rename"),
-            },
             Slash::Settings => {
+                if let Some(Surface::Approval(approval)) = &self.surface
+                    && let Some(turn) = &mut self.turn
+                {
+                    turn.waiting = Some(approval.answer.clone());
+                }
                 self.set_picker(Some(Picker::settings(
                     self.info.preferences.effective.clone(),
                     self.info.mcp_retry.clone(),
+                    self.turn.is_some(),
                 )));
-                self.load_context();
+                if self.needs_context() {
+                    self.load_context();
+                }
             }
+            _ if self.turn.is_some() => {
+                self.set_status(StatusKind::Info, "finish or interrupt the turn first");
+            }
+            Slash::Rename => match argument {
+                Some(name) => self.send_command(Command::Rename(name)),
+                None => self.set_status(StatusKind::Info, "type a name after /rename"),
+            },
             Slash::Compact => {
                 self.send_command(Command::Compact);
                 self.turn = Some(Turn::new());

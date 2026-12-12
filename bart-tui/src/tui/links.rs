@@ -269,6 +269,15 @@ fn trim_token(mut token: &str) -> &str {
     }
 }
 
+pub(super) fn may_span_space(before: &str) -> bool {
+    let start = before.ceil_char_boundary(before.len().saturating_sub(MAX_URL + 1));
+    enabled() && before[start..].contains(['\'', '"', '`'])
+}
+
+pub(super) fn may_contain_link(text: &str) -> bool {
+    enabled() && (text.contains('/') || text.contains('.'))
+}
+
 pub(super) fn annotated(spans: &[Span<'_>]) -> Option<Vec<Span<'static>>> {
     if !enabled()
         || !spans
@@ -393,6 +402,9 @@ pub(super) fn paint(buf: &mut Buffer) {
         return;
     }
     let targets = TARGETS.lock().expect(crate::NOT_POISONED);
+    if targets.urls.is_empty() {
+        return;
+    }
     for cell in &mut buf.content {
         let Color::Rgb(MARKER_TAG, hi, lo) = cell.underline_color else {
             continue;
@@ -508,8 +520,8 @@ mod tests {
         assert_eq!(trim_token("https://example.com)]"), "https://example.com");
         assert_eq!(trim_token("https://example.com.)"), "https://example.com");
         assert_eq!(
-            trim_token("https://en.wikipedia.org/wiki/Foo_(bar))"),
-            "https://en.wikipedia.org/wiki/Foo_(bar)"
+            trim_token("https://fixture.invalid/term/Foo_(bar))"),
+            "https://fixture.invalid/term/Foo_(bar)"
         );
         assert_eq!(trim_token("https://example.com},"), "https://example.com");
     }

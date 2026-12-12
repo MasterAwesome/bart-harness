@@ -15,7 +15,7 @@ use crate::{
     history::{JobOutcome, SavedArtifact},
 };
 
-use super::output::{CaptureFailure, Collector, SavedStream};
+use super::output::{CaptureFailure, CommandOutput, SavedStream};
 
 use super::{Confinement, Context, Run, live::Progress};
 
@@ -137,7 +137,7 @@ impl Process {
         })
     }
 
-    pub(super) fn saved_streams(&self, collector: &Collector) -> [SavedStream; 3] {
+    pub(super) fn saved_streams(&self, collector: &CommandOutput) -> [SavedStream; 3] {
         collector.saved_streams(self.ended)
     }
 
@@ -151,7 +151,7 @@ impl Process {
     pub(super) async fn finish_watched(
         self,
         handoff: tokio::sync::oneshot::Receiver<super::jobs::Handoff>,
-        collector: Collector,
+        collector: CommandOutput,
         live: &mut Run,
         observe: impl FnMut(&str),
         on_exit: impl FnMut(JobOutcome),
@@ -181,13 +181,7 @@ impl Process {
             Collected::Adopt(_) => unreachable!("background collections never adopt"),
         };
         text.truncate(text.trim_end_matches('\n').len());
-        let result = ProgramResult::new(
-            outcome,
-            saved,
-            *streams.expect("background streams started"),
-            observation,
-            None,
-        );
+        let result = ProgramResult::new(outcome, saved, *streams, observation, None);
         live.result(&bart!(Job, "{}", completion.state(&result)));
         if !completion.cancelled {
             live.finish(if outcome == JobOutcome::Exit(0) {
@@ -201,12 +195,11 @@ impl Process {
 
     pub(super) async fn finish_result(
         self,
-        mut collector: Collector,
+        collector: CommandOutput,
         live: &Progress,
         timeout: Duration,
     ) -> ProgramResult {
         let deadline = self.started + timeout;
-        collector.start_streams().await;
         let mut result = self
             .collect(
                 collector,
@@ -228,13 +221,7 @@ impl Process {
                     packed,
                     ..
                 } => {
-                    break (
-                        outcome,
-                        saved,
-                        *streams.expect("foreground streams started"),
-                        observation,
-                        packed,
-                    );
+                    break (outcome, saved, *streams, observation, packed);
                 }
                 Collected::Adopt(adoption) => {
                     let (mut process, mut collector, outcome) = *adoption;
@@ -278,7 +265,7 @@ impl Process {
 
     async fn collect(
         mut self,
-        mut collector: Collector,
+        mut collector: CommandOutput,
         live: &Progress,
         mode: Collection,
         mut observe: impl FnMut(&str),
@@ -537,7 +524,7 @@ impl Process {
             outcome,
             completion,
             observation,
-            streams: streams.map(Box::new),
+            streams: Box::new(streams),
             packed,
         }
     }
@@ -587,7 +574,7 @@ impl ProgramResult {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    pub(super) fn payload(self, name: super::output::Name) -> serde_json::Value {
+    pub(super) fn payload(self, name: super::output::CommandName) -> serde_json::Value {
         let state = self.state();
         let mut value = serde_json::json!(self);
         value["state"] = state.into();
@@ -638,14 +625,14 @@ enum Collected {
         outcome: JobOutcome,
         completion: Completion,
         observation: Observation,
-        streams: Option<Box<[SavedStream; 3]>>,
+        streams: Box<[SavedStream; 3]>,
         packed: Option<usize>,
     },
-    Adopt(Box<(Process, Collector, JobOutcome)>),
+    Adopt(Box<(Process, CommandOutput, JobOutcome)>),
 }
 
 async fn flush_with_cancel(
-    collector: &mut Collector,
+    collector: &mut CommandOutput,
     deadline: time::Instant,
     cancel: &tokio_util::sync::CancellationToken,
     cancelled: &mut bool,

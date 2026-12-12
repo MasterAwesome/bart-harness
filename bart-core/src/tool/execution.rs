@@ -11,6 +11,10 @@ pub(super) const MAX_SECONDS: f64 = 600.0;
 
 const MAX_REASON_BYTES: usize = 4096;
 
+pub(super) fn sandbox_default() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
@@ -19,16 +23,7 @@ struct Wire {
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
     cwd: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EscapingWire {
-    argv: Vec<String>,
-    timeout: f64,
-    #[serde(default)]
-    env: std::collections::BTreeMap<String, String>,
-    cwd: Option<String>,
+    #[serde(default = "sandbox_default")]
     sandbox: bool,
     reason: Option<String>,
 }
@@ -50,20 +45,13 @@ pub(super) fn parse_timeout(timeout: f64) -> Result<Duration, String> {
 
 impl Request {
     pub(super) fn parse(arguments: Value, escape: Escape) -> Result<Self, String> {
-        let invalid = |e: serde_json::Error| format!("invalid run request: {e}");
-        let (command, timeout, outside, env, cwd) = match escape {
-            Escape::Withheld => {
-                let wire: Wire = serde_json::from_value(arguments).map_err(invalid)?;
-                (wire.argv, wire.timeout, None, wire.env, wire.cwd)
-            }
-            Escape::Offered => {
-                let wire: EscapingWire = serde_json::from_value(arguments).map_err(invalid)?;
-                let outside = outside(wire.sandbox, wire.reason)?;
-                (wire.argv, wire.timeout, outside, wire.env, wire.cwd)
-            }
-        };
-        let command = Argv::parse(command)?.with_env(env)?.with_cwd(cwd)?;
-        let timeout = parse_timeout(timeout)?;
+        let wire: Wire =
+            serde_json::from_value(arguments).map_err(|e| format!("invalid run request: {e}"))?;
+        let outside = outside(escape, wire.sandbox, wire.reason)?;
+        let command = Argv::parse(wire.argv)?
+            .with_env(wire.env)?
+            .with_cwd(wire.cwd)?;
+        let timeout = parse_timeout(wire.timeout)?;
         Ok(Self {
             command,
             timeout,
@@ -163,9 +151,16 @@ impl Argv {
     }
 }
 
-pub(super) fn outside(sandbox: bool, reason: Option<String>) -> Result<Option<String>, String> {
+pub(super) fn outside(
+    escape: Escape,
+    sandbox: bool,
+    reason: Option<String>,
+) -> Result<Option<String>, String> {
     match (sandbox, reason) {
         (true, None) => Ok(None),
+        (false, _) if escape == Escape::Withheld => {
+            Err("sandbox=False requires a sandbox with approval enabled".into())
+        }
         (true, Some(_)) => Err("reason goes with sandbox=False".into()),
         (false, Some(reason)) if !reason.trim().is_empty() && reason.len() <= MAX_REASON_BYTES => {
             Ok(Some(reason))

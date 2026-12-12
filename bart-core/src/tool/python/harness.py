@@ -810,8 +810,6 @@ def bg_run_escaping(argv, *, notify=None, cwd=None, env=None, sandbox=True, reas
 
 run_escaping.__name__ = run_escaping.__qualname__ = "run"
 bg_run_escaping.__name__ = bg_run_escaping.__qualname__ = "bg_run"
-if _CONFIG["escape"]:
-    run, bg_run = run_escaping, bg_run_escaping
 
 
 def web_search(*queries):
@@ -1851,7 +1849,7 @@ def _view_callable(function):
 
 def _is_auto_display(function):
     mcp = bart_builtins["mcp"]
-    if function in (read, run) or function is mcp:
+    if function in (read, run, run_escaping) or function is mcp:
         return True
     if (web_search := helpers.get("web_search")) is not None and function is web_search:
         return True
@@ -2077,6 +2075,7 @@ def execute_cell(code, diffs, cell_number):
 while line := _read_line():
     try:
         request = json.loads(line)["run"]
+        helpers["run"], helpers["bg_run"] = (run_escaping, bg_run_escaping) if request["escape"] else (run, bg_run)
         for helper in (web_search,):
             name = helper.__name__
             if request[name]:

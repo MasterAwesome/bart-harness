@@ -1,7 +1,7 @@
 use std::{sync::LazyLock, time::Duration};
 
 use hyper_util::client::proxy::matcher::Matcher;
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
 
 mod chatgpt_cookies;
 pub(crate) use chatgpt_cookies::{
@@ -11,17 +11,12 @@ pub(crate) use chatgpt_cookies::{
 
 pub const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub fn new() -> Client {
-    builder()
-        .build()
-        .expect("HTTP client configuration is valid")
+pub fn new() -> Result<Client, String> {
+    build(Client::builder())
 }
 
-pub fn oauth() -> Client {
-    builder()
-        .timeout(TOKEN_REQUEST_TIMEOUT)
-        .build()
-        .expect("HTTP client configuration is valid")
+pub(crate) fn oauth() -> Result<Client, String> {
+    build(Client::builder().timeout(TOKEN_REQUEST_TIMEOUT))
 }
 
 // Read once, like reqwest, so both see the same proxy settings.
@@ -33,25 +28,27 @@ pub fn proxied(url: &Url) -> bool {
         .is_ok_and(|uri| PROXY.intercept(&uri).is_some())
 }
 
-fn builder() -> reqwest::ClientBuilder {
+fn build(builder: ClientBuilder) -> Result<Client, String> {
     LazyLock::force(&PROXY);
-    Client::builder().redirect(Policy::custom(|attempt| {
+    let redirects = Policy::custom(|attempt| {
         let target = attempt.url();
-        let origin = attempt
-            .previous()
-            .first()
-            .expect("a redirect follows a request");
-        if target.scheme() != origin.scheme()
-            || target.host_str() != origin.host_str()
-            || target.port_or_known_default() != origin.port_or_known_default()
-        {
+        let same_origin = attempt.previous().first().is_some_and(|origin| {
+            target.scheme() == origin.scheme()
+                && target.host_str() == origin.host_str()
+                && target.port_or_known_default() == origin.port_or_known_default()
+        });
+        if !same_origin {
             attempt.error("cross-origin redirect refused")
         } else if attempt.previous().len() >= 10 {
             attempt.error("redirect limit exceeded")
         } else {
             attempt.follow()
         }
-    }))
+    });
+    builder
+        .redirect(redirects)
+        .build()
+        .map_err(|error| format!("cannot create HTTP client: {error}"))
 }
 
 #[cfg(test)]

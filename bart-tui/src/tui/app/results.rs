@@ -6,12 +6,13 @@ impl App {
         if matches!(done.ticket.kind, Kind::Close(_))
             || self.work.take_current(done.ticket).is_some()
         {
-            self.complete(done.result);
+            self.complete(done.ticket, done.result);
         }
     }
 
-    pub(super) fn complete(&mut self, result: TaskResult) {
+    fn complete(&mut self, ticket: Ticket, result: TaskResult) {
         match result {
+            TaskResult::Preferred(result) => self.preferred(ticket, result),
             TaskResult::Remembered(result) => {
                 if let Err(warning) = result {
                     self.set_status(StatusKind::Warning, warning);
@@ -22,7 +23,7 @@ impl App {
                     && let Some(models) = picker.model_picker()
                     && models.set_login_url(login.url())
                 {
-                    self.start_task(Task::FinishLogin(self.shared.loader.clone(), login));
+                    self.start_task(Task::FinishLogin(self.shared.clone(), login));
                 }
             }
             TaskResult::SignedIn(result) => {
@@ -41,12 +42,16 @@ impl App {
             TaskResult::CopyToTerminal { text, what } => {
                 self.effects.push(Effect::CopyToTerminal { text, what });
             }
+            TaskResult::Failed(error) if ticket.kind == Kind::Preferences => {
+                self.preferred(ticket, Err(error));
+            }
             TaskResult::Failed(error) => self.set_status(StatusKind::Error, error),
             TaskResult::Catalog {
                 purpose,
                 name,
                 result,
             } => self.models_loaded(purpose, name, result),
+            TaskResult::Validated(opening) => self.start_task(Task::Open(opening)),
             TaskResult::Opened(result) => match result {
                 Ok(next) => self.attach_session(*next),
                 Err(error) => self.set_status(StatusKind::Error, error),
@@ -102,7 +107,7 @@ impl App {
         let crate::tui::tasks::Opened {
             mut session,
             id,
-            pastes,
+            next_paste,
             transcript,
             recent_inputs,
             delete_previous,
@@ -115,6 +120,7 @@ impl App {
                 Kind::Image,
                 Kind::Files,
                 Kind::Prepare,
+                Kind::Validate,
                 Kind::Open,
             ] {
                 self.cancel_task(kind);
@@ -138,13 +144,20 @@ impl App {
         self.info.settings = session.settings().clone();
         self.info.name = session.journal().name().map(Clean::new);
         self.info.recording_stopped = session.journal().recording_warning().is_some();
-        self.info.confinement = session.tool_context().confinement();
-        match pastes {
-            Ok(pastes) => {
-                self.drafts.next_paste = pastes.next;
-                self.drafts.pastes = Some(pastes.artifacts);
+        self.info.confinement = Some(session.tool_context().confinement());
+        self.drafts.pastes = Some(session.tool_context().artifacts());
+        match next_paste.and_then(|next| {
+            self.drafts
+                .composer
+                .number_pastes(next)
+                .map_err(String::from)
+        }) {
+            Ok(next) => self.drafts.next_paste = next,
+            Err(error) => {
+                self.drafts.next_paste = usize::MAX;
+                self.work.on_open = None;
+                self.set_status(StatusKind::Error, error);
             }
-            Err(error) => self.set_status(StatusKind::Error, error),
         }
         for text in recent_inputs {
             self.remember_input(text);
@@ -152,8 +165,10 @@ impl App {
         session.interactive();
         self.info.accounting = session.accounting();
         self.replace_transcript(transcript);
-        self.info.preferences = session.preferences();
+        let settings = session.live_settings();
+        self.info.preferences = settings.current();
         self.session = Some(SessionView {
+            settings,
             id: id.clone(),
             inbox: session.inbox(),
             live: session.live(),
@@ -177,6 +192,9 @@ impl App {
             close,
             delete_previous,
         });
+        if let Some(key) = self.work.on_open.take() {
+            self.input(Event::Key(key));
+        }
     }
 
     pub(super) fn models_loaded(
@@ -314,33 +332,24 @@ impl App {
             self.set_status(StatusKind::Info, "wait for the MCP change to finish saving");
             return;
         }
-        if cwd != self.shared.opener.cwd {
-            if !cwd.is_dir() {
-                self.set_status(
-                    StatusKind::Error,
-                    format!(
-                        "session directory no longer exists; run after restoring it: {}",
-                        crate::relaunch::command(&cwd, &id)
-                    ),
-                );
-                return;
-            }
-            match std::env::current_exe() {
-                Ok(exe) => self.effects.push(Effect::Exec(crate::relaunch::Plan::new(
-                    cwd,
-                    &id,
-                    exe,
-                    &self.info.settings,
-                    &self.info.preferences.effective,
-                ))),
-                Err(error) => self.set_status(StatusKind::Error, error.to_string()),
-            }
+        if cwd == self.shared.cwd {
+            self.start_task(Task::Resume(self.shared.clone(), id));
+        } else if cwd.is_dir() {
+            self.effects.push(Effect::Exec(crate::relaunch::Plan::new(
+                cwd,
+                &id,
+                self.shared.executable.clone(),
+                &self.info.settings,
+                &self.info.preferences.effective,
+            )));
         } else {
-            self.start_task(Task::Resume {
-                sessions: self.shared.sessions.clone(),
-                id,
-                config: self.shared.loader.config.clone(),
-            });
+            self.set_status(
+                StatusKind::Error,
+                format!(
+                    "session directory no longer exists; run after restoring it: {}",
+                    crate::relaunch::command(&cwd, &id)
+                ),
+            );
         }
     }
 
@@ -349,23 +358,25 @@ impl App {
             self.set_status(StatusKind::Info, "wait for the MCP change to finish saving");
             return;
         }
-        if self.active_task(Kind::Open) {
+        if self.opening() {
             self.set_status(StatusKind::Info, "session opening is still running");
             return;
         }
-        let mut preferences = self.info.preferences.clone();
-        preferences.effective.service_tier = None;
-        self.start_task(Task::Open(Box::new(crate::tui::tasks::Opening {
-            opener: self.shared.opener.clone(),
+        let mut preferences = Box::new(self.info.preferences.as_ref().clone());
+        if self.session.is_some() {
+            preferences.effective.service_tier = None;
+        }
+        self.start_task(Task::Validate {
+            shared: self.shared.clone(),
             settings,
             preferences,
             from,
-        })));
+        });
     }
 
     pub(super) fn load_models(&mut self, provider: Provider, purpose: CatalogUse) {
         self.start_task(Task::Catalog {
-            loader: self.shared.loader.clone(),
+            shared: self.shared.clone(),
             provider,
             purpose,
         });
@@ -381,7 +392,7 @@ impl App {
             return;
         }
         self.cancel_picker_tasks();
-        self.start_task(Task::Providers(self.shared.loader.clone(), route));
+        self.start_task(Task::Providers(self.shared.clone(), route));
     }
 
     fn step_effort(&mut self, model: &crate::provider::Model, up: bool) {
@@ -435,7 +446,7 @@ impl App {
     }
 
     pub(super) fn toggle_mcp(&mut self, name: String) {
-        if self.active_task(Kind::Open) {
+        if self.opening() {
             self.set_status(StatusKind::Info, "wait for session opening to finish");
             return;
         }
@@ -446,7 +457,7 @@ impl App {
         if let Some(session) = &self.session {
             self.start_task(Task::Mcp {
                 name,
-                config: self.shared.loader.config.clone(),
+                config: self.shared.store.config_dir().to_owned(),
                 registry: session.context.mcp(),
             });
         }
@@ -477,7 +488,7 @@ impl App {
     }
 
     pub(super) fn prefer(&mut self, change: Change) {
-        if self.turn.is_some() || self.active_task(Kind::Mcp) {
+        if !change.live() && (self.turn.is_some() || self.active_task(Kind::Mcp)) {
             self.set_status(
                 StatusKind::Info,
                 "finish the turn or MCP change before changing settings",
@@ -488,11 +499,19 @@ impl App {
             self.set_status(StatusKind::Info, "wait for settings to finish saving");
             return;
         }
+        let Some(session) = &self.session else {
+            self.set_status(StatusKind::Info, "open a session to change settings");
+            return;
+        };
         let ticket = self.work.ticket(Kind::Preferences);
         self.work.preferences = Some((ticket, change.clone()));
         if let Some(Surface::Picker(picker)) = &mut self.surface {
             picker.preference_accepted(&change, ticket);
         }
-        self.send_command(Command::Prefer(change, ticket));
+        if change.live() {
+            self.spawn_task(ticket, Task::Prefer(session.settings.clone(), change));
+        } else {
+            self.send_command(Command::Prefer(change, ticket));
+        }
     }
 }

@@ -1,4 +1,4 @@
-use crate::provider::{Error, Request, responses};
+use crate::provider::{Error, Request, prepare, responses};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,12 +22,10 @@ pub(in crate::provider) fn http_body(
     client_metadata: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, Error> {
     let options = options(request);
-    let input = options.input(request, 0).map_err(Error::media_file)?;
-    serde_json::to_vec(&Body {
-        response: options.payload(input),
+    prepare::json_body(&Body {
+        response: options.payload(request, 0)?,
         client_metadata,
     })
-    .map_err(Error::encode_request)
 }
 
 #[derive(Serialize)]

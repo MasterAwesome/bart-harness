@@ -1,14 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::{io::BufReader, process::ChildStdout};
 
 use super::{
-    CANCELLED, CellReview, INTERRUPTED, MAX_FRAME_BYTES, PROGRAM_OUTPUT_BYTES,
+    CANCELLED, CellReview, INTERRUPTED, PROGRAM_OUTPUT_BYTES,
     capture::Effects,
     escape,
-    host::End,
-    jsonl,
     protocol::{Helper, HostMessage, McpRequest, PythonMessage},
     transport::{Channel, Transition, transition},
 };
@@ -18,7 +15,7 @@ use crate::{
     tool::{
         Context, Network,
         live::Progress,
-        output::{Collector, Name},
+        output::{CommandName, CommandOutput},
         process::Launch,
         web,
     },
@@ -28,130 +25,143 @@ const HELPER_WATCHDOG_GRACE: Duration = crate::supervise::CLEANUP
     .saturating_mul(2)
     .saturating_add(Duration::from_secs(5));
 
-pub(super) enum Prepared {
-    Handled,
-    End(End),
-    Work(Work),
-}
-
 pub(super) enum Work {
-    Resume,
-    Program(crate::tool::execution::Request, Name),
-    Outside(crate::tool::execution::Request, Name),
+    Resume(ProgramTask),
+    Program(crate::tool::execution::Request, CommandName),
+    Outside(crate::tool::execution::Request, CommandName),
     JobWait { id: u32, timeout: Duration },
     Background(Value),
     Other(Helper),
 }
 
 impl Work {
-    pub(super) fn watchdog(&self, channel: &Channel) -> Option<Duration> {
+    pub(super) fn watchdog(&self) -> Option<Duration> {
         let bound = match self {
-            Self::Resume => channel.process.as_ref().map(|process| process.timeout),
+            Self::Resume(process) => Some(process.timeout),
             Self::Program(request, _) | Self::Outside(request, _) => Some(request.timeout),
             Self::JobWait { timeout, .. } => Some(*timeout),
             Self::Background(_) | Self::Other(_) => None,
         }?;
         Some(bound.saturating_add(HELPER_WATCHDOG_GRACE))
     }
+
+    fn run(
+        self,
+        process: &mut Option<ProgramTask>,
+        review: &mut CellReview<'_, '_>,
+        live: &Progress,
+    ) -> impl Future<Output = Result<Helped, String>> + Send {
+        let context = review.context;
+        async move {
+            match self {
+                Self::Resume(task) => task.wait(process).await,
+                Self::Program(request, name) => {
+                    let task = start_program(&request, name, context, live).await?;
+                    task.wait(process).await
+                }
+                Self::Outside(request, name) => {
+                    Box::pin(outside_program(request, name, review, live))
+                        .await
+                        .map(|result| Helped::Program(name, Box::new(result)))
+                }
+                Self::JobWait { id, timeout } => context
+                    .jobs
+                    .wait(id, timeout, context)
+                    .await
+                    .map(|value| Helped::JobWaited(id, value)),
+                Self::Background(arguments) => job(arguments, review).await,
+                Self::Other(call) => helper(call, context, live).await,
+            }
+        }
+    }
 }
 
 pub(super) async fn prepare(
-    read: std::io::Result<usize>,
+    message: PythonMessage,
     channel: &mut Channel,
     effects: &mut Effects,
     cell: u64,
     review: &mut CellReview<'_, '_>,
     live: &Progress,
     room: usize,
-) -> std::io::Result<Prepared> {
-    let call = if channel.process.is_some() {
-        None
-    } else {
-        match transition(read, channel, effects).await? {
-            Transition::End(end) => return Ok(Prepared::End(end)),
-            Transition::Continue => {
-                channel.send().await?;
-                return Ok(Prepared::Handled);
-            }
-            Transition::Activity(activity) => {
-                let value = match activity {
-                    super::protocol::Activity::Start { title } => json!(live.activity(&title)),
-                    super::protocol::Activity::Finish { id, outcome } => {
-                        use super::protocol::ActivityOutcome;
-                        let state = match outcome {
-                            ActivityOutcome::Completed => crate::history::ActivityState::Finished,
-                            ActivityOutcome::Failed => crate::history::ActivityState::Failed,
-                            ActivityOutcome::Interrupted => {
-                                crate::history::ActivityState::Interrupted
-                            }
-                        };
-                        live.finish_activity(id, state);
-                        Value::Null
-                    }
-                };
-                channel.reply(&HostMessage::Result(value)).await?;
-                return Ok(Prepared::Handled);
-            }
-            Transition::Call(call) => Some(call),
+) -> std::io::Result<Option<Work>> {
+    let helper = match transition(message, channel, effects).await? {
+        Transition::Continue => {
+            channel.send().await?;
+            return Ok(None);
         }
+        Transition::Activity(activity) => {
+            let value = match activity {
+                super::protocol::Activity::Start { title } => json!(live.activity(&title)),
+                super::protocol::Activity::Finish { id, outcome } => {
+                    use super::protocol::ActivityOutcome;
+                    let state = match outcome {
+                        ActivityOutcome::Completed => crate::history::ActivityState::Finished,
+                        ActivityOutcome::Failed => crate::history::ActivityState::Failed,
+                        ActivityOutcome::Interrupted => crate::history::ActivityState::Interrupted,
+                    };
+                    live.finish_activity(id, state);
+                    Value::Null
+                }
+            };
+            channel.reply(&HostMessage::Result(value)).await?;
+            return Ok(None);
+        }
+        Transition::Call(helper) => helper,
     };
-    channel.exchange.awaiting = true;
     if channel.exchange.cancelled {
-        channel.process.take();
         channel.reply(&HostMessage::Error(CANCELLED)).await?;
-        return Ok(Prepared::Handled);
+        return Ok(None);
     }
-    let work = match call {
-        None => Work::Resume,
-        Some(Helper::Run(arguments)) => match crate::tool::execution::Request::parse(
-            arguments,
-            review.context.confinement().escape(),
-        ) {
-            Ok(request) => {
-                effects.processes += 1;
-                let name = Name::Process {
-                    cell,
-                    call: effects.processes,
-                };
-                if request.outside.is_some() {
-                    Work::Outside(request, name)
-                } else {
-                    Work::Program(request, name)
+    let work = match helper {
+        Helper::Run(arguments) => {
+            match crate::tool::execution::Request::parse(arguments, review.context.escape()) {
+                Ok(request) => {
+                    effects.processes += 1;
+                    let name = CommandName::Process {
+                        cell,
+                        call: effects.processes,
+                    };
+                    if request.outside.is_some() {
+                        Work::Outside(request, name)
+                    } else {
+                        Work::Program(request, name)
+                    }
+                }
+                Err(error) => {
+                    channel.reply(&HostMessage::Error(&error)).await?;
+                    return Ok(None);
                 }
             }
-            Err(error) => {
-                channel.reply(&HostMessage::Error(&error)).await?;
-                return Ok(Prepared::Handled);
-            }
-        },
-        Some(Helper::JobWait { id, timeout }) => {
+        }
+        Helper::JobWait { id, timeout } => {
             if !review.context.turn_mode().one_turn() {
                 channel
                     .reply(&HostMessage::Error(
                         "job wait is only available in one-turn sessions",
                     ))
                     .await?;
-                return Ok(Prepared::Handled);
+                return Ok(None);
             }
             match crate::tool::execution::parse_timeout(timeout) {
                 Ok(timeout) => Work::JobWait { id, timeout },
                 Err(error) => {
                     channel.reply(&HostMessage::Error(&error)).await?;
-                    return Ok(Prepared::Handled);
+                    return Ok(None);
                 }
             }
         }
-        Some(Helper::Remaining { cell, .. }) => {
+        Helper::Remaining { cell, .. } => {
             match review.context.artifacts.remaining(cell, room).await {
                 Ok(page) => channel.reply(&HostMessage::Result(json!(page))).await?,
                 Err(error) => channel.reply(&HostMessage::Error(&error)).await?,
             }
-            return Ok(Prepared::Handled);
+            return Ok(None);
         }
-        Some(Helper::Background(arguments)) => Work::Background(arguments),
-        Some(call) => Work::Other(call),
+        Helper::Background(arguments) => Work::Background(arguments),
+        other => Work::Other(other),
     };
-    Ok(Prepared::Work(work))
+    Ok(Some(work))
 }
 
 pub(super) async fn finish(
@@ -160,49 +170,21 @@ pub(super) async fn finish(
     effects: &mut Effects,
     review: &mut CellReview<'_, '_>,
     live: &Progress,
-) -> std::io::Result<Option<End>> {
+) -> std::io::Result<()> {
     let Channel {
-        replies,
-        process: process_task,
-        ..
+        process, replies, ..
     } = channel;
-    let helped = match work {
-        Work::Resume => execute(None, review.context, replies, live, process_task).await?,
-        Work::Program(request, name) => {
-            execute(
-                Some((request, name)),
-                review.context,
-                replies,
-                live,
-                process_task,
-            )
-            .await?
-        }
-        work => {
-            let helping = async {
-                match work {
-                    Work::Outside(request, name) => {
-                        Box::pin(outside_program(request, name, review, live))
-                            .await
-                            .map(|result| Helped::Program(name, Box::new(result)))
-                    }
-                    Work::JobWait { id, timeout } => review
-                        .context
-                        .jobs
-                        .wait(id, timeout, review.context)
-                        .await
-                        .map(|value| Helped::JobWaited(id, value)),
-                    Work::Background(arguments) => job(arguments, review).await,
-                    Work::Other(call) => helper(call, review.context, live).await,
-                    Work::Resume | Work::Program(..) => unreachable!("handled above"),
-                }
-            };
-            tokio::select! {
-                result = helping => result,
-                read = replies.read(MAX_FRAME_BYTES) => {
-                    interrupt(read, replies)?;
+    let helped = tokio::select! {
+        result = work.run(process, review, live) => result,
+        message = replies.peek() => {
+            process.take();
+            match message? {
+                None => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Some(PythonMessage::Interrupt {}) => {
+                    replies.consume();
                     Err(INTERRUPTED.into())
                 }
+                Some(_) => return Err(std::io::Error::other("invalid helper interrupt")),
             }
         }
     };
@@ -256,10 +238,9 @@ pub(super) async fn finish(
         Err(error) => Err(error),
     };
     match answer {
-        Ok(value) => channel.reply(&HostMessage::Result(value)).await?,
-        Err(error) => channel.reply(&HostMessage::Error(&error)).await?,
+        Ok(value) => channel.reply(&HostMessage::Result(value)).await,
+        Err(error) => channel.reply(&HostMessage::Error(&error)).await,
     }
-    Ok(None)
 }
 
 fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, String> {
@@ -270,10 +251,10 @@ fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, 
     InlineMedia::new(bytes, mime, label)
 }
 
-pub(super) enum Helped {
+enum Helped {
     Value(Value),
     JobWaited(u32, Value),
-    Program(Name, Box<crate::tool::process::ProgramResult>),
+    Program(CommandName, Box<crate::tool::process::ProgramResult>),
     Job(crate::tool::jobs::Started),
     Media(InlineMedia),
     Mcp(Outcome, String),
@@ -281,8 +262,8 @@ pub(super) enum Helped {
 }
 
 pub(super) struct ProgramTask {
-    name: Name,
-    pub(super) timeout: Duration,
+    name: CommandName,
+    timeout: Duration,
     pub(super) task: tokio::task::JoinHandle<crate::tool::process::ProgramResult>,
     cancellation: Option<crate::tool::jobs::CommandCancellation>,
 }
@@ -296,75 +277,34 @@ impl Drop for ProgramTask {
     }
 }
 
-pub(super) async fn execute(
-    request: Option<(crate::tool::execution::Request, Name)>,
-    context: &Arc<Context>,
-    replies: &mut jsonl::Reader<BufReader<ChildStdout>>,
-    live: &Progress,
-    pending: &mut Option<ProgramTask>,
-) -> std::io::Result<Result<Helped, String>> {
-    if let Some((shell, name)) = request {
-        match start_program(&shell, name, context, live).await {
-            Ok(task) => *pending = Some(task),
-            Err(error) => return Ok(Err(error)),
+impl ProgramTask {
+    async fn wait(self, pending: &mut Option<Self>) -> Result<Helped, String> {
+        let name = self.name;
+        let program = pending.insert(self);
+        let result = (&mut program.task).await;
+        if result.is_ok() {
+            program.cancellation.take();
         }
-    }
-    let program = pending.as_mut().expect("shell started");
-    let name = program.name;
-    let result = tokio::select! {
-        result = &mut program.task => {
-            if result.is_ok() { program.cancellation.take(); }
-            result.map_err(|e| format!("shell collection failed: {e}"))
-        }
-        read = replies.read(MAX_FRAME_BYTES) => {
-            interrupt(read, replies)?;
-            Err(INTERRUPTED.into())
-        }
-    };
-    pending.take();
-    Ok(result.map(|result| Helped::Program(name, Box::new(result))))
-}
-
-pub(super) fn interrupt(
-    read: std::io::Result<usize>,
-    replies: &mut jsonl::Reader<tokio::io::BufReader<tokio::process::ChildStdout>>,
-) -> std::io::Result<()> {
-    if read? == 0 {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
-    }
-    let parsed = serde_json::from_slice::<PythonMessage>(&replies.frame);
-    replies.frame.clear();
-    if matches!(parsed, Ok(PythonMessage::Interrupt {})) {
-        Ok(())
-    } else {
-        Err(std::io::Error::other("invalid helper interrupt"))
+        pending.take();
+        result
+            .map(|result| Helped::Program(name, Box::new(result)))
+            .map_err(|error| format!("shell collection failed: {error}"))
     }
 }
 
 pub(super) async fn start_program(
     request: &crate::tool::execution::Request,
-    name: Name,
+    name: CommandName,
     context: &Arc<Context>,
     live: &Progress,
 ) -> Result<ProgramTask, String> {
     let command = request.command.label();
     let timeout = request.timeout;
-    let collector = Collector::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
+    let collector = CommandOutput::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
         .map_err(|e| format!("cannot collect program output: {e}"))?;
     live.push(format!("[run: {}]\n", command.lines().next().unwrap_or_default()).as_bytes());
-    let process = match crate::tool::process::Process::spawn(
-        &request.command,
-        context,
-        Launch::Session,
-    )
-    .await
-    {
-        Ok(process) => process,
-        Err(error) => {
-            collector.discard();
-            return Err(error);
-        }
-    };
+    let process =
+        crate::tool::process::Process::spawn(&request.command, context, Launch::Session).await?;
     let progress = live.clone();
     let cancellation = Some(process.cancellation());
     Ok(ProgramTask {
@@ -379,37 +319,26 @@ pub(super) async fn start_program(
 
 async fn outside_program(
     request: crate::tool::execution::Request,
-    name: Name,
+    name: CommandName,
     review: &mut CellReview<'_, '_>,
     live: &Progress,
 ) -> Result<crate::tool::process::ProgramResult, String> {
     let reason = request.outside.as_deref().unwrap_or_default();
     let outside = escape::approve(review, "run", &request.command.review_label(), reason).await?;
     let context = review.context;
-    let collector = Collector::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
+    let collector = CommandOutput::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
         .map_err(|e| format!("cannot collect program output: {e}"))?;
     live.push(format!("[run outside the sandbox: {}]\n", request.command.label()).as_bytes());
-    let process = match crate::tool::process::Process::spawn(
-        &request.command,
-        context,
-        Launch::Outside(outside),
-    )
-    .await
-    {
-        Ok(process) => process,
-        Err(error) => {
-            collector.discard();
-            return Err(error);
-        }
-    };
+    let process =
+        crate::tool::process::Process::spawn(&request.command, context, Launch::Outside(outside))
+            .await?;
     Ok(process
         .finish_result(collector, live, request.timeout)
         .await)
 }
 
 async fn job(arguments: Value, review: &mut CellReview<'_, '_>) -> Result<Helped, String> {
-    let request =
-        crate::tool::jobs::Request::parse(arguments, review.context.confinement().escape())?;
+    let request = crate::tool::jobs::Request::parse(arguments, review.context.escape())?;
     let launch = match &request.outside {
         Some(reason) => Launch::Outside(
             escape::approve(review, "bg_run", &request.review_label(), reason).await?,
@@ -427,13 +356,16 @@ async fn job(arguments: Value, review: &mut CellReview<'_, '_>) -> Result<Helped
 async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result<Helped, String> {
     match call {
         Helper::Whoami {} => {
-            let identity = context.identity.lock().expect(crate::NOT_POISONED);
+            let identity = context
+                .identity
+                .lock()
+                .map_err(|_| "model identity unavailable")?;
             let current = identity
                 .as_ref()
-                .expect("a session sets its identity before tools run");
-            Ok(Helped::Value(
-                serde_json::to_value(current).expect("identity serializes"),
-            ))
+                .ok_or("no model is attached to this workspace")?;
+            serde_json::to_value(current)
+                .map(Helped::Value)
+                .map_err(|error| error.to_string())
         }
         Helper::Run(_)
         | Helper::Background(_)

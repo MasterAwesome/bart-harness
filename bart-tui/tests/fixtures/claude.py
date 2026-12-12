@@ -300,7 +300,8 @@ def check(binary):
         for mode, expected_refusal, expected_text in [("observed-only", False, "OBSERVED"), ("refusal", True, "REFUSED")]:
             result = subprocess.run(persistent + ["--prompt", f"scenario-{mode}"], cwd=root, env=env,
                                     text=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-            assert result.returncode == 0 and result.stdout.strip() == expected_text, result
+            assert (result.returncode != 0) is expected_refusal, result
+            assert result.stdout.strip() == expected_text, result
             journals = [[json.loads(line) for line in path.read_text().splitlines()]
                         for path in (root / "state" / "bart" / "sessions").rglob("session.jsonl")]
             matching = [journal for journal in journals if any(

@@ -253,7 +253,7 @@ async fn busy_composer_changes_color_without_a_steer_badge() {
         (t.color(Ink::Brand), t.color(Ink::Brand))
     );
 
-    app.agent_event(UiEvent::Started(Vec::new()), 80);
+    app.agent_event(UiEvent::Started(None), 80);
     assert_eq!(
         paint(&mut app),
         (bar, t.color(Ink::Accent), t.color(Ink::Accent))
@@ -262,14 +262,14 @@ async fn busy_composer_changes_color_without_a_steer_badge() {
 
 #[tokio::test]
 async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
-    use crate::confinement::{Confinement, Escape, Network};
+    use crate::confinement::{Confinement, Network};
 
     let dir = TempDir::new("tui-busy-jailed-status");
     let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
     let (mut app, _) = attached_fixture(dir.path(), provider).await;
-    app.info.confinement = Confinement::Jailed(Network::Off, Escape::Withheld);
+    app.info.confinement = Some(Confinement::Jailed(Network::Off));
     for event in [
-        UiEvent::Started(Vec::new()),
+        UiEvent::Started(None),
         UiEvent::RecordingStopped("fixture".into()),
         UiEvent::ToolBytes(5_000),
         UiEvent::Accounting(Accounting {
@@ -312,15 +312,15 @@ mod cell_click_and_hover {
             transcript::MAX_DETAILS,
         },
     };
-    use crossterm::event::{
-        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    use termina::event::{
+        Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
     };
 
     fn input(app: &mut App, event: Event) -> Vec<Effect> {
         app.update(Msg::Input(ReadEvent::Terminal(event)))
     }
 
-    fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Vec<Effect> {
+    fn key(app: &mut App, code: KeyCode, modifiers: Modifiers) -> Vec<Effect> {
         input(app, Event::Key(KeyEvent::new(code, modifiers)))
     }
 
@@ -331,7 +331,7 @@ mod cell_click_and_hover {
                 kind,
                 column,
                 row,
-                modifiers: KeyModifiers::NONE,
+                modifiers: Modifiers::NONE,
             }),
         )
     }
@@ -370,11 +370,11 @@ mod cell_click_and_hover {
         use super::*;
 
         fn press(app: &mut App, code: KeyCode) -> Vec<Effect> {
-            key(app, code, KeyModifiers::NONE)
+            key(app, code, Modifiers::NONE)
         }
 
         fn open(app: &mut App) {
-            key(app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+            key(app, KeyCode::Char('f'), Modifiers::CONTROL);
         }
 
         fn paste(app: &mut App, text: &str) {
@@ -450,13 +450,13 @@ mod cell_click_and_hover {
             assert!(frame.contains("find /Needle [2/2]"));
             press(&mut app, KeyCode::Char('n'));
             assert!(painted(&mut app).contains("find /Needle [1/2]"));
-            key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+            key(&mut app, KeyCode::Enter, Modifiers::SHIFT);
             assert!(painted(&mut app).contains("find /Needle [2/2]"));
             press(&mut app, KeyCode::Char('z'));
             paste(&mut app, "ignored paste");
             assert_eq!(app.drafts.composer.text(), "unfinished draft");
 
-            key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+            key(&mut app, KeyCode::Char('c'), Modifiers::CONTROL);
             assert!(!app.scrollback.search().in_mode());
             assert_eq!(app.drafts.composer.text(), "unfinished draft");
             app.quit_armed = None;
@@ -466,7 +466,7 @@ mod cell_click_and_hover {
             press(&mut app, KeyCode::Enter);
             let term = paint(&mut app);
             let stale_draft_pos = locate(&term, "unfinished");
-            input(&mut app, Event::Resize(80, 16));
+            app.update(Msg::Input(ReadEvent::Resized));
             mouse(
                 &mut app,
                 MouseEventKind::Down(MouseButton::Left),
@@ -505,7 +505,7 @@ mod cell_click_and_hover {
             paste(&mut app, "needle");
             press(&mut app, KeyCode::Enter);
             assert!(painted(&mut app).contains("find /needle [1/1]"));
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Escape);
             press(&mut app, KeyCode::Char('/'));
             assert!(painted(&mut app).contains("start a new session"));
         }
@@ -539,7 +539,7 @@ mod cell_click_and_hover {
             assert!(scrolled.contains("line 85") && !scrolled.contains("stream message"));
 
             press(&mut app, KeyCode::PageUp);
-            key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+            key(&mut app, KeyCode::End, Modifiers::CONTROL);
             assert!(painted(&mut app).contains("stream message 39"));
         }
 
@@ -550,10 +550,10 @@ mod cell_click_and_hover {
             let (mut app, _) = attached_fixture(dir.path(), provider).await;
             history(&mut app);
             for (direction, modifiers, token, position) in [
-                ('n', KeyModifiers::NONE, "needle 10", "[1/3]"),
-                ('N', KeyModifiers::SHIFT, "needle 40", "[2/3]"),
+                ('n', Modifiers::NONE, "needle 10", "[1/3]"),
+                ('N', Modifiers::SHIFT, "needle 40", "[2/3]"),
             ] {
-                key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+                key(&mut app, KeyCode::End, Modifiers::CONTROL);
                 open(&mut app);
                 paste(&mut app, "needle");
                 press(&mut app, KeyCode::Enter);
@@ -580,13 +580,13 @@ mod cell_click_and_hover {
             open(&mut app);
             paste(&mut app, "needle");
             assert!(!painted(&mut app).contains("line 99"));
-            key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+            key(&mut app, KeyCode::End, Modifiers::CONTROL);
             let frame = painted(&mut app);
             assert!(frame.contains("line 99") && frame.contains("3 matches /needle"));
 
             press(&mut app, KeyCode::Enter);
             press(&mut app, KeyCode::Char('N'));
-            key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+            key(&mut app, KeyCode::End, Modifiers::CONTROL);
             let frame = painted(&mut app);
             assert!(frame.contains("line 99") && frame.contains("find /needle"));
         }
@@ -598,7 +598,7 @@ mod cell_click_and_hover {
             let (mut app, _) = attached_fixture(dir.path(), provider).await;
             history(&mut app);
             let [separate, batched] = [true, false].map(|paint_between| {
-                key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+                key(&mut app, KeyCode::End, Modifiers::CONTROL);
                 assert!(painted(&mut app).contains("line 99"));
                 open(&mut app);
                 paste(&mut app, "needle");
@@ -630,7 +630,7 @@ mod cell_click_and_hover {
             for draft in ["", "draft\nline two\nline three\nline four\nline five"] {
                 app.drafts.composer.clear();
                 if !draft.is_empty() {
-                    app.update(Msg::Events(vec![UiEvent::Started(vec![])]));
+                    app.update(Msg::Events(vec![UiEvent::Started(None)]));
                     for message in ["queued one", "queued two", "queued three"] {
                         app.insert(message);
                         press(&mut app, KeyCode::Tab);
@@ -651,7 +651,7 @@ mod cell_click_and_hover {
                         && frame.contains("find /needle [1/1]")
                 );
                 assert_eq!(app.drafts.composer.text(), draft);
-                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Escape);
             }
         }
 
@@ -673,7 +673,7 @@ mod cell_click_and_hover {
             let frame = painted(&mut app);
             assert!(frame.contains("needle 10"));
             assert!(frame.contains("find /needle [1/3]"));
-            key(&mut app, KeyCode::Char('N'), KeyModifiers::SHIFT);
+            key(&mut app, KeyCode::Char('N'), Modifiers::SHIFT);
             assert!(painted(&mut app).contains("needle 70"));
             press(&mut app, KeyCode::Up);
             assert!(painted(&mut app).contains("needle 40"));
@@ -686,13 +686,13 @@ mod cell_click_and_hover {
             assert_eq!(match_row(&painted(&mut app)), Some(row + 1));
             mouse(&mut app, MouseEventKind::ScrollDown, (0, 3));
             assert_eq!(match_row(&painted(&mut app)), Some(row));
-            key(&mut app, KeyCode::End, KeyModifiers::CONTROL);
+            key(&mut app, KeyCode::End, Modifiers::CONTROL);
             let frame = painted(&mut app);
             assert!(frame.contains("line 99"));
             assert!(frame.contains("find /needle [2/3]"));
             press(&mut app, KeyCode::Char('/'));
             assert!(painted(&mut app).contains("0 matches /"));
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Escape);
             press(&mut app, KeyCode::PageUp);
             paint(&mut app);
             press(&mut app, KeyCode::Char('/'));
@@ -754,15 +754,17 @@ mod cell_click_and_hover {
             assert!(painted(&mut app).contains("find /needle [1/1]"));
             let next = app
                 .shared
-                .opener
+                .opener()
+                .await
+                .unwrap()
                 .open(
                     app.info.settings.clone(),
-                    app.info.preferences.clone(),
-                    None,
+                    app.info.preferences.as_ref().clone(),
+                    crate::agent::SessionSource::New,
                 )
                 .await
                 .unwrap();
-            app.update(Msg::Attached(crate::tui::tasks::opened(next).await));
+            app.attach_session(*crate::tui::tasks::opened(next).await.unwrap());
             let frame = painted(&mut app);
             assert!(!frame.contains("find /") && !frame.contains("needle"));
         }
@@ -773,7 +775,7 @@ mod cell_click_and_hover {
             let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
             let (mut app, _) = attached_fixture(dir.path(), provider).await;
             user(&mut app, "needle");
-            app.update(Msg::Events(vec![UiEvent::Started(vec![])]));
+            app.update(Msg::Events(vec![UiEvent::Started(None)]));
             app.agent_event(
                 UiEvent::WaitingForReset {
                     message: "wait".into(),
@@ -793,7 +795,7 @@ mod cell_click_and_hover {
                     press(&mut app, KeyCode::Enter);
                     assert!(painted(&mut app).contains("find /needle"));
                 }
-                assert!(press(&mut app, KeyCode::Esc).is_empty());
+                assert!(press(&mut app, KeyCode::Escape).is_empty());
                 let frame = painted(&mut app);
                 assert!(!frame.contains("find /") && !frame.contains("matches /"));
                 assert!(
@@ -813,7 +815,7 @@ mod cell_click_and_hover {
                 recover_input: false,
                 rejected: vec![],
             }]));
-            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Escape);
             paste(&mut app, "/rewind");
             assert!(
                 press(&mut app, KeyCode::Enter)
@@ -847,9 +849,9 @@ mod cell_click_and_hover {
     }
 
     fn assert_viewer_output(app: &mut App, wanted: &str) {
-        assert!(matches!(app.surface, Some(Surface::Viewer(..))));
+        assert!(matches!(app.surface, Some(Surface::Viewer { .. })));
         let _ = paint(app);
-        let effects = key(app, KeyCode::Char('c'), KeyModifiers::NONE);
+        let effects = key(app, KeyCode::Char('c'), Modifiers::NONE);
         assert!(
             effects.iter().any(|effect| matches!(
                 effect,
@@ -857,7 +859,7 @@ mod cell_click_and_hover {
             )),
             "expected viewer copy of {wanted:?}"
         );
-        key(app, KeyCode::Esc, KeyModifiers::NONE);
+        key(app, KeyCode::Escape, Modifiers::NONE);
         assert!(app.surface.is_none());
     }
 
@@ -951,7 +953,7 @@ mod cell_click_and_hover {
             assert_viewer_output(&mut app, expected);
         }
 
-        key(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('o'), Modifiers::CONTROL);
         assert_viewer_output(&mut app, "job detail");
 
         for _ in 0..MAX_DETAILS {

@@ -1,24 +1,31 @@
-use super::ScreenBackend;
-use super::{MAX_DRAFT_BYTES, Screen, THEME, color_mode, palette, paste};
-use crossterm::{
+use super::{Screen, ScreenBackend, palette};
+use crate::signals::{JobControl, Terminations};
+use decode::Decoder;
+use ratatui::crossterm::{
     cursor,
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
     io::{self, Stdout, Write as _, stdout},
-    sync::atomic::{AtomicU8, Ordering},
-    time::Duration,
+    os::fd::AsRawFd as _,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
-use tokio::sync::mpsc;
+use termina::Event;
+use tokio::{
+    signal::unix::{Signal, SignalKind, signal},
+    sync::Notify,
+};
 
-use crate::signals::{JobControl, Terminations};
+mod decode;
 
 const RAW: u8 = 1;
 const TITLE: u8 = 2;
@@ -27,88 +34,75 @@ const SCREEN: u8 = 8;
 const MOUSE: u8 = 16;
 const FOCUS: u8 = 32;
 
-/// What Bart changed in the terminal, so a normal exit and the panic hook
-/// restore it once, and only what was set.
 static OWNED: AtomicU8 = AtomicU8::new(0);
 
-pub(super) fn start() -> io::Result<(Screen, InputMode, Vec<Event>)> {
-    let (_, rows) = terminal::size()?;
-    if rows < 3 {
+pub(super) fn size() -> io::Result<(u16, u16)> {
+    let window = rustix::termios::tcgetwinsize(stdout())?;
+    Ok((window.ws_col, window.ws_row))
+}
+
+pub(super) fn start() -> io::Result<(Screen, InputMode)> {
+    let (width, height) = size()?;
+    if height < 3 {
         return Err(io::Error::other(
             "the interactive terminal needs at least three rows",
         ));
     }
     crate::terminal_text::install_sink();
     let input_mode = InputMode(stdout());
-    enter(RAW)?;
-    let keys = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let (theme, pending) = palette::theme(color_mode());
-    let _ = THEME.set(theme);
-    let modes = TITLE | SCREEN | MOUSE | FOCUS | if keys { KEYS } else { 0 };
-    enter(modes)?;
-    let (width, height) = terminal::size()?;
+    enter()?;
     let screen = ratatui::Terminal::with_options(
         ScreenBackend::new(stdout()),
         ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, width, height)),
         },
     )?;
-    Ok((screen, input_mode, pending))
+    Ok((screen, input_mode))
 }
 
-fn enter(modes: u8) -> io::Result<()> {
-    let mut output = stdout();
-    if modes & RAW != 0 {
-        terminal::enable_raw_mode()?;
-        OWNED.fetch_or(RAW, Ordering::SeqCst);
-        execute!(output, EnableBracketedPaste)?;
-    }
-    if modes & TITLE != 0 {
-        write!(output, "\x1b[22;2t")?;
-        OWNED.fetch_or(TITLE, Ordering::SeqCst);
-    }
-    if modes & KEYS != 0 {
-        execute!(
-            output,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-        OWNED.fetch_or(KEYS, Ordering::SeqCst);
-    }
-    if modes & SCREEN != 0 {
-        execute!(output, EnterAlternateScreen)?;
-        OWNED.fetch_or(SCREEN, Ordering::SeqCst);
-    }
-    if modes & MOUSE != 0 {
-        execute!(output, EnableMouseCapture)?;
-        OWNED.fetch_or(MOUSE, Ordering::SeqCst);
-    }
-    if modes & FOCUS != 0 {
-        execute!(output, EnableFocusChange)?;
-        OWNED.fetch_or(FOCUS, Ordering::SeqCst);
-    }
+fn enter() -> io::Result<()> {
+    terminal::enable_raw_mode()?;
+    OWNED.fetch_or(RAW, Ordering::SeqCst);
+    reassert()?;
+    let mut output = stdout().lock();
+    execute!(output, EnableBracketedPaste)?;
+    write!(output, "\x1b[22;2t")?;
+    OWNED.fetch_or(TITLE, Ordering::SeqCst);
+    execute!(output, EnterAlternateScreen)?;
+    OWNED.fetch_or(SCREEN, Ordering::SeqCst);
+    execute!(
+        output,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    OWNED.fetch_or(KEYS, Ordering::SeqCst);
+    execute!(output, EnableMouseCapture)?;
+    OWNED.fetch_or(MOUSE, Ordering::SeqCst);
+    execute!(output, EnableFocusChange)?;
+    OWNED.fetch_or(FOCUS, Ordering::SeqCst);
     Ok(())
 }
 
-pub(super) fn suspend(screen: &mut Screen) -> io::Result<()> {
-    let owned = OWNED.load(Ordering::SeqCst);
-    restore_input(&mut stdout(), &OWNED);
+pub(super) fn suspend() -> io::Result<()> {
+    restore_input(&mut stdout());
     crate::signals::stop_job()?;
-    enter(owned)?;
-    screen.clear()
+    enter()
 }
 
-pub(super) fn reassert(screen: &mut Screen) -> io::Result<()> {
-    if OWNED.load(Ordering::SeqCst) & RAW != 0 {
-        terminal::enable_raw_mode()?;
-    }
-    screen.clear()
+pub(super) fn reassert() -> io::Result<()> {
+    use rustix::termios::{self, OptionalActions, SpecialCodeIndex};
+    let input = io::stdin();
+    let mut mode = termios::tcgetattr(&input)?;
+    mode.make_raw();
+    mode.special_codes[SpecialCodeIndex::VMIN] = 0;
+    mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+    Ok(termios::tcsetattr(&input, OptionalActions::Now, &mode)?)
 }
 
 pub(super) struct InputMode(Stdout);
 
 impl Drop for InputMode {
     fn drop(&mut self) {
-        restore_input(&mut self.0, &OWNED);
+        restore_input(&mut self.0);
         crate::terminal_text::remove_sink();
     }
 }
@@ -118,12 +112,12 @@ pub(crate) fn restore_after_panic() {
     if OWNED.load(Ordering::SeqCst) & SCREEN != 0 {
         let _ = execute!(output, terminal::EndSynchronizedUpdate);
     }
-    restore_input(&mut output, &OWNED);
+    restore_input(&mut output);
     crate::terminal_text::remove_sink();
 }
 
-fn restore_input(output: &mut impl io::Write, owned: &AtomicU8) {
-    let owned = owned.swap(0, Ordering::SeqCst);
+fn restore_input(output: &mut impl io::Write) {
+    let owned = OWNED.swap(0, Ordering::SeqCst);
     if owned == 0 {
         return;
     }
@@ -133,11 +127,11 @@ fn restore_input(output: &mut impl io::Write, owned: &AtomicU8) {
     if owned & MOUSE != 0 {
         let _ = execute!(output, DisableMouseCapture);
     }
-    if owned & SCREEN != 0 {
-        let _ = execute!(output, LeaveAlternateScreen);
-    }
     if owned & KEYS != 0 {
         let _ = execute!(output, PopKeyboardEnhancementFlags);
+    }
+    if owned & SCREEN != 0 {
+        let _ = execute!(output, LeaveAlternateScreen);
     }
     if owned & TITLE != 0 {
         let _ = write!(output, "\x1b[23;2t");
@@ -149,6 +143,7 @@ fn restore_input(output: &mut impl io::Write, owned: &AtomicU8) {
 #[derive(Debug)]
 pub(super) enum ReadEvent {
     Terminal(Event),
+    Theme(Box<palette::Theme>),
     Refused(&'static str),
     Suspend,
     Continued,
@@ -157,38 +152,25 @@ pub(super) enum ReadEvent {
 }
 
 pub(super) struct InputReader {
-    events: mpsc::Receiver<io::Result<ReadEvent>>,
-    pending: std::collections::VecDeque<io::Result<ReadEvent>>,
-    wake: std::os::unix::net::UnixStream,
-    paused: mpsc::UnboundedReceiver<()>,
-    resize: tokio::signal::unix::Signal,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stdin: Stdin,
+    decoder: Decoder,
+    resize: Signal,
     terminations: Option<Terminations>,
     job_control: JobControl,
 }
 
 impl InputReader {
-    pub(super) async fn pause(&mut self) -> io::Result<()> {
-        self.wake.write_all(b"p")?;
-        loop {
-            tokio::select! {
-                ack = self.paused.recv() => return ack.ok_or_else(|| io::Error::other("terminal input reader closed")),
-                event = self.events.recv() => {
-                    let event = event.ok_or_else(|| io::Error::other("terminal input reader closed"))?;
-                    self.pending.push_back(event);
-                }
-            }
-        }
-    }
-
-    pub(super) fn resume(&mut self) -> io::Result<()> {
-        self.wake.write_all(b"r")
+    pub(super) fn new(terminations: Terminations, job_control: JobControl) -> io::Result<Self> {
+        Ok(Self {
+            resize: signal(SignalKind::window_change())?,
+            stdin: Stdin::new()?,
+            decoder: Decoder::new(),
+            terminations: Some(terminations),
+            job_control,
+        })
     }
 
     pub(super) async fn recv(&mut self) -> io::Result<ReadEvent> {
-        if let Some(event) = self.pending.pop_front() {
-            return event;
-        }
         let termination = async {
             match &mut self.terminations {
                 Some(terminations) => terminations.requested().await,
@@ -204,146 +186,80 @@ impl InputReader {
             Some(()) = self.job_control.stop.recv() => Ok(ReadEvent::Suspend),
             Some(()) = self.job_control.continued.recv() => Ok(ReadEvent::Continued),
             Some(()) = self.resize.recv() => Ok(ReadEvent::Resized),
-            event = self.events.recv() => {
-                event.unwrap_or_else(|| Err(io::Error::other("terminal input reader closed")))
-            }
+            event = self.decoder.recv(&mut self.stdin) => event,
         }
     }
 }
 
-impl Drop for InputReader {
-    fn drop(&mut self) {
-        self.events.close();
-        let _ = self.wake.write_all(b"q");
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+struct Readiness {
+    input: Notify,
+    stop: mio::Waker,
 }
 
-pub(super) fn read_input(
-    pending: Vec<Event>,
-    terminations: Terminations,
-    job_control: JobControl,
-) -> io::Result<InputReader> {
-    use filedescriptor::{POLLERR, POLLHUP, POLLIN, poll, pollfd};
-    use std::{io::Read as _, os::fd::AsRawFd as _};
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    let (wake, mut commands) = std::os::unix::net::UnixStream::pair()?;
-    commands.set_nonblocking(true)?;
-    let resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-    let (sender, events) = mpsc::channel(8);
-    let (ack, paused) = mpsc::unbounded_channel();
-    let thread = std::thread::spawn(move || {
-        let result = (|| -> io::Result<()> {
-            let mut pending = pending.into_iter();
-            let mut stopped = false;
+struct Stdin {
+    ready: Arc<Readiness>,
+    driver: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl Stdin {
+    fn new() -> io::Result<Self> {
+        use mio::{Events, Interest, Poll, Token, Waker, unix::SourceFd};
+
+        const INPUT: Token = Token(0);
+        const STOP: Token = Token(1);
+
+        let mut poll = Poll::new()?;
+        let mut input = SourceFd(&io::stdin().as_raw_fd());
+        poll.registry()
+            .register(&mut input, INPUT, Interest::READABLE)?;
+        let ready = Arc::new(Readiness {
+            input: Notify::new(),
+            stop: Waker::new(poll.registry(), STOP)?,
+        });
+        let listener = ready.clone();
+        let driver = tokio::task::spawn_blocking(move || {
+            let mut events = Events::with_capacity(2);
             loop {
-                if sender.is_closed() {
-                    return Ok(());
-                }
-                let mut command = [0];
-                match commands.read(&mut command) {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => match command[0] {
-                        b'q' => return Ok(()),
-                        b'p' => {
-                            stopped = true;
-                            let _ = ack.send(());
-                        }
-                        b'r' => stopped = false,
-                        _ => {}
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                match poll.poll(&mut events, None) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+                    other => other?,
                 }
-                if !stopped {
-                    // The use-dev-tty backend skips its parser when the timeout is zero.
-                    let next = pending.next().map(Ok).or_else(|| {
-                        match event::poll(Duration::from_millis(1)) {
-                            Ok(true) => Some(event::read()),
-                            Ok(false) => None,
-                            Err(error) => Some(Err(error)),
-                        }
-                    });
-                    if let Some(event) = next {
-                        let event = match event? {
-                            Event::Resize(..) => continue,
-                            Event::Paste(text)
-                                if paste::normalized_bytes(&text) > MAX_DRAFT_BYTES =>
-                            {
-                                ReadEvent::Refused(
-                                    "paste exceeds the 1 MiB draft limit; paste refused",
-                                )
-                            }
-                            Event::Paste(text) => ReadEvent::Terminal(Event::Paste(
-                                paste::normalize(&text).into_owned(),
-                            )),
-                            Event::Key(KeyEvent {
-                                code: KeyCode::Char('z'),
-                                modifiers: KeyModifiers::CONTROL,
-                                kind: KeyEventKind::Press,
-                                ..
-                            }) => ReadEvent::Suspend,
-                            event => ReadEvent::Terminal(event),
-                        };
-                        if sender.blocking_send(Ok(event)).is_err() {
-                            return Ok(());
-                        }
-                        continue;
+                for event in &events {
+                    if event.token() == STOP {
+                        return Ok(());
                     }
-                }
-                let mut fds = [
-                    pollfd {
-                        fd: commands.as_raw_fd(),
-                        events: POLLIN,
-                        revents: 0,
-                    },
-                    pollfd {
-                        fd: terminal.as_raw_fd(),
-                        events: if stopped { 0 } else { POLLIN },
-                        revents: 0,
-                    },
-                ];
-                match poll(&mut fds, None) {
-                    Err(filedescriptor::Error::Poll(error) | filedescriptor::Error::Io(error))
-                        if error.kind() == io::ErrorKind::Interrupted =>
-                    {
-                        continue;
+                    if event.is_read_closed() || event.is_error() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "the terminal closed",
+                        ));
                     }
-                    result => {
-                        result.map_err(io::Error::other)?;
-                    }
-                }
-                if fds[1].revents & (POLLHUP | POLLERR) != 0
-                    || (fds[1].revents & POLLIN != 0 && rustix::io::write(&terminal, &[]).is_err())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "the terminal closed",
-                    ));
+                    listener.input.notify_one();
                 }
             }
-        })();
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(error));
+        });
+        Ok(Self { ready, driver })
+    }
+
+    async fn read(&mut self, data: &mut Vec<u8>) -> io::Result<()> {
+        data.reserve(4096);
+        loop {
+            match rustix::io::retry_on_intr(|| {
+                rustix::io::read(io::stdin(), rustix::buffer::spare_capacity(data))
+            }) {
+                Ok(0) | Err(rustix::io::Errno::AGAIN) => tokio::select! {
+                    result = &mut self.driver => return result?,
+                    () = self.ready.input.notified() => {}
+                },
+                Ok(_) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
         }
-    });
-    Ok(InputReader {
-        events,
-        pending: Default::default(),
-        wake,
-        paused,
-        resize,
-        thread: Some(thread),
-        terminations: Some(terminations),
-        job_control,
-    })
+    }
 }
 
-#[cfg(test)]
-mod tests;
+impl Drop for Stdin {
+    fn drop(&mut self) {
+        let _ = self.ready.stop.wake();
+    }
+}

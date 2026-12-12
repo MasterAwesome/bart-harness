@@ -2,14 +2,14 @@ use super::*;
 
 impl App {
     pub(super) fn prepare_or_commit(&mut self, delivery: Delivery) {
-        if self.active_task(Kind::Open) {
+        if self.opening() {
             self.set_status(StatusKind::Info, "session opening is still running");
             return;
         }
         if !self.drafts.composer.has_meaningful_input() {
             return;
         }
-        if !self.draft_fits(None) {
+        if self.draft_room(None).is_none() {
             self.set_status(StatusKind::Info, INPUT_FULL);
             return;
         }
@@ -28,19 +28,23 @@ impl App {
             self.start_task(Task::Attach(path));
             return;
         }
-        if self.drafts.composer.needs_save()
-            || self.drafts.composer.text().starts_with('/')
-            || !paste::references(self.drafts.composer.text()).is_empty()
+        if self.drafts.composer.text().starts_with('/')
+            || paste::references(self.drafts.composer.text())
+                .next()
+                .is_some()
         {
             return self.prepare_input(delivery);
         }
+        let Some(text) = self.drafts.composer.draft().ready() else {
+            return self.prepare_input(delivery);
+        };
         self.commit_prepared_input(
             PreparedInput {
-                text: self.drafts.composer.text_with_references(),
+                text,
                 skills: Vec::new(),
             },
             delivery,
-        )
+        );
     }
 
     fn prepare_input(&mut self, delivery: Delivery) {
@@ -50,7 +54,7 @@ impl App {
         }
         if let Some(session) = &self.session {
             self.start_task(Task::Prepare {
-                composer: self.drafts.composer.clone(),
+                draft: self.drafts.composer.draft().clone(),
                 artifacts: session.context.artifacts(),
                 delivery,
             });
@@ -58,7 +62,7 @@ impl App {
     }
 
     pub(super) fn input_prepared(&mut self, preparation: Preparation) {
-        if self.drafts.composer.text() != preparation.draft {
+        if !self.drafts.composer.prepared(preparation.draft) {
             self.set_status(
                 StatusKind::Info,
                 "draft changed while preparing; press Enter to send",
@@ -69,7 +73,6 @@ impl App {
             return;
         }
         self.transcript.add_paste_previews(preparation.previews);
-        self.drafts.composer = preparation.composer;
         match preparation.result {
             Ok(prepared)
                 if !matches!(self.surface, Some(Surface::Picker(_)))
@@ -92,15 +95,10 @@ impl App {
             pasted_bytes: self.drafts.composer.pasted_bytes(),
             skills: prepared.skills,
         };
-        if !inputs_fit(
-            self.drafts
-                .queued
-                .iter()
-                .chain(&self.drafts.steers)
-                .map(|pending| &pending.input)
-                .chain([&input]),
-            InputSize::default(),
-        ) {
+        if InputSize::default()
+            .remaining(self.drafts.inputs().chain([&input]))
+            .is_none()
+        {
             self.set_status(StatusKind::Info, INPUT_FULL);
             return;
         }
@@ -143,36 +141,40 @@ impl App {
     pub(super) fn restore_steers(&mut self, unsent: Vec<Input>) {
         self.drafts.steers.clear();
 
-        if unsent.is_empty() {
-            return;
-        }
-        let text_bytes = unsent
-            .iter()
-            .map(|input| paste::content_bytes(&input.text))
-            .sum::<usize>()
-            + unsent.len()
-            - 1
-            + self.drafts.composer.content_bytes()
-            + usize::from(!self.drafts.composer.is_empty());
-        if text_bytes <= MAX_DRAFT_BYTES {
-            let merged = merge(unsent.clone(), "\n");
-            let append = self.drafts.composer.clone();
-            if self.restore_draft(&merged.text) {
-                if !append.is_empty() && !self.drafts.composer.insert("\n") {
-                    self.drafts.composer = append;
-                } else {
-                    self.drafts.media.extend(merged.media);
+        let text: std::borrow::Cow<'_, str> = match unsent.as_slice() {
+            [] => return,
+            [input] => input.text.as_str().into(),
+            inputs => inputs
+                .iter()
+                .map(|input| input.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into(),
+        };
+        match self.drafts.restored_composer(&text) {
+            Ok(mut restored) => {
+                let append = &self.drafts.composer;
+                if restored.content_bytes()
+                    + append.content_bytes()
+                    + usize::from(!append.is_empty())
+                    <= MAX_DRAFT_BYTES
+                    && (append.is_empty() || restored.insert("\n"))
+                {
                     if !append.is_empty() {
-                        self.drafts.composer.append(append);
+                        restored.append(std::mem::take(&mut self.drafts.composer));
                     }
+                    self.set_restored_composer(restored);
+                    self.drafts
+                        .media
+                        .extend(unsent.into_iter().flat_map(|input| input.media));
                     return;
                 }
+                self.set_status(StatusKind::Info, "refused steers returned to the queue; together they exceed the 1 MiB draft limit");
             }
-        } else {
-            self.set_status(
-                StatusKind::Info,
-                "refused steers returned to the queue; together they exceed the 1 MiB draft limit",
-            );
+            Err(error) => self.set_status(
+                StatusKind::Error,
+                format!("steers returned to the queue; cannot restore draft: {error}"),
+            ),
         }
         let pending: Vec<_> = unsent
             .into_iter()
@@ -198,46 +200,43 @@ impl App {
         self.cancel_task(Kind::Prepare);
         self.cancel_task(Kind::Image);
         self.transcript
-            .add_paste_previews(composer.paste_previews());
+            .add_paste_previews(composer.draft().paste_previews());
         self.drafts.composer = composer;
     }
 
     pub(super) fn recall_pending(&mut self) {
-        let (steering, pending) = match (self.drafts.queued.last(), self.drafts.steers.last()) {
-            (Some(queued), Some(steered)) if steered.order > queued.order => (true, steered),
-            (Some(queued), _) => (false, queued),
-            (None, Some(steered)) => (true, steered),
-            (None, None) => return,
+        let queued = self.drafts.queued.last();
+        let steer = self
+            .drafts
+            .steers
+            .last()
+            .filter(|steer| queued.is_none_or(|queued| steer.order > queued.order));
+        let Some(input) = steer
+            .map(|item| &*item.input)
+            .or_else(|| queued.map(|item| &item.input))
+        else {
+            return;
         };
-        let composer = match self.drafts.restored_composer(&pending.input.text) {
+        let composer = match self.drafts.restored_composer(&input.text) {
             Ok(composer) => composer,
             Err(error) => {
                 self.set_status(StatusKind::Error, format!("cannot restore draft: {error}"));
                 return;
             }
         };
-        if steering {
+        if let Some(steer) = steer {
             self.effects.push(Effect::RecallSteer {
-                input: pending.input.clone(),
+                id: steer.input.id(),
                 composer,
             });
-        } else {
-            self.restore_pending(false, composer);
+        } else if let Some(pending) = self.drafts.queued.pop() {
+            self.restore_pending(composer, pending.input.media);
         }
     }
 
-    pub(super) fn restore_pending(&mut self, steering: bool, composer: Composer) {
-        let pending = if steering {
-            self.drafts.steers.pop()
-        } else {
-            self.drafts.queued.pop()
-        }
-        .expect("pending input was just inspected");
-        if self.turn.as_ref().and_then(|turn| turn.start_input) == Some(pending.order) {
-            self.turn = None;
-        }
+    pub(super) fn restore_pending(&mut self, composer: Composer, media: Vec<InlineMedia>) {
         self.set_restored_composer(composer);
-        self.drafts.media = pending.input.media;
+        self.drafts.media = media;
         self.drafts.browsing = None;
     }
 
@@ -247,20 +246,27 @@ impl App {
             (Some((index, _)), true) => index.saturating_sub(1),
             (Some((index, _)), false) if index + 1 < self.drafts.sent.len() => index + 1,
             (Some(_), false) => {
-                let (_, draft) = self.drafts.browsing.take().expect("browsing");
-                self.drafts.composer = draft;
-                self.cancel_task(Kind::Image);
+                if let Some((_, draft)) = self.drafts.browsing.take() {
+                    self.drafts.composer = draft;
+                    self.cancel_task(Kind::Image);
+                }
                 return;
             }
             _ => return,
         };
-        let draft = match self.drafts.browsing.take() {
-            Some((_, draft)) => draft,
-            None => self.drafts.composer.clone(),
-        };
-        let text = self.drafts.sent[index].clone();
-        self.restore_draft(&text);
-        self.drafts.browsing = Some((index, draft));
+        match self.drafts.restored_composer(&self.drafts.sent[index]) {
+            Ok(composer) => {
+                let draft = match self.drafts.browsing.take() {
+                    Some((_, draft)) => draft,
+                    None => std::mem::take(&mut self.drafts.composer),
+                };
+                self.set_restored_composer(composer);
+                self.drafts.browsing = Some((index, draft));
+            }
+            Err(error) => {
+                self.set_status(StatusKind::Error, format!("cannot restore draft: {error}"));
+            }
+        }
     }
 
     pub(super) fn paste_visible(&mut self, text: &str) {
@@ -269,30 +275,33 @@ impl App {
             if let Err(reason) = picker.paste(text) {
                 self.set_status(StatusKind::Info, reason);
             }
-        } else if matches!(self.surface, Some(Surface::Approval(_))) {
-            self.set_status(StatusKind::Info, "paste refused during approval");
+        } else if let Some(Surface::Approval(approval)) = &mut self.surface {
+            if text == SETTINGS_COMMAND {
+                approval.command = Some(text.to_owned());
+            } else {
+                self.set_status(
+                    StatusKind::Info,
+                    "only /settings can be pasted during approval",
+                );
+            }
         } else {
             self.paste(text);
         }
     }
 
     fn paste(&mut self, text: &str) {
-        let folds = paste::folds(&paste::normalize(text));
-        if folds && self.drafts.next_paste == usize::MAX {
-            self.set_status(StatusKind::Info, "paste numbering exhausted; paste refused");
-            return;
-        }
-        let draft = self.drafts.composer.clone();
-        if !self.drafts.composer.paste(text, self.drafts.next_paste) {
-            self.set_status(
-                StatusKind::Info,
-                "paste or draft exceeds 1 MiB; paste refused",
-            );
-        } else if !self.draft_fits(None) {
-            self.drafts.composer = draft;
+        let Some(room) = self.draft_room(None) else {
             self.set_status(StatusKind::Info, INPUT_FULL);
-        } else if folds {
-            self.drafts.next_paste += 1;
+            return;
+        };
+        match self
+            .drafts
+            .composer
+            .paste(text, self.drafts.next_paste, room)
+        {
+            Ok(true) => self.drafts.next_paste += 1,
+            Ok(false) => {}
+            Err(reason) => self.set_status(StatusKind::Info, reason),
         }
     }
 
@@ -305,12 +314,13 @@ impl App {
                 |(kind, _)| if kind == "application" { "file" } else { kind },
             );
         image.label = format!("[{kind} {}]", self.drafts.next_image);
-        let draft = self.drafts.composer.clone();
-        if !self.drafts.composer.insert(&image.label) {
-            self.set_status(StatusKind::Info, "draft limit is 1 MiB; attachment refused");
-        } else if !self.draft_fits(Some(&image)) {
-            self.drafts.composer = draft;
+        if self
+            .draft_room(Some(&image))
+            .is_none_or(|room| image.label.len() > room)
+        {
             self.set_status(StatusKind::Info, INPUT_FULL);
+        } else if !self.drafts.composer.insert(&image.label) {
+            self.set_status(StatusKind::Info, "draft limit is 1 MiB; attachment refused");
         } else {
             self.drafts.next_image += 1;
             self.drafts.media.push(image);
@@ -337,19 +347,13 @@ impl App {
         }
     }
 
-    fn draft_fits(&self, extra: Option<&InlineMedia>) -> bool {
-        inputs_fit(
-            self.drafts
-                .queued
-                .iter()
-                .chain(&self.drafts.steers)
-                .map(|pending| &pending.input),
-            InputSize::draft(
-                self.drafts.composer.text(),
-                self.drafts.media.iter().chain(extra),
-            )
-            .with_pastes(self.drafts.composer.pasted_bytes()),
+    fn draft_room(&self, extra: Option<&InlineMedia>) -> Option<usize> {
+        InputSize::draft(
+            self.drafts.composer.text(),
+            self.drafts.media.iter().chain(extra),
         )
+        .with_pastes(self.drafts.composer.pasted_bytes())
+        .remaining(self.drafts.inputs())
     }
 
     pub(super) fn remember_input(&mut self, text: String) {
@@ -363,15 +367,14 @@ impl App {
     }
 
     pub(super) fn mentions(&self) -> Vec<crate::tui::mention::Found> {
-        match (self.drafts.composer.mention(), &self.drafts.files) {
-            (Some(query), Some(files))
-                if !self.drafts.mention_closed
-                    && !matches!(self.surface, Some(Surface::Picker(_))) =>
-            {
-                files.matches(query)
-            }
-            _ => Vec::new(),
+        if !self.drafts.mention_closed
+            && !matches!(self.surface, Some(Surface::Picker(_)))
+            && let Some(files) = &self.drafts.files
+            && let Some(query) = self.drafts.composer.mention()
+        {
+            return files.matches(query);
         }
+        Vec::new()
     }
 
     pub(super) fn wants_files(&mut self) -> bool {
@@ -395,7 +398,7 @@ impl App {
         }
     }
 
-    pub(in crate::tui) fn load_skills(&mut self) {
+    pub(super) fn load_skills(&mut self) {
         self.start_task(Task::Skills);
     }
 

@@ -79,7 +79,7 @@ impl<'a> Entries<'a> {
         }
     }
 
-    pub(super) fn read_timed(&mut self) -> io::Result<Option<Timed<Entry>>> {
+    fn read_line(&mut self) -> io::Result<bool> {
         self.line.clear();
         let length = (&mut self.reader)
             .take(MAX_LINE_BYTES + 1)
@@ -92,21 +92,48 @@ impl<'a> Entries<'a> {
             ));
         }
         if self.line.last() != Some(&b'\n') {
-            return Ok(None);
+            return Ok(false);
         }
         if self.index == 0 {
             check_header(&self.line)?;
         }
+        self.index += 1;
+        Ok(true)
+    }
+
+    pub(super) fn last_name(mut self) -> io::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Name<'a> {
+            event: &'a str,
+            data: String,
+        }
+        let mut last = None;
+        while self.read_line()? {
+            if let Ok(Name {
+                event: "name",
+                data,
+            }) = serde_json::from_slice(&self.line)
+            {
+                last = Some(data);
+            }
+        }
+        Ok(last)
+    }
+
+    pub(super) fn read_timed(&mut self) -> io::Result<Option<Timed<Entry>>> {
+        let index = self.index;
+        if !self.read_line()? {
+            return Ok(None);
+        }
         let entry: Timed<Entry> =
-            serde_json::from_slice(&self.line).map_err(|error| corrupt(self.index, &error))?;
-        if self.index > 0 && matches!(entry.entry, Entry::Session(_)) {
+            serde_json::from_slice(&self.line).map_err(|error| corrupt(index, &error))?;
+        if index > 0 && matches!(entry.entry, Entry::Session(_)) {
             return Err(io::Error::other(format!(
                 "the record has a second session header at line {}",
-                self.index + 1
+                self.index
             )));
         }
         self.complete = self.consumed;
-        self.index += 1;
         Ok(Some(entry))
     }
 }
@@ -149,6 +176,8 @@ pub(super) struct Timed<T> {
     #[serde(flatten)]
     pub(super) entry: T,
     pub(super) time_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) serial_tools: bool,
 }
 
 pub(super) fn corrupt(index: usize, error: &serde_json::Error) -> io::Error {

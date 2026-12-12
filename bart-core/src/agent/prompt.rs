@@ -5,7 +5,7 @@ use crate::{
     tool::{self, Context},
 };
 
-const MAX_PROJECT_INSTRUCTIONS_BYTES: u64 = 64 * 1024;
+const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 const PROJECT_HEADER: &str = concat!("\n\n", bart!(const Project, "AGENTS.md"), "\n");
 const PROJECT_TRUST_EXCEPTION: &str = concat!(
     " (and, below, the project's standing instructions in `",
@@ -47,8 +47,11 @@ impl Instructions {
         Self { project, text }
     }
 
-    pub(super) fn refresh(&mut self, context: &Context) {
-        self.text = render(context, &self.project);
+    pub(super) fn refresh(&mut self, context: &Context) -> bool {
+        let next = render(context, &self.project);
+        let changed = next != self.text;
+        self.text = next;
+        changed
     }
 
     pub(super) fn as_str(&self) -> &str {
@@ -59,8 +62,8 @@ impl Instructions {
 fn render(context: &Context, project: &str) -> String {
     let restrictions = match context.confinement() {
         tool::Confinement::Unrestricted => "",
-        tool::Confinement::Jailed(tool::Network::On, _) => "Sandbox: on.\n",
-        tool::Confinement::Jailed(tool::Network::Off, _) => "Sandbox: on. Network: off.\n",
+        tool::Confinement::Jailed(tool::Network::On) => "Sandbox: on.\n",
+        tool::Confinement::Jailed(tool::Network::Off) => "Sandbox: on. Network: off.\n",
     };
     let project_exception = if project.starts_with(PROJECT_HEADER) {
         PROJECT_TRUST_EXCEPTION
@@ -90,9 +93,8 @@ fn render(context: &Context, project: &str) -> String {
 pub(super) fn project(cwd: &Path) -> String {
     let path = cwd.join("AGENTS.md");
     let agents = crate::persist::open(&path).and_then(|file| {
-        let mut bytes = crate::persist::prefix(&file, MAX_PROJECT_INSTRUCTIONS_BYTES + 1)?;
-        let limit =
-            usize::try_from(MAX_PROJECT_INSTRUCTIONS_BYTES).expect("the limit fits in memory");
+        let limit = MAX_PROJECT_INSTRUCTIONS_BYTES;
+        let mut bytes = crate::persist::prefix(&file, limit as u64 + 1)?;
         let truncated = bytes.len() > limit;
         bytes.truncate(limit);
         let contents = match str::from_utf8(&bytes) {
@@ -180,7 +182,7 @@ mod tests {
     fn project_truncation_marks_utf8_safe_prefix_and_original_recovery_path() {
         let dir = TempDir::new("project-truncation");
         let path = dir.path().join("AGENTS.md");
-        let limit = MAX_PROJECT_INSTRUCTIONS_BYTES as usize;
+        let limit = MAX_PROJECT_INSTRUCTIONS_BYTES;
         let exact = "a".repeat(limit);
         std::fs::write(&path, &exact).unwrap();
         let loaded = project(dir.path());
@@ -243,7 +245,7 @@ mod tests {
             initial.join("AGENTS.md"),
             format!(
                 "Preserve original project rule.{}",
-                "x".repeat(MAX_PROJECT_INSTRUCTIONS_BYTES as usize)
+                "x".repeat(MAX_PROJECT_INSTRUCTIONS_BYTES)
             ),
         )
         .unwrap();

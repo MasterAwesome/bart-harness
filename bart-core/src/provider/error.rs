@@ -212,79 +212,67 @@ impl std::error::Error for Error {
 }
 
 pub(super) async fn http_error(response: reqwest::Response) -> Error {
-    let status = response.status();
-    let reset = exhausted_reset(response.headers());
-    let response_retry_after = response
-        .headers()
-        .get(header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let rejection = Rejection::new(response.status(), response.headers());
     let collected = crate::http_body::read(
         response,
         MAX_ERROR_BODY_BYTES,
-        crate::http_body::Mode::Excerpt,
         time::Instant::now() + ERROR_BODY_TIMEOUT,
     )
     .await;
-    let (body, complete) = match collected {
-        crate::http_body::Body::Complete(body) => (body, true),
-        crate::http_body::Body::Excerpt { bytes, .. } => (bytes, false),
-    };
-    from_http_parts(
-        status,
-        reset,
-        response_retry_after.as_deref(),
-        &body,
-        complete,
-    )
+    rejection.body(collected.as_deref().ok())
 }
 
-pub(super) fn from_http(
-    status: StatusCode,
-    headers: &header::HeaderMap,
-    body: &[u8],
-    complete: bool,
-) -> Error {
-    let reset = exhausted_reset(headers);
-    let retry_after = headers
-        .get(header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok());
-    from_http_parts(status, reset, retry_after, body, complete)
-}
-
-fn from_http_parts(
+pub(super) struct Rejection {
     status: StatusCode,
     reset: Option<i64>,
-    retry_after: Option<&str>,
-    body: &[u8],
-    complete: bool,
-) -> Error {
-    let now = unix_now();
-    if complete
-        && status == StatusCode::BAD_REQUEST
-        && serde_json::from_slice::<Value>(body).is_ok_and(|parsed| is_context_overflow(&parsed))
-    {
-        return Error::ContextOverflow(error_message(body, now));
-    }
-    Error::Http {
-        status,
-        message: if complete {
-            error_message(body, now)
-        } else {
-            format!("{} [incomplete HTTP body]", String::from_utf8_lossy(body))
-        },
-        retry: http_retry(
+    retry_after: Option<String>,
+}
+
+impl Rejection {
+    pub(super) fn new(status: StatusCode, headers: &header::HeaderMap) -> Self {
+        Self {
             status,
-            retry_after,
-            if complete { body } else { &[] },
-            reset,
-            now,
-        ),
+            reset: exhausted_reset(headers),
+            retry_after: headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        }
+    }
+
+    pub(super) fn body(self, body: Option<&[u8]>) -> Error {
+        match body {
+            Some(bytes) => self.event(&serde_json::from_slice(bytes).unwrap_or_default()),
+            None => self.failure(&Value::Null, "[incomplete HTTP body]".into(), unix_now()),
+        }
+    }
+
+    pub(super) fn event(self, event: &Value) -> Error {
+        let now = unix_now();
+        let error = &event["error"];
+        let message = error_message(event, now);
+        if self.status == StatusCode::BAD_REQUEST && is_context_overflow(error) {
+            return Error::ContextOverflow(message);
+        }
+        self.failure(error, message, now)
+    }
+
+    fn failure(self, error: &Value, message: String, now: i64) -> Error {
+        Error::Http {
+            status: self.status,
+            message,
+            retry: http_retry(
+                self.status,
+                self.retry_after.as_deref(),
+                error,
+                self.reset,
+                now,
+            ),
+        }
     }
 }
 
-fn is_context_overflow(parsed: &Value) -> bool {
-    let error = &parsed["error"];
+fn is_context_overflow(error: &Value) -> bool {
     if error["code"] == CONTEXT_LENGTH_EXCEEDED {
         return true;
     }
@@ -310,12 +298,10 @@ fn exhausted_reset(headers: &header::HeaderMap) -> Option<i64> {
 fn http_retry(
     status: StatusCode,
     retry_after: Option<&str>,
-    body: &[u8],
+    error: &Value,
     header_reset: Option<i64>,
     now: i64,
 ) -> Retry {
-    let body = serde_json::from_slice::<Value>(body).unwrap_or_default();
-    let error = &body["error"];
     let named = |names: &[&str]| {
         [&error["type"], &error["code"]]
             .into_iter()
@@ -374,13 +360,22 @@ fn retry_after_wait(value: &str, now: i64) -> Option<Duration> {
     Some(Duration::from_secs((at - now).max(0).cast_unsigned()))
 }
 
-fn error_message(body: &[u8], now: i64) -> String {
-    let text = String::from_utf8_lossy(body);
-    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-        return text.into_owned();
-    };
-    let error = &parsed["error"];
-    let mut message = error["message"].as_str().unwrap_or(&text).to_owned();
+fn error_message(event: &Value, now: i64) -> String {
+    let error = &event["error"];
+    let mut message = [
+        &error["message"],
+        &event["message"],
+        &error["detail"],
+        &event["detail"],
+        &error["code"],
+        &error["type"],
+        &error["status"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|message| !message.trim().is_empty())
+    .unwrap_or("provider returned no structured error details")
+    .to_owned();
     if let Some(resets_at) = error["resets_at"].as_i64() {
         let wait = resets_at.saturating_sub(now).max(0);
         let _ = write!(
@@ -399,6 +394,39 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn http_failures_report_structured_diagnostics_without_dumping_bodies() {
+        for (body, expected) in [
+            (
+                r#"{"detail":"deployment unavailable"}"#,
+                "deployment unavailable",
+            ),
+            (
+                r#"{"error":{"detail":"missing model","code":"invalid"}}"#,
+                "missing model",
+            ),
+            (
+                r#"{"message":"try again","detail":"secondary"}"#,
+                "try again",
+            ),
+            (
+                r#"{"detail":{"debug":"private"},"error":{"code":"invalid"}}"#,
+                "invalid",
+            ),
+            (
+                "<html>private</html>",
+                "provider returned no structured error details",
+            ),
+        ] {
+            let error = Rejection::new(StatusCode::BAD_REQUEST, &HeaderMap::new())
+                .body(Some(body.as_bytes()));
+            assert_eq!(
+                error.to_string(),
+                format!("HTTP 400 Bad Request: {expected}")
+            );
+        }
+    }
 
     #[test]
     fn http_400_context_overflow_detected_for_openai_anthropic_and_gemini() {
@@ -426,7 +454,7 @@ mod tests {
         ];
         for body in cases {
             let bytes = serde_json::to_vec(&body).unwrap();
-            let err = from_http(StatusCode::BAD_REQUEST, &HeaderMap::new(), &bytes, true);
+            let err = Rejection::new(StatusCode::BAD_REQUEST, &HeaderMap::new()).body(Some(&bytes));
             assert!(
                 matches!(err, Error::ContextOverflow(_)),
                 "expected ContextOverflow for {body}, got {err:?}"

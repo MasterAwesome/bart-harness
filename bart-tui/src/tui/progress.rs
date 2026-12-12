@@ -108,18 +108,13 @@ impl Progress {
     pub(super) fn status(&self, total: Duration) -> String {
         let now = Instant::now();
         let in_phase = now.saturating_duration_since(self.since).as_secs();
+        let throughput = |label| format!("{label} · ~{:.0} t/s · {in_phase}s", self.rate.speed());
         let state = match self.phase {
             Phase::Waiting => format!("waiting · {in_phase}s"),
             Phase::Compacting if !self.received => format!("compacting · {in_phase}s"),
-            Phase::Compacting | Phase::Generating | Phase::ToolCall => {
-                let label = match self.phase {
-                    Phase::Compacting => "compacting",
-                    Phase::Generating => "generating",
-                    Phase::ToolCall => "writing tool call",
-                    _ => unreachable!(),
-                };
-                format!("{label} · ~{:.0} t/s · {in_phase}s", self.rate.speed())
-            }
+            Phase::Compacting => throughput("compacting"),
+            Phase::Generating => throughput("generating"),
+            Phase::ToolCall => throughput("writing tool call"),
             Phase::Reasoning => format!("reasoning · {in_phase}s"),
             Phase::Python => format!("running Python · {in_phase}s"),
             Phase::Retry(until) => format!(

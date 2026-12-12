@@ -648,7 +648,7 @@ async fn toggling_a_server_stops_or_starts_it_and_persists() {
 #[tokio::test]
 #[ignore = "needs a systemd user session and bubblewrap"]
 async fn jailed_stdio_servers_run_confined_with_their_environment() {
-    use crate::tool::{Confinement, Escape, Network};
+    use crate::tool::{Confinement, Network};
     let dir = TempDir::new("mcp-jail");
     let project = dir.path().join("project");
     std::fs::create_dir(&project).unwrap();
@@ -669,10 +669,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
     for network in [Network::On, Network::Off] {
         let mcp = Registry::start(
             &config,
-            crate::tool::test_support::place(
-                &project,
-                Confinement::Jailed(network, Escape::Withheld),
-            ),
+            crate::tool::test_support::place(&project, Confinement::Jailed(network)),
             &Client::new(),
             &Store::new(dir.path().join("auth.json")),
         );
@@ -725,7 +722,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             crate::tool::test_support::executable(),
             project.join("spill"),
             1000,
-            Confinement::Jailed(network, Escape::Withheld),
+            Confinement::Jailed(network),
             Arc::clone(&mcp),
         )
         .unwrap();
@@ -756,7 +753,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             "the replacement uses the new confinement"
         );
         context
-            .reconfine(Confinement::Jailed(network, Escape::Withheld), Arc::default)
+            .reconfine(Confinement::Jailed(network), Arc::default)
             .await
             .1
             .unwrap();
@@ -779,7 +776,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
 
 #[tokio::test]
 async fn network_off_disables_remote_servers_before_resolution_or_connection() {
-    use crate::tool::{Confinement, Escape, Network};
+    use crate::tool::{Confinement, Network};
     let dir = TempDir::new("mcp-remote-policy");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config::parse(
@@ -793,10 +790,7 @@ async fn network_off_disables_remote_servers_before_resolution_or_connection() {
     .unwrap();
     let mcp = Registry::start(
         &config,
-        crate::tool::test_support::place(
-            dir.path(),
-            Confinement::Jailed(Network::Off, Escape::Withheld),
-        ),
+        crate::tool::test_support::place(dir.path(), Confinement::Jailed(Network::Off)),
         &Client::new(),
         &Store::new(dir.path().join("auth.json")),
     );

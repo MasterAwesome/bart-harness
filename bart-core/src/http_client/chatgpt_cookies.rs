@@ -93,7 +93,9 @@ mod tests {
 
     #[test]
     fn allowlists_and_isolates_infrastructure_cookies_per_account() {
-        let url = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let provider =
+            crate::provider::Provider::named("chatgpt", std::path::Path::new("")).unwrap();
+        let url = provider.endpoint().unwrap();
         let mut headers = HeaderMap::new();
         headers.append(
             SET_COOKIE,
@@ -107,23 +109,26 @@ mod tests {
             SET_COOKIE,
             HeaderValue::from_static("__Secure-next-auth.session-token=secret; Path=/; Secure"),
         );
-        store("acct-cookie-a", &url, &headers);
+        store("acct-cookie-a", url, &headers);
 
-        let value = header("acct-cookie-a", &url).unwrap();
+        let value = header("acct-cookie-a", url).unwrap();
         assert!(value.is_sensitive());
         let mut pairs: Vec<_> = value.to_str().unwrap().split("; ").collect();
         pairs.sort_unstable();
         assert_eq!(pairs, ["__cflb=edge1", "__oailb=route1"]);
 
-        assert_eq!(header("acct-cookie-b", &url), None);
+        assert_eq!(header("acct-cookie-b", url), None);
 
-        for blocked in [
-            "http://chatgpt.com/backend-api/codex/responses",
-            "https://api.openai.com/v1/responses",
-            "https://evilchatgpt.com/backend-api/codex/responses",
+        let mut insecure = url.clone();
+        insecure.set_scheme("http").unwrap();
+        assert_eq!(header("acct-cookie-a", &insecure), None);
+        let mut unrelated = url.clone();
+        for host in [
+            "fixture.invalid".into(),
+            format!("unrelated{}", url.host_str().unwrap()),
         ] {
-            let blocked = Url::parse(blocked).unwrap();
-            assert_eq!(header("acct-cookie-a", &blocked), None);
+            unrelated.set_host(Some(&host)).unwrap();
+            assert_eq!(header("acct-cookie-a", &unrelated), None);
         }
 
         let mut clear = HeaderMap::new();
@@ -131,13 +136,13 @@ mod tests {
             SET_COOKIE,
             HeaderValue::from_static("__oailb=; Path=/backend-api; Max-Age=0; Secure"),
         );
-        store("acct-cookie-a", &url, &clear);
+        store("acct-cookie-a", url, &clear);
         assert_eq!(
-            header("acct-cookie-a", &url),
+            header("acct-cookie-a", url),
             Some(HeaderValue::from_static("__cflb=edge1"))
         );
 
         remove("acct-cookie-a");
-        assert_eq!(header("acct-cookie-a", &url), None);
+        assert_eq!(header("acct-cookie-a", url), None);
     }
 }

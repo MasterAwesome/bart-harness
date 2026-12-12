@@ -2,14 +2,13 @@ use std::io::{self, Cursor};
 
 use serde_json::Value;
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStderr, ChildStdin, ChildStdout},
 };
 
 use super::{
     capture::{Effects, diff},
     helpers::ProgramTask,
-    host::End,
     jsonl,
     protocol::{Helper, HostMessage, PythonMessage},
 };
@@ -25,7 +24,7 @@ pub(super) struct Channel {
 
 impl Channel {
     pub(super) async fn reply(&mut self, message: &HostMessage<'_>) -> io::Result<()> {
-        self.exchange.queue(message);
+        self.exchange.queue(message)?;
         self.send().await
     }
 
@@ -35,11 +34,10 @@ impl Channel {
 }
 
 pub(super) struct CellOutput {
-    pub(super) marker: Vec<u8>,
-    pub(super) barrier: Vec<u8>,
+    marker: Vec<u8>,
+    barrier: Vec<u8>,
+    bytes: Vec<u8>,
     pub(super) synchronized: u64,
-    pub(super) pending: Vec<u8>,
-    pub(super) output: Vec<u8>,
     pub(super) ended: bool,
 }
 
@@ -48,19 +46,36 @@ pub(super) struct Exchange {
     pub(super) done: Option<bool>,
     pub(super) awaiting: bool,
     pub(super) cancelled: bool,
-    pub(super) unsent: Cursor<Vec<u8>>,
+    unsent: Cursor<Vec<u8>>,
 }
 
 impl Exchange {
-    pub(super) fn queue(&mut self, message: &HostMessage<'_>) {
-        self.awaiting = false;
-        let mut line = serde_json::to_vec(message).expect("host messages serialize");
+    pub(super) fn queue(&mut self, message: &HostMessage<'_>) -> io::Result<()> {
+        let line = self.unsent.get_mut();
+        line.clear();
+        serde_json::to_writer(&mut *line, message).map_err(io::Error::other)?;
         line.push(b'\n');
-        self.unsent = Cursor::new(line);
+        self.unsent.set_position(0);
+        self.awaiting = false;
+        Ok(())
     }
 }
 
 impl CellOutput {
+    pub(super) fn new(marker: &[u8]) -> Self {
+        Self {
+            marker: [b"\n", marker, b"\n"].concat(),
+            barrier: [b"\0", marker, b":remaining\0"].concat(),
+            bytes: Vec::with_capacity(64 * 1024),
+            synchronized: 0,
+            ended: false,
+        }
+    }
+
+    pub(super) async fn read(&mut self, output: &mut ChildStderr) -> io::Result<usize> {
+        output.read_buf(&mut self.bytes).await
+    }
+
     pub(super) fn capture(
         &mut self,
         collector: &mut Collector,
@@ -68,63 +83,62 @@ impl CellOutput {
     ) {
         self.take_output(|bytes| stream.render(bytes, |line, end| collector.part(line, end)));
     }
-    pub(super) fn take_output(&mut self, mut sink: impl FnMut(&[u8])) {
-        if self.ended {
+
+    fn take_output(&mut self, mut sink: impl FnMut(&[u8])) {
+        if self.ended || self.bytes.is_empty() {
             return;
         }
-        let output = &mut self.output;
-        while let Some(at) = output
-            .windows(self.barrier.len())
-            .position(|window| window == self.barrier)
-        {
-            sink(&output[..at]);
-            output.drain(..at + self.barrier.len());
+        let end = memchr::memmem::find(&self.bytes, &self.marker);
+        let mut data = &self.bytes[..end.unwrap_or(self.bytes.len())];
+        while let Some(at) = memchr::memmem::find(data, &self.barrier) {
+            sink(&data[..at]);
+            data = &data[at + self.barrier.len()..];
             self.synchronized += 1;
         }
-        if let Some(at) = output
-            .windows(self.marker.len())
-            .position(|window| window == self.marker)
-        {
-            sink(&output[..at]);
-            self.pending = output.split_off(at + self.marker.len());
-            output.clear();
+        let consumed = if let Some(at) = end {
+            sink(data);
             self.ended = true;
+            at + self.marker.len()
         } else {
-            let kept = [&self.marker, &self.barrier]
-                .into_iter()
-                .map(|marker| {
-                    (1..marker.len().min(output.len() + 1))
-                        .rev()
-                        .find(|&n| output.ends_with(&marker[..n]))
-                        .unwrap_or(0)
-                })
-                .max()
-                .unwrap_or(0);
-            let rest = output.split_off(output.len() - kept);
-            sink(output);
-            *output = rest;
+            let kept = partial(data, &self.marker).max(partial(data, &self.barrier));
+            sink(&data[..data.len() - kept]);
+            self.bytes.len() - kept
+        };
+        self.bytes.drain(..consumed);
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        collector: &mut Collector,
+        stream: &mut crate::tool::live::Stream,
+    ) {
+        if !self.ended {
+            stream.render(&self.bytes, |line, end| collector.part(line, end));
+            self.bytes.clear();
         }
     }
 }
 
+fn partial(data: &[u8], marker: &[u8]) -> usize {
+    let tail = &data[data.len().saturating_sub(marker.len())..];
+    memchr::memrchr(marker[0], tail)
+        .map(|at| &tail[at..])
+        .filter(|suffix| marker.starts_with(suffix))
+        .map_or(0, <[u8]>::len)
+}
+
 pub(super) enum Transition {
     Continue,
-    End(End),
     Call(Helper),
     Activity(super::protocol::Activity),
 }
 
 pub(super) async fn transition(
-    read: std::io::Result<usize>,
+    reply: PythonMessage,
     channel: &mut Channel,
     effects: &mut Effects,
 ) -> std::io::Result<Transition> {
-    if read? == 0 {
-        return Ok(Transition::End(End::Exited));
-    }
-    let reply: PythonMessage =
-        serde_json::from_slice(&channel.replies.frame).map_err(std::io::Error::other)?;
-    match reply {
+    let next = match reply {
         PythonMessage::Done {
             failed,
             changed,
@@ -133,14 +147,16 @@ pub(super) async fn transition(
             channel.inventory = Some(inventory);
             channel.exchange.done = Some(failed);
             effects.changed = changed;
+            Transition::Continue
         }
-        PythonMessage::Interrupt {} => {}
+        PythonMessage::Interrupt {} => Transition::Continue,
         PythonMessage::DiffSummary { path, summary } => {
             effects.diffs.push(crate::tool::Diff {
                 path,
                 hunks: summary,
             });
-            channel.exchange.queue(&HostMessage::Result(Value::Null));
+            channel.exchange.queue(&HostMessage::Result(Value::Null))?;
+            Transition::Continue
         }
         PythonMessage::Diff {
             path,
@@ -151,19 +167,13 @@ pub(super) async fn transition(
                 .await
                 .map_err(std::io::Error::other)?;
             effects.diffs.extend(rendered);
-            channel.exchange.queue(&HostMessage::Result(Value::Null));
+            channel.exchange.queue(&HostMessage::Result(Value::Null))?;
+            Transition::Continue
         }
-        PythonMessage::Activity(activity) => {
-            channel.exchange.awaiting = true;
-            channel.replies.frame.clear();
-            return Ok(Transition::Activity(activity));
-        }
-        PythonMessage::Call(call) => {
-            channel.exchange.awaiting = true;
-            channel.replies.frame.clear();
-            return Ok(Transition::Call(call));
-        }
-    }
-    channel.replies.frame.clear();
-    Ok(Transition::Continue)
+        PythonMessage::Activity(activity) => Transition::Activity(activity),
+        PythonMessage::Call(call) => Transition::Call(call),
+    };
+    channel.exchange.awaiting = !matches!(next, Transition::Continue);
+    channel.replies.consume();
+    Ok(next)
 }

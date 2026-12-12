@@ -5,12 +5,12 @@ use super::{
     text::{self, Clean, Item},
 };
 use crate::tui::palette::Ink;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::{borrow::Cow, ops::Range, time::Duration};
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 const MAX_SEARCH_BYTES: usize = 1024;
@@ -79,7 +79,7 @@ impl Search {
     }
 
     pub(super) fn clear_key(&mut self, key: KeyEvent) -> bool {
-        if key.code != KeyCode::Esc || !self.in_mode() {
+        if key.code != KeyCode::Escape || !self.in_mode() {
             return false;
         }
         self.clear();
@@ -91,7 +91,7 @@ impl Search {
             return PromptKey::Unhandled;
         }
         match key.code {
-            KeyCode::Esc => self.clear(),
+            KeyCode::Escape => self.clear(),
             KeyCode::Enter => {
                 if self.query.is_empty() {
                     self.clear();
@@ -107,7 +107,7 @@ impl Search {
                 self.selected = 0;
             }
             KeyCode::Char(c)
-                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                if key.modifiers.difference(Modifiers::SHIFT).is_empty()
                     && !crate::terminal_text::unsafe_character(c)
                     && self.query.len() + c.len_utf8() <= MAX_SEARCH_BYTES =>
             {
@@ -133,7 +133,7 @@ impl Search {
 
     pub(super) fn step(&mut self, key: KeyEvent) -> bool {
         let delta = match key.code {
-            KeyCode::Char('N') if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => -1,
+            KeyCode::Char('N') if key.modifiers.difference(Modifiers::SHIFT).is_empty() => -1,
             KeyCode::Char('n') if key.modifiers.is_empty() => 1,
             _ => return false,
         };
@@ -339,23 +339,24 @@ pub(super) fn paint<'a>(
     row: &'a Row,
     drag: Option<(Point, Point)>,
     search: Option<&Search>,
-) -> Line<'a> {
+) -> Cow<'a, Line<'a>> {
+    let ranges = search.map_or_else(Vec::new, |s| s.marks(row));
     let line = match drag {
         Some(range) => selection::highlight(row, range),
+        None if ranges.is_empty() => return Cow::Borrowed(row.line()),
         None => selection::borrowed(row.line()),
     };
-    match search {
-        Some(search) => {
-            let current = search
-                .target()
-                .filter(|_| search.active())
-                .map_or_else(Vec::new, |hit| {
-                    selection::marks(row, &[hit], search.lower.len())
-                });
-            highlighted(line, &search.marks(row), &current)
-        }
-        None => line,
+    if ranges.is_empty() {
+        return Cow::Owned(line);
     }
+    let current = search
+        .filter(|s| s.active())
+        .and_then(|s| {
+            s.target()
+                .map(|hit| selection::marks(row, &[hit], s.lower.len()))
+        })
+        .unwrap_or_default();
+    Cow::Owned(highlighted(line, &ranges, &current))
 }
 
 fn highlighted<'a>(
@@ -363,9 +364,6 @@ fn highlighted<'a>(
     ranges: &[Range<usize>],
     current: &[Range<usize>],
 ) -> Line<'a> {
-    if ranges.is_empty() {
-        return line;
-    }
     let mut offset = 0;
     let mut matches = ranges.iter().peekable();
     let mut style_at = |glyph: &str, style: Style| {

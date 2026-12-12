@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::{
     conversation::Repairs,
-    history::{Content, Message, Notification, NotificationKind, ToolResult},
+    history::{Message, Notification, NotificationKind, ToolResult},
 };
 
 pub(crate) struct Recovered {
@@ -11,7 +11,7 @@ pub(crate) struct Recovered {
     pub(crate) notices: Vec<Notification>,
 }
 
-pub(super) const INTERRUPTED_BY_EXIT: &str =
+pub(crate) const INTERRUPTED_BY_EXIT: &str =
     "interrupted when Bart exited before a result was recorded; any effects are unknown.";
 
 pub(super) fn notices(history: &[Message]) -> Vec<Notification> {
@@ -56,41 +56,44 @@ pub(super) fn notices(history: &[Message]) -> Vec<Notification> {
     notices
 }
 
-pub(super) fn orphaned_calls(history: &[Message], output: &str) -> Repairs {
+pub(super) fn orphaned_calls(history: &[Message], output: &str, serial_tail: bool) -> Repairs {
     let mut added = Vec::new();
-    let mut index = 0;
-    while index < history.len() {
-        let orphans: Vec<String> = match &history[index] {
-            Message::Assistant(assistant) => assistant
-                .parts
-                .iter()
-                .filter_map(|part| match &part.content {
-                    Content::ToolCall(call) => Some(call.id.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
+    for (index, message) in history.iter().enumerate() {
+        let Message::Assistant(assistant) = message else {
+            continue;
         };
-        index += 1;
-        let mut answered = HashSet::new();
-        while let Some(Message::ToolResult(result)) = history.get(index) {
-            answered.insert(result.call_id.clone());
-            index += 1;
+        let mut calls = assistant.calls();
+        let mut end = index + 1;
+        while let Some(Message::ToolResult(result)) = history.get(end) {
+            if calls.next().is_none_or(|call| call.id != result.call_id) {
+                break;
+            }
+            end += 1;
         }
-        for call_id in orphans.into_iter().filter(|id| !answered.contains(id)) {
-            let answer = Message::ToolResult(ToolResult {
-                activities: Default::default(),
-                diffs: Vec::new(),
-                notes: String::new(),
-                call_id,
-                output: output.to_owned().into(),
-                is_error: true,
-                jobs: Vec::new(),
-                waited_jobs: Vec::new(),
-                saved: None,
-                cell: None,
-            });
-            added.push((index + added.len(), answer));
+        if !matches!(history.get(end), Some(Message::ToolResult(_))) {
+            for (offset, call) in calls.enumerate() {
+                let reason = if serial_tail && end == history.len() && offset > 0 {
+                    bart!(const NotRun, "Bart exited before this call could start")
+                } else {
+                    output
+                };
+                let result = ToolResult::failed(call, Arc::from(reason));
+                added.push((end + added.len(), result.into()));
+            }
+            continue;
+        }
+        let mut answered = HashSet::new();
+        let mut end = index + 1;
+        while let Some(Message::ToolResult(result)) = history.get(end) {
+            answered.insert(result.call_id.as_str());
+            end += 1;
+        }
+        for call in assistant
+            .calls()
+            .filter(|call| !answered.contains(call.id.as_str()))
+        {
+            let result = ToolResult::failed(call, Arc::from(output));
+            added.push((end + added.len(), result.into()));
         }
     }
     added

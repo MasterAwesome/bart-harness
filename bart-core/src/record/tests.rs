@@ -66,7 +66,7 @@ async fn records_privately_and_resumes_the_same_history() {
             refused: false,
             served_model: None,
         }),
-        Message::ToolResult(ToolResult {
+        Message::from(ToolResult {
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -243,7 +243,7 @@ async fn rewind_restores_the_latest_checkpoint_before_the_retained_history() {
     let Message::ToolResult(stub) = &mut masked else {
         panic!()
     };
-    stub.output = "masked output".to_owned().into();
+    std::sync::Arc::make_mut(stub).output = "masked output".to_owned().into();
     record
         .compact(
             &[first.clone(), masked.clone(), next.clone()],
@@ -440,7 +440,14 @@ async fn replay_refuses_out_of_context_accounting_and_repair_positions_without_m
     ] {
         let mut bytes = prefix.clone();
         for entry in entries {
-            bytes.push_str(&serde_json::to_string(&Timed { entry, time_ms: 0 }).unwrap());
+            bytes.push_str(
+                &serde_json::to_string(&Timed {
+                    entry,
+                    time_ms: 0,
+                    serial_tools: false,
+                })
+                .unwrap(),
+            );
             bytes.push('\n');
         }
         fs::write(&path, &bytes).unwrap();
@@ -522,38 +529,6 @@ async fn retained_usage_survives_compaction_and_replay_but_rewinds_with_history(
 }
 
 #[tokio::test]
-async fn automatic_names_use_the_highest_project_suffix() {
-    let dir = TempDir::new("automatic-name");
-    let sessions = Sessions::new(dir.path(), Path::new("/work"));
-    let (_, current) = sessions.create(&meta("/work", "m"), "").unwrap();
-    assert_eq!(
-        current.automatic_name("review-fold").await.unwrap(),
-        "review-fold"
-    );
-    let mut records = Vec::new();
-    for name in [
-        "review-fold",
-        "review-fold-2",
-        "review-fold-7",
-        "review-fold-other",
-    ] {
-        let (_, record) = sessions.create(&meta("/work", "m"), "").unwrap();
-        record.rename(name).await.unwrap();
-        records.push(record);
-    }
-    assert_eq!(
-        current.automatic_name("review-fold").await.unwrap(),
-        "review-fold-8"
-    );
-    let elsewhere = Sessions::new(dir.path(), Path::new("/elsewhere"));
-    let (_, other) = elsewhere.create(&meta("/elsewhere", "m"), "").unwrap();
-    assert_eq!(
-        other.automatic_name("review-fold").await.unwrap(),
-        "review-fold"
-    );
-}
-
-#[tokio::test]
 async fn prompt_survives_resume_and_replaces_with_latest() {
     use crate::{record::RecordedPrompt, tool::Definition};
     let dir = TempDir::new("prompt-resume");
@@ -597,13 +572,13 @@ fn replays_frozen_v1_session_fixture_with_tool_results_reviews_and_checkpoint() 
     let session_dir = sessions.dir(id);
     fs::create_dir_all(&session_dir).unwrap();
     let fixture = concat!(
-        r#"{"event":"session","data":{"version":1,"cwd":"/work","provider":"anthropic","model":"claude-sonnet","effort":"medium","project":"proj"},"time_ms":1000}"#,
+        r#"{"event":"session","data":{"version":1,"cwd":"/work","provider":"fixture","model":"fixture-model","effort":"medium","project":"proj"},"time_ms":1000}"#,
         "\n",
         r#"{"event":"prompt","data":{"instructions":"system prompt","tools":[{"name":"python","description":"Run Python","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}]},"time_ms":1001}"#,
         "\n",
         r#"{"event":"messages","data":[{"role":"user","content":"Fix the bug"}],"time_ms":1002}"#,
         "\n",
-        r#"{"event":"messages","data":[{"role":"assistant","content":{"protocol":"messages","provider":"anthropic","model":"claude-sonnet","parts":[{"content":{"tool_call":{"id":"call_1","name":"python","arguments":"{\"code\":\"edit('a.rs', 'x', 'y')\"}"}},"replay":{"type":"tool_use","id":"call_1"}}],"usage":{"input_tokens":120,"output_tokens":35},"refused":false}}],"time_ms":1003}"#,
+        r#"{"event":"messages","data":[{"role":"assistant","content":{"protocol":"messages","provider":"fixture","model":"fixture-model","parts":[{"content":{"tool_call":{"id":"call_1","name":"python","arguments":"{\"code\":\"edit('a.rs', 'x', 'y')\"}"}},"replay":{"type":"tool_use","id":"call_1"}}],"usage":{"input_tokens":120,"output_tokens":35},"refused":false}}],"time_ms":1003}"#,
         "\n",
         r#"{"event":"review","data":{"decision":"allow","call_id":"call_1","constraint_conflict":false,"risk":"low","authorization":"high","rationale":"Narrow edit requested by user."},"time_ms":1004}"#,
         "\n",
@@ -689,9 +664,9 @@ fn replays_frozen_v1_session_fixture_with_tool_results_reviews_and_checkpoint() 
     assert_eq!(compacts, vec!["Edited a.rs cleanly."]);
 }
 
-#[tokio::test]
-async fn locate_missing_root_and_automatic_name_with_corrupt_sibling() {
-    let dir = TempDir::new("record-locate-corrupt");
+#[test]
+fn locate_missing_root() {
+    let dir = TempDir::new("record-locate");
     let missing_root = dir.path().join("does-not-exist");
     let sessions = Sessions::new(&missing_root, dir.path());
     let Err(err) = sessions.locate("abc") else {
@@ -702,29 +677,6 @@ async fn locate_missing_root_and_automatic_name_with_corrupt_sibling() {
         err.to_string().contains("no session named"),
         "expected friendly error, got: {err}"
     );
-
-    let sessions = Sessions::new(&dir.path().join("sessions"), dir.path());
-    let meta = Meta {
-        cwd: dir.path().into(),
-        provider: "p".into(),
-        model: "m".into(),
-        effort: None,
-    };
-    let (_id1, writer1) = sessions.create(&meta, "").unwrap();
-    let (_id2, writer2) = sessions.create(&meta, "").unwrap();
-    let (_id3, recorder) = sessions.create(&meta, "").unwrap();
-    writer1.rename("fix-bug").await.unwrap();
-    writer2
-        .rename("fix-bug-99999999999999999999999999")
-        .await
-        .unwrap();
-    drop(writer1);
-    drop(writer2);
-    let (id_bad, writer_bad) = sessions.create(&meta, "").unwrap();
-    drop(writer_bad);
-    fs::write(sessions.dir(&id_bad).join("session.jsonl"), b"not-json\n").unwrap();
-    let named = recorder.automatic_name("fix-bug").await.unwrap();
-    assert_eq!(named, "fix-bug-2");
 }
 
 #[tokio::test]
@@ -754,7 +706,7 @@ async fn fork_clones_history_and_artifacts_independently() {
         .await
         .unwrap();
     recorder
-        .append(&Message::ToolResult(crate::history::ToolResult {
+        .append(&Message::from(crate::history::ToolResult {
             activities: crate::history::Activities::default(),
             diffs: Vec::new(),
             notes: String::new(),

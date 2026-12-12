@@ -85,7 +85,7 @@ async fn search_with(
             provider: &route.provider,
             model: &route.model,
             instructions: INSTRUCTIONS,
-            history: &history,
+            history: crate::provider::History::Slice(&history),
             tools: provider::Tools::WebSearch,
             modalities: Default::default(),
             tool_input: crate::preferences::InputMode::default(),

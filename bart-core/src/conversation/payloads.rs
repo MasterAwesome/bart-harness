@@ -26,7 +26,7 @@ pub(super) fn share_payloads(history: &mut [Message], window: &mut [Message]) {
             Message::UserSource(source) => text(&mut source.text),
             Message::Notification(note) => text(&mut note.text),
             Message::Skill(skill) => text(&mut skill.text),
-            Message::ToolResult(result) => text(&mut result.output),
+            Message::ToolResult(result) => text(&mut Arc::make_mut(result).output),
             Message::Assistant(assistant) => {
                 for part in &mut assistant.parts {
                     if let Some(replay) = &mut part.replay {

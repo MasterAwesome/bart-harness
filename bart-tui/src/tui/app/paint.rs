@@ -1,7 +1,21 @@
 use super::*;
 
 impl App {
-    pub(in crate::tui) fn invalidate_paint(&mut self) {
+    pub(in crate::tui) fn live_visible(&self) -> bool {
+        !matches!(self.surface, Some(Surface::Picker(_)))
+    }
+
+    pub(super) fn flush_transcript(&mut self) {
+        let completed = self.transcript.flush_frame();
+        self.append_display(completed);
+    }
+
+    pub(in crate::tui) fn refresh_screen(&mut self) {
+        self.invalidate_paint();
+        self.paint.refresh = true;
+    }
+
+    pub(super) fn invalidate_paint(&mut self) {
         self.paint.record(None);
         self.scrollback.cancel_click();
         self.scrollback.clear_hover();
@@ -26,19 +40,18 @@ impl App {
         }
         self.status.expire();
         if self.drawable() {
-            let completed = self.transcript.flush_frame();
-            self.append_display(completed);
+            self.flush_transcript();
             if let Some(line) = crate::terminal_text::pending_line() {
                 self.set_status(StatusKind::Warning, line);
             }
-            if let Some(Surface::Viewer(viewer, _)) = &mut self.surface {
+            if let Some(Surface::Viewer { viewer, live, .. }) = &mut self.surface {
                 viewer.prepare(
                     self.geometry.size,
                     self.transcript.details(),
-                    &self.session.as_ref().expect("viewer session").live,
+                    live,
                     &mut self.status,
                 );
-            } else if !matches!(self.surface, Some(Surface::Picker(_))) {
+            } else if self.live_visible() {
                 self.transcript
                     .prepare_tail(self.geometry.size.width, self.animation().tick);
                 self.scrollback
@@ -71,7 +84,7 @@ impl App {
         {
             confirm.painted = Some(painted.stamp);
         }
-        if let Some(Surface::Viewer(viewer, _)) = &mut self.surface {
+        if let Some(Surface::Viewer { viewer, .. }) = &mut self.surface {
             viewer.painted(painted.as_ref().map(|painted| painted.stamp));
         }
         self.paint.record(painted);
@@ -128,19 +141,17 @@ impl App {
         screen: &mut Screen,
         running_jobs: usize,
     ) -> io::Result<view::Painted> {
-        let size = self.geometry.size;
-        if screen.get_frame().area().as_size() != size {
-            screen.resize(ratatui::layout::Rect::from((
-                ratatui::layout::Position::ORIGIN,
-                size,
-            )))?;
-        }
         synchronized(screen, |screen| {
-            if self.geometry.resized_at.is_some() {
-                screen.clear()?;
+            let size = self.geometry.size;
+            if self.paint.refresh
+                || self.geometry.resized_at.is_some()
+                || screen.get_frame().area().as_size() != size
+            {
+                screen.resize((ratatui::layout::Position::ORIGIN, size).into())?;
+                self.paint.refresh = false;
             }
             let mut painted = self.render_frame(screen, running_jobs)?;
-            painted.terminal_size = Some(crossterm::terminal::size);
+            painted.terminal_size = Some(crate::tui::input::size);
             Ok(painted)
         })
     }

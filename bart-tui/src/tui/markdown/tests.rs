@@ -789,7 +789,7 @@ fn paint_cells(line: &Line<'_>, width: u16) -> Vec<String> {
 
 #[test]
 fn inner_grid_table_preserves_alignment_for_header_only_and_complex_graphemes() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use termina::event::{KeyCode, KeyEvent, Modifiers};
 
     let header_only = "Above\n\n| A | B |\n| --- | ---: |";
     let rows = render_detail(header_only, 20);
@@ -865,7 +865,7 @@ fn inner_grid_table_preserves_alignment_for_header_only_and_complex_graphemes() 
         let mut search = crate::tui::search::Search::default();
         search.open();
         for ch in query.chars() {
-            search.prompt_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            search.prompt_key(KeyEvent::new(KeyCode::Char(ch), Modifiers::NONE));
         }
         let hits = selection::search(&rows, search.lower());
         search.update_matches(0, hits, |_| Some(0));

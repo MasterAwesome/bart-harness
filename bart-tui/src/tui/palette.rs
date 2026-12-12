@@ -3,28 +3,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::{
     style::{Color, Style},
-    text::Span,
+    text::{Line, Span},
 };
 
 const TIMEOUT: Duration = Duration::from_millis(300);
-const MAX_REPLY_BYTES: usize = 1024;
 
 type Rgb = (u8, u8, u8);
 
 const SLOTS: [u8; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ColorMode {
+enum ColorMode {
     Mono,
     Ansi,
     TrueColor,
 }
 
 impl ColorMode {
-    pub(super) fn detect() -> Self {
+    fn detect() -> Self {
         let term = std::env::var("TERM").ok();
         if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
             || term
@@ -177,17 +175,32 @@ impl Theme {
         }
     }
 
+    const SEGMENT: usize = 9;
+
     pub(super) fn prism(&self, step: usize) -> Color {
         if !self.truecolor {
             return self.brand;
         }
         let stops = [self.brand, self.brand_alt, self.accent, self.success];
-        let seg_len = 9usize;
-        let cycle = seg_len * stops.len();
-        let pos = step % cycle;
-        let seg = pos / seg_len;
+        let seg = step / Self::SEGMENT % stops.len();
         let next = (seg + 1) % stops.len();
-        lerp_color(stops[seg], stops[next], pos % seg_len, seg_len)
+        lerp_color(stops[seg], stops[next], step % Self::SEGMENT, Self::SEGMENT)
+    }
+
+    pub(super) fn wordmark(
+        &self,
+        mark: &'static str,
+        word: &'static str,
+        phase: usize,
+    ) -> Line<'static> {
+        let from = self.prism(phase);
+        let to = self.prism(phase + Self::SEGMENT);
+        let mut spans = Vec::with_capacity(2 + mark.len() + word.len());
+        for text in [mark, word] {
+            spans.push(Span::raw(" "));
+            spans.extend(gradient_spans(text, from, to, Style::new().bold()));
+        }
+        Line::from(spans)
     }
 }
 
@@ -233,21 +246,14 @@ pub(super) fn gradient_spans(
     from: Color,
     to: Color,
     base: Style,
-) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let count = chars.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    let denom = count.saturating_sub(1).max(1);
-    chars
-        .into_iter()
+) -> impl Iterator<Item = Span<'_>> {
+    let denom = text.chars().count().saturating_sub(1);
+    text.char_indices()
         .enumerate()
-        .map(|(i, ch)| {
+        .map(move |(i, (start, ch))| {
             let color = lerp_color(from, to, i, denom);
-            Span::styled(ch.to_string(), base.fg(color))
+            Span::styled(&text[start..start + ch.len_utf8()], base.fg(color))
         })
-        .collect()
 }
 
 pub(super) fn hint_spans(
@@ -322,11 +328,12 @@ impl Palette {
         let preferred =
             self.foreground
                 .unwrap_or(if light { (32, 30, 28) } else { (228, 224, 218) });
-        let ends = [(0, 0, 0), (255, 255, 255)];
-        let strongest = ends
-            .into_iter()
-            .max_by(|&a, &b| contrast(a, bg).total_cmp(&contrast(b, bg)))
-            .expect("black and white are available");
+        let (black, white) = ((0, 0, 0), (255, 255, 255));
+        let strongest = if contrast(white, bg) > contrast(black, bg) {
+            white
+        } else {
+            black
+        };
         let target = if contrast(strongest, bg) >= TEXT_TARGET {
             TEXT_TARGET
         } else {
@@ -412,137 +419,83 @@ impl Palette {
     }
 }
 
-pub(super) fn theme(mode: ColorMode) -> (Theme, Vec<Event>) {
-    match mode {
-        ColorMode::Mono => (Theme::MONO, Vec::new()),
-        ColorMode::Ansi => (Theme::ANSI, Vec::new()),
-        ColorMode::TrueColor => {
-            let mut pending = Vec::new();
-            let theme = query(&mut pending).theme();
-            (theme, pending)
+#[derive(Default)]
+pub(super) struct Probe {
+    until: Option<Instant>,
+    palette: Palette,
+}
+
+impl Probe {
+    pub(super) fn start() -> Option<Self> {
+        match ColorMode::detect() {
+            ColorMode::Mono => {
+                let _ = super::THEME.set(Theme::MONO);
+                return None;
+            }
+            ColorMode::Ansi => return None,
+            ColorMode::TrueColor => {}
+        }
+        let mut request = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        for slot in SLOTS {
+            use std::fmt::Write as _;
+            let _ = write!(request, "\x1b]4;{slot};?\x1b\\");
+        }
+        let mut out = io::stdout().lock();
+        out.write_all(request.as_bytes())
+            .and_then(|()| out.flush())
+            .ok()?;
+        Some(Self::default())
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.until
+    }
+
+    pub(super) fn reply(&mut self, text: &str) {
+        let waiting = self.palette.background.is_none();
+        self.palette.apply(text);
+        if waiting && self.palette.background.is_some() {
+            self.until = Some(Instant::now() + TIMEOUT);
+        }
+        if self.complete() {
+            self.until = Some(Instant::now());
         }
     }
+
+    pub(super) fn finish(self) -> Theme {
+        self.palette.theme()
+    }
+
+    fn complete(&self) -> bool {
+        self.palette.background.is_some()
+            && self.palette.foreground.is_some()
+            && SLOTS
+                .iter()
+                .all(|&i| self.palette.slots[usize::from(i)].is_some())
+    }
 }
 
-fn query(pending: &mut Vec<Event>) -> Palette {
-    let mut request = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_vec();
-    for slot in SLOTS {
-        request.extend(format!("\x1b]4;{slot};?\x1b\\").bytes());
-    }
-    let mut out = io::stdout();
-    if out.write_all(&request).and_then(|()| out.flush()).is_err() {
-        return Palette::default();
-    }
-    let deadline = Instant::now() + TIMEOUT;
-    collect(
-        pending,
-        std::iter::from_fn(|| {
-            let left = deadline.checked_duration_since(Instant::now())?;
-            event::poll(left).ok()?.then(event::read)?.ok()
-        }),
-    )
-}
-
-fn collect(pending: &mut Vec<Event>, events: impl Iterator<Item = Event>) -> Palette {
-    let mut reply = Palette::default();
-    let mut candidate = Vec::new();
-    let mut bytes = Vec::new();
-    for event in events {
-        let byte = match &event {
-            Event::Key(key)
-                if key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char(']') =>
-            {
-                Some(b"\x1b]".as_slice())
+impl Palette {
+    fn apply(&mut self, text: &str) -> Option<()> {
+        let (field, value) = text.rsplit_once(";rgb:")?;
+        let slot = match field {
+            "10" => &mut self.foreground,
+            "11" => &mut self.background,
+            _ => {
+                let index = field.strip_prefix("4;")?.parse::<u8>().ok()?;
+                if !SLOTS.contains(&index) {
+                    return None;
+                }
+                self.slots.get_mut(usize::from(index))?
             }
-            Event::Key(key)
-                if key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('\\') =>
-            {
-                Some(b"\x1b\\".as_slice())
-            }
-            Event::Key(key)
-                if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('g') =>
-            {
-                Some(b"\x07".as_slice())
-            }
-            _ => None,
         };
-        if byte == Some(b"\x1b]".as_slice()) {
-            pending.append(&mut candidate);
-            bytes.clear();
-        }
-        if candidate.is_empty() && byte != Some(b"\x1b]".as_slice()) {
-            pending.push(event);
-            continue;
-        }
-        if let Some(byte) = byte {
-            bytes.extend_from_slice(byte);
-        } else if let Event::Key(key) = &event
-            && let KeyCode::Char(ch) = key.code
-            && (key.modifiers.is_empty()
-                || (key.modifiers == KeyModifiers::SHIFT && ch.is_ascii_uppercase()))
-            && ch.is_ascii()
-        {
-            bytes.push(u8::try_from(ch).expect("checked ASCII"));
-        } else {
-            pending.append(&mut candidate);
-            pending.push(event);
-            bytes.clear();
-            continue;
-        }
-        candidate.push(event);
-        if bytes.ends_with(b"\x07") || bytes.ends_with(b"\x1b\\") {
-            let palette = parse(&bytes);
-            if palette.foreground.is_some()
-                || palette.background.is_some()
-                || palette.slots.iter().any(Option::is_some)
-            {
-                reply.foreground = palette.foreground.or(reply.foreground);
-                reply.background = palette.background.or(reply.background);
-                for (slot, color) in reply.slots.iter_mut().zip(palette.slots) {
-                    *slot = color.or(*slot);
-                }
-                candidate.clear();
-                if reply.foreground.is_some()
-                    && reply.background.is_some()
-                    && SLOTS
-                        .iter()
-                        .all(|&slot| reply.slots[usize::from(slot)].is_some())
-                {
-                    break;
-                }
-            } else {
-                pending.append(&mut candidate);
-            }
-            bytes.clear();
-        } else if bytes.len() >= MAX_REPLY_BYTES {
-            pending.append(&mut candidate);
-            bytes.clear();
-        }
+        *slot = Some(color(value)?);
+        Some(())
     }
-    pending.append(&mut candidate);
-    reply
 }
 
-fn parse(reply: &[u8]) -> Palette {
-    let Ok(text) = std::str::from_utf8(reply) else {
-        return Palette::default();
-    };
-    let mut palette = Palette {
-        foreground: color(text, "\x1b]10;"),
-        background: color(text, "\x1b]11;"),
-        ..Palette::default()
-    };
-    for slot in SLOTS {
-        palette.slots[usize::from(slot)] = color(text, &format!("\x1b]4;{slot};"));
-    }
-    palette
-}
-
-fn color(text: &str, prefix: &str) -> Option<Rgb> {
-    let start = text.find(prefix)? + prefix.len();
-    let value = text[start..].strip_prefix("rgb:")?;
-    let end = value.find(['\x07', '\x1b'])?;
-    let mut components = value[..end].split('/').map(|hex| {
+fn color(value: &str) -> Option<Rgb> {
+    let mut components = value.split('/').map(|hex| {
         let digits = u32::try_from(hex.len())
             .ok()
             .filter(|&n| (1..=4).contains(&n))?;
@@ -559,41 +512,4 @@ fn color(text: &str, prefix: &str) -> Option<Rgb> {
         components.next()??,
     );
     components.next().is_none().then_some(rgb)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crossterm::event::KeyEvent;
-
-    #[test]
-    fn replies_finish_on_requested_slots_without_eating_keys() {
-        let key = |ch, modifiers| Event::Key(KeyEvent::new(KeyCode::Char(ch), modifiers));
-        for complete in [false, true] {
-            let typed = key('q', KeyModifiers::NONE);
-            let mut events = vec![typed.clone()];
-            for code in ["10".into(), "11".into()].into_iter().chain(
-                SLOTS
-                    .into_iter()
-                    .take(if complete { 12 } else { 11 })
-                    .map(|n| format!("4;{n}")),
-            ) {
-                events.push(key(']', KeyModifiers::ALT));
-                events.extend(
-                    format!("{code};rgb:01/02/03")
-                        .chars()
-                        .map(|c| key(c, KeyModifiers::NONE)),
-                );
-                events.push(key('g', KeyModifiers::CONTROL));
-            }
-            events.push(typed.clone());
-            let mut events = events.into_iter();
-            let mut pending = Vec::new();
-            let palette = collect(&mut pending, events.by_ref());
-            assert_eq!(palette.slots[14].is_some(), complete);
-            assert_eq!(events.len(), usize::from(complete));
-            pending.extend(events);
-            assert_eq!(pending, [typed.clone(), typed]);
-        }
-    }
 }

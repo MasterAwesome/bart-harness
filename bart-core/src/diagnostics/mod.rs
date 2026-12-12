@@ -73,10 +73,18 @@ impl<'a> Attempts<'a> {
         }
     }
 
-    pub(crate) fn start(&mut self, provider: &str, model: &str, web: bool) -> Trace {
-        let trace = self
-            .log
-            .start(provider, model, web, self.next, self.previous);
+    pub(crate) fn start(&mut self, request: &crate::provider::Request<'_>) -> Trace {
+        let trace = self.log.start(&json!({
+            "provider": label(request.provider.name()),
+            "model": label(request.model),
+            "web_search": matches!(request.tools, crate::provider::Tools::WebSearch),
+            "requested_service_tier": request.service_tier.map(label),
+            "reasoning_effort": request.reasoning_effort.map(label),
+            "summaries": request.summaries,
+            "tool_input": request.tool_input,
+            "attempt": self.next,
+            "retry_of": self.previous,
+        }));
         self.next = self.next.saturating_add(1);
         self.previous = Some(trace.id);
         trace
@@ -155,14 +163,7 @@ impl Log {
         })
     }
 
-    fn start(
-        self: &Arc<Self>,
-        provider: &str,
-        model: &str,
-        web: bool,
-        attempt: u32,
-        retry_of: Option<u64>,
-    ) -> Trace {
+    fn start(self: &Arc<Self>, details: &Value) -> Trace {
         let id = {
             let mut state = self.state.lock().expect(crate::NOT_POISONED);
             state.next += 1;
@@ -187,7 +188,7 @@ impl Log {
             request_bytes: 0,
             outcome: None,
         };
-        self.write(id, "start", &json!({"provider": label(provider), "model": label(model), "web_search": web, "attempt": attempt, "retry_of": retry_of}));
+        self.write(id, "start", details);
         trace
     }
 

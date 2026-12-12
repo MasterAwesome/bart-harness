@@ -1,22 +1,23 @@
 use crate::tui::palette::Ink;
-use crate::tui::text::Clean;
 use crate::{
     agent::Settings,
-    auth::Store,
     choice,
     preferences::Current,
     provider::Provider,
     record::{Resumed, Sessions},
 };
 
-use crossterm::{execute, terminal};
+use ratatui::crossterm::{self, execute, terminal};
 use ratatui::{Terminal, style::Color};
-use reqwest::Client;
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal as _, Stdout},
-    path::{Path, PathBuf},
+    ops::ControlFlow,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+use termina::Event;
 use tokio::sync::mpsc;
 
 mod app;
@@ -44,25 +45,25 @@ mod viewer;
 mod widgets;
 
 use app::{App, Effect, InputBoundary, Msg};
-use tasks::{CatalogLoader, Shared, Tasks};
+pub(crate) use tasks::Shared;
+use tasks::Tasks;
 enum Next {
     Quit(String),
     Exec(crate::relaunch::Plan),
 }
 pub(crate) use input::restore_after_panic;
-use input::{ReadEvent, read_input, start};
+use input::{InputReader, ReadEvent, start};
 
-const LOGO_GLIDE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1600);
+const STREAM_INTERVAL: Duration = Duration::from_millis(16);
+const INPUT_INTERVAL: Duration = Duration::from_millis(4);
+const SPIN_INTERVAL: Duration = Duration::from_millis(100);
+const LOGO_GLIDE_INTERVAL: Duration = Duration::from_millis(1600);
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const MAX_DRAFT_BYTES: usize = 1024 * 1024;
 
 type ScreenBackend = ratatui::backend::CrosstermBackend<Stdout>;
 type Screen = Terminal<ScreenBackend>;
-
-fn color_mode() -> palette::ColorMode {
-    palette::ColorMode::detect()
-}
 
 static THEME: std::sync::OnceLock<palette::Theme> = std::sync::OnceLock::new();
 
@@ -77,13 +78,8 @@ fn brand() -> Color {
 pub(crate) struct Launch {
     pub(crate) settings: Option<Settings>,
     pub(crate) preferences: Current,
-    pub(crate) resumed: Option<Resumed>,
-    pub(crate) opener: crate::agent::Opener,
-    pub(crate) sessions: Sessions,
-    pub(crate) client: Client,
-    pub(crate) store: Store,
-    pub(crate) config: PathBuf,
-    pub(crate) state: PathBuf,
+    pub(crate) resumed: Option<Box<Resumed>>,
+    pub(crate) shared: Arc<Shared>,
     pub(crate) temporary: bool,
 }
 
@@ -91,18 +87,17 @@ pub(crate) async fn run(
     launch: Launch,
     terminations: crate::signals::Terminations,
 ) -> Result<(), String> {
-    links::init().await;
     let failed = |error: io::Error| format!("terminal error: {error}");
     let job_control = crate::signals::JobControl::listen().map_err(failed)?;
-    let (mut screen, input_mode, pending) = start().map_err(failed)?;
-    let mut input = match read_input(pending, terminations, job_control) {
+    let (mut screen, input_mode) = start().map_err(failed)?;
+    let mut input = match InputReader::new(terminations, job_control) {
         Ok(input) => input,
         Err(error) => {
             finish(screen);
             return Err(failed(error));
         }
     };
-    let cwd = launch.opener.cwd.clone();
+    let cwd = launch.shared.cwd.clone();
     let temporary = launch.temporary;
     let result = launched(&mut screen, launch, &mut input).await;
     drop(input);
@@ -156,67 +151,35 @@ fn resume_command(command: std::fmt::Arguments<'_>) {
 async fn launched(
     screen: &mut Screen,
     launch: Launch,
-    input: &mut input::InputReader,
+    input: &mut InputReader,
 ) -> Result<Option<Next>, String> {
     let failed = |error: io::Error| format!("terminal error: {error}");
     let Launch {
         settings,
         preferences,
         resumed,
-        opener,
-        sessions,
-        client,
-        store,
-        config,
-        state,
+        shared,
         temporary: _,
     } = launch;
-    let loader = CatalogLoader {
-        client,
-        store,
-        config,
-    };
     let first_run = settings.is_none();
-    let initial = if let Some(settings) = settings.clone() {
-        Some(opener.open(settings, preferences.clone(), resumed).await?)
-    } else {
-        None
+    let settings = match settings {
+        Some(settings) => settings,
+        None => Settings {
+            provider: Provider::named("chatgpt", Path::new(""))
+                .map_err(io::Error::other)
+                .map_err(failed)?,
+            model: String::new(),
+            reasoning_effort: None,
+        },
     };
-    let shared = Shared {
-        loader,
-        opener,
-        sessions,
-        state,
-        directory: Clean::new(&crate::terminal_text::safe_text(
-            &std::env::current_dir()
-                .ok()
-                .and_then(|cwd| {
-                    cwd.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .unwrap_or_default(),
-            crate::terminal_text::TextMode::Diagnostic,
-        )),
-    };
-    let placeholder = settings.unwrap_or(Settings {
-        provider: Provider::named("chatgpt", Path::new(""))
-            .map_err(io::Error::other)
-            .map_err(failed)?,
-        model: String::new(),
-        reasoning_effort: None,
-    });
     let mut app = App::new(
-        placeholder,
+        settings,
         preferences,
         shared,
-        screen.size().map_err(failed)?,
+        screen.get_frame().area().as_size(),
         first_run,
     );
-    app.load_skills();
-    let effects = match initial {
-        Some(opened) => app.update(Msg::Attached(tasks::opened(opened).await)),
-        None => app.update(Msg::Begin),
-    };
+    let effects = app.update(Msg::Begin(resumed));
     interact(screen, app, input, effects).await.map_err(failed)
 }
 
@@ -229,7 +192,6 @@ struct Running {
 
 enum HostEffect {
     CopyToTerminal { text: String, what: String },
-    Clear,
     Suspend,
     Reassert,
     Quit,
@@ -296,54 +258,39 @@ impl Runtime {
             }
             Effect::Approve { answer, allow } => answer.send(allow),
             Effect::Enqueue { pending, start } => {
-                let accepted = self.running.as_ref().zip(app.session_view()).is_some_and(
-                    |(active, session)| {
-                        active.control.enqueue(
-                            session.inbox(),
-                            &active.commands,
-                            pending.input.clone(),
-                            start,
-                        )
-                    },
-                );
-                effects.extend(app.update(Msg::Steering {
-                    pending,
-                    accepted,
-                    start,
-                }));
+                let result = pending.submit(|input| {
+                    let Some((active, session)) = self.running.as_ref().zip(app.session_view())
+                    else {
+                        return Err(input.reject("the session is not running"));
+                    };
+                    session::enqueue(session.inbox(), &active.commands, input, start)
+                });
+                effects.extend(app.update(Msg::Steering { result, start }));
             }
-            Effect::RecallSteer { input, composer } => {
-                let removed = self.running.as_ref().zip(app.session_view()).is_some_and(
-                    |(active, session)| active.control.recall(session.inbox(), &input),
-                );
-                effects.extend(app.update(Msg::SteerRecalled(removed.then_some(composer))));
+            Effect::RecallSteer { id, composer } => {
+                let removed = app
+                    .session_view()
+                    .is_some_and(|session| session.inbox().withdraw(&id));
+                effects.extend(app.update(Msg::SteerRecalled(id, removed.then_some(composer))));
             }
             Effect::InputBoundary { next, ack } => {
-                let session = app.session_view().expect("active session");
-                let active = self.running.as_ref().expect("active driver");
+                let (active, session) = self.running.as_ref().zip(app.session_view())?;
+                let inbox = session.inbox();
                 match next {
                     InputBoundary::Recover(mut rejected) => {
-                        rejected.extend(active.control.recover_input(session.inbox()));
+                        rejected.extend(inbox.take());
                         effects.extend(app.update(Msg::InputRecovered(rejected)));
                     }
                     InputBoundary::Advance | InputBoundary::Resend => {
-                        match active
-                            .control
-                            .resume_input(session.inbox(), &active.commands)
-                        {
-                            session::Resume::Started => {}
-                            session::Resume::Empty => {
-                                if matches!(next, InputBoundary::Advance) {
-                                    effects.extend(app.update(Msg::AdvanceQueue));
-                                }
+                        if let Some(first) = inbox.first() {
+                            if let Err(error) =
+                                active.commands.try_send(session::Command::StartTurn(first))
+                            {
+                                effects.extend(app.update(Msg::InputRecovered(inbox.take())));
+                                effects.extend(app.update(Msg::CommandRefused(error.into_inner())));
                             }
-                            session::Resume::Refused => {
-                                let recovered = active.control.recover_input(session.inbox());
-                                effects.extend(app.update(Msg::InputRecovered(recovered)));
-                                effects.extend(
-                                    app.update(Msg::CommandRefused(session::Command::StartTurn(0))),
-                                );
-                            }
+                        } else if matches!(next, InputBoundary::Advance) {
+                            effects.extend(app.update(Msg::AdvanceQueue));
                         }
                     }
                 }
@@ -388,12 +335,10 @@ impl Runtime {
                 }
 
                 self.registry_changes = app.session_view().map(|s| s.registry().changes());
-                return Some(HostEffect::Clear);
             }
             Effect::CopyToTerminal { text, what } => {
                 return Some(HostEffect::CopyToTerminal { text, what });
             }
-            Effect::Clear => return Some(HostEffect::Clear),
             Effect::Suspend => return Some(HostEffect::Suspend),
             Effect::Reassert => return Some(HostEffect::Reassert),
             Effect::Quit => return Some(HostEffect::Quit),
@@ -406,62 +351,19 @@ impl Runtime {
 async fn interact(
     screen: &mut Screen,
     mut app: App,
-    input: &mut input::InputReader,
+    input: &mut InputReader,
     effects: Vec<Effect>,
 ) -> io::Result<Option<Next>> {
     let mut runtime = Runtime::new(app.sessions());
-    let mut dirty = true;
-    let mut next_frame = std::time::Instant::now();
-    let mut next_spin = next_frame;
-    let mut title = String::new();
-    let mut effects: VecDeque<_> = effects.into();
-    let mut result = async {
-        loop {
-            match run_effects(screen, input, &mut app, &mut runtime, &mut effects).await? {
-                Some(Effect::Quit) => return Ok(app.session_view().map(|s| Next::Quit(s.id().to_owned()))),
-                Some(Effect::Exec(plan)) => return Ok(Some(Next::Exec(plan))),
-                _ => {},
-            }
-            if dirty && std::time::Instant::now() >= next_frame {
-                let size = terminal::size()?.into();
-                effects.extend(app.update(Msg::Size(size)));
-                let jobs = app.session_view().map_or(0, |s| s.running_jobs());
-                effects.extend(app.update(Msg::PrepareFrame));
-                if app.drawable() {
-                    let painted = app.draw(screen, jobs);
-                    match painted {
-                        Ok(painted) => { effects.extend(app.update(Msg::Painted(Some(painted)))); crate::terminal_text::line_shown(); },
-                        Err(error) => { app.update(Msg::Painted(None)); return Err(error); },
-                    }
-                }
-                let current_title = app.title();
-                if current_title != title { use std::io::Write as _; write!(io::stdout(), "\x1b]2;bart · {current_title}\x1b\\")?; io::stdout().flush()?; title = current_title; }
-                next_frame = std::time::Instant::now() + std::time::Duration::from_millis(16);
-                dirty = false;
-            }
-            let now = std::time::Instant::now();
-            if app.spinning() && next_spin <= now {
-                next_spin = now + std::time::Duration::from_millis(100);
-            }
-            let deadline = app.deadline(dirty, next_frame, next_spin);
-            let msg = tokio::select! {
-                _ = crate::terminal_text::line_ready() => Msg::Wake,
-                _ = async { match app.session_view() { Some(s) => s.live().changed().await, None => std::future::pending().await } }, if !dirty => Msg::Wake,
-                event = input.recv() => Msg::Input(event?),
-                Some(batch) = runtime.events.recv() => Msg::Events(batch),
-                Some(done) = runtime.tasks.next() => Msg::Done(done),
-                changed = async { match &mut runtime.registry_changes { Some(changes) => changes.changed().await, None => std::future::pending().await } } => { if changed.is_err() { runtime.registry_changes = None; } Msg::RegistryChanged },
-                _ = async { match deadline { Some(at) => tokio::time::sleep_until(at.into()).await, None => std::future::pending().await } } => Msg::Timer,
-                _ = tokio::time::sleep(LOGO_GLIDE_INTERVAL), if !dirty && app.ambient_glide() => {
-                    app.glide_logo(screen)?;
-                    continue;
-                },
-                error = async { match &mut runtime.running { Some(active) => active.driver.ended().await, None => std::future::pending().await } } => return Err(error),
-            };
-            effects.extend(app.update(msg));
-            dirty = true;
+    let mut result = {
+        let run = event_loop(screen, &mut app, input, &mut runtime, effects.into());
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            result = &mut run => result,
+            () = links::init() => run.await,
         }
-    }.await;
+    };
     let mut failures = Vec::new();
     let mut closed = None;
     runtime.tasks.cancel(tasks::Kind::Copy);
@@ -491,42 +393,178 @@ async fn interact(
     }
 }
 
-async fn run_effects(
+async fn event_loop(
     screen: &mut Screen,
-    input: &mut input::InputReader,
+    app: &mut App,
+    input: &mut InputReader,
+    runtime: &mut Runtime,
+    mut effects: VecDeque<Effect>,
+) -> io::Result<Option<Next>> {
+    enum Redraw {
+        Normal,
+        Input,
+    }
+    let mut pending = Some(Redraw::Normal);
+    let mut next_frame = Instant::now();
+    let mut next_input = next_frame;
+    let mut next_spin = next_frame;
+    let mut title = String::new();
+    loop {
+        if let ControlFlow::Break(next) = run_effects(screen, app, runtime, &mut effects)? {
+            return Ok(next);
+        }
+        if Instant::now() >= next_frame
+            && let Some(redraw) = pending.take()
+        {
+            paint_frame(screen, app, &mut effects, &mut title)?;
+            let painted = Instant::now();
+            next_frame = painted + STREAM_INTERVAL;
+            if matches!(redraw, Redraw::Input) {
+                next_input = painted + INPUT_INTERVAL;
+            }
+        }
+        let now = Instant::now();
+        if app.spinning() && next_spin <= now {
+            next_spin = now + SPIN_INTERVAL;
+        }
+        let dirty = pending.is_some();
+        let deadline = app.deadline(dirty, next_frame, next_spin);
+        let live_visible = app.live_visible();
+        let msg = tokio::select! {
+            () = crate::terminal_text::line_ready() => Msg::Wake,
+            () = async {
+                match app.session_view() {
+                    Some(session) => session.live().changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if !dirty && live_visible => Msg::Wake,
+            event = input.recv() => Msg::Input(event?),
+            Some(batch) = runtime.events.recv() => Msg::Events(batch),
+            Some(done) = runtime.tasks.next() => match done {
+                tasks::Done {
+                    ticket: tasks::Ticket { kind: tasks::Kind::Open | tasks::Kind::Validate, .. },
+                    result: tasks::TaskResult::Opened(Err(error)) | tasks::TaskResult::Failed(error),
+                } if app.starting() => return Err(io::Error::other(error)),
+                done => Msg::Done(done),
+            },
+            changed = async {
+                match &mut runtime.registry_changes {
+                    Some(changes) => changes.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if changed.is_err() {
+                    runtime.registry_changes = None;
+                }
+                Msg::RegistryChanged
+            },
+            () = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => Msg::Timer,
+            () = tokio::time::sleep(LOGO_GLIDE_INTERVAL), if !dirty && app.ambient_glide() => {
+                app.glide_logo(screen)?;
+                continue;
+            },
+            error = async {
+                match &mut runtime.running {
+                    Some(active) => active.driver.ended().await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(error),
+        };
+        match &msg {
+            Msg::Input(ReadEvent::Terminal(Event::Key(_) | Event::Paste(_))) => {
+                next_frame = next_frame.min(next_input);
+                pending = Some(Redraw::Input);
+            }
+            Msg::Done(tasks::Done {
+                result: tasks::TaskResult::Opened(_),
+                ..
+            })
+            | Msg::Input(ReadEvent::Theme(_)) => {
+                next_frame = Instant::now();
+                pending.get_or_insert(Redraw::Normal);
+            }
+            Msg::Events(batch) if !live_visible && batch.iter().all(session::UiEvent::is_delta) => {
+            }
+            _ => {
+                pending.get_or_insert(Redraw::Normal);
+            }
+        }
+        effects.extend(app.update(msg));
+    }
+}
+
+fn paint_frame(
+    screen: &mut Screen,
+    app: &mut App,
+    effects: &mut VecDeque<Effect>,
+    title: &mut String,
+) -> io::Result<()> {
+    use std::io::Write as _;
+
+    effects.extend(app.update(Msg::Size(input::size()?.into())));
+    let jobs = app.session_view().map_or(0, app::SessionView::running_jobs);
+    effects.extend(app.update(Msg::PrepareFrame));
+    if app.drawable() {
+        let painted = app.draw(screen, jobs).inspect_err(|_| {
+            app.update(Msg::Painted(None));
+        })?;
+        effects.extend(app.update(Msg::Painted(Some(painted))));
+        crate::terminal_text::line_shown();
+    }
+    let next = app.title();
+    if next != title {
+        let mut stdout = io::stdout().lock();
+        write!(
+            stdout,
+            "\x1b]2;bart · {}\x1b\\",
+            next.replace(['\n', '\t'], " ")
+        )?;
+        stdout.flush()?;
+        next.clone_into(title);
+    }
+    Ok(())
+}
+
+fn run_effects(
+    screen: &mut Screen,
     app: &mut App,
     runtime: &mut Runtime,
     effects: &mut VecDeque<Effect>,
-) -> io::Result<Option<Effect>> {
+) -> io::Result<ControlFlow<Option<Next>>> {
     while let Some(host) = runtime.next_effect(app, effects) {
         match host {
             HostEffect::CopyToTerminal { text, what } => effects.extend(app.update(
                 Msg::Clipboard(clipboard::copy_terminal(screen.backend_mut(), &text, &what)),
             )),
-            HostEffect::Clear => {
-                app.invalidate_paint();
-                screen.clear()?;
-            }
             HostEffect::Suspend => {
-                input.pause().await?;
                 if crate::signals::job_control_available() {
-                    input::suspend(screen)?;
+                    input::suspend()?;
+                    app.refresh_screen();
                 } else {
                     effects.extend(app.update(Msg::Input(ReadEvent::Refused(
                         "not suspended: no shell job control to resume Bart",
                     ))));
                 }
-                input.resume()?;
             }
             HostEffect::Reassert => {
-                app.invalidate_paint();
-                input::reassert(screen)?;
+                input::reassert()?;
+                app.refresh_screen();
             }
-            HostEffect::Quit => return Ok(Some(Effect::Quit)),
-            HostEffect::Exec(plan) => return Ok(Some(Effect::Exec(plan))),
+            HostEffect::Quit => {
+                return Ok(ControlFlow::Break(
+                    app.session_view()
+                        .map(|session| Next::Quit(session.id().to_owned())),
+                ));
+            }
+            HostEffect::Exec(plan) => return Ok(ControlFlow::Break(Some(Next::Exec(plan)))),
         }
     }
-    Ok(None)
+    Ok(ControlFlow::Continue(()))
 }
 
 async fn remember(state: &Path, settings: &Settings) -> Result<(), String> {

@@ -22,13 +22,11 @@ use crate::tui::{
 };
 use crate::{agent::Session, preferences::Change, provider::Provider};
 use crate::{
-    agent::{INPUT_FULL, Input, InputSize, Settings, inputs_fit},
+    agent::{INPUT_FULL, Input, InputId, InputSize, RejectedInput, Settings, Submission},
     history::InlineMedia,
     provider::Model,
     tool::Confinement,
 };
-use crossterm::event::{Event, KeyEventKind};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use keys::parse_slash;
 use ratatui::text::Text;
 use std::sync::Arc;
@@ -37,9 +35,12 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use termina::event::{Event, KeyEventKind};
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 
 const MAX_COMPOSER_ROWS: usize = 6;
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
+const SETTINGS_COMMAND: &str = "/settings";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Delivery {
@@ -54,19 +55,19 @@ pub(super) struct PreparedInput {
 
 pub(super) struct Preparation {
     pub(super) previews: super::paste::Previews,
-    pub(super) draft: String,
+    pub(super) draft: super::composer::Draft,
     pub(super) delivery: Delivery,
-    pub(super) composer: Composer,
     pub(super) result: Result<PreparedInput, String>,
 }
 
 struct Approval {
     answer: crate::approval::Answer,
     confirm: Confirm,
+    command: Option<String>,
 }
 
 pub(super) struct App {
-    shared: super::tasks::Shared,
+    shared: Arc<super::tasks::Shared>,
     session: Option<SessionView>,
     info: SessionInfo,
     turn: Option<Turn>,
@@ -84,15 +85,16 @@ pub(super) struct App {
 }
 struct SessionInfo {
     settings: Settings,
-    preferences: crate::preferences::Current,
+    preferences: Arc<crate::preferences::Current>,
     accounting: crate::agent::Accounting,
     limits: Option<crate::provider::Limits>,
     name: Option<Clean>,
     recording_stopped: bool,
-    confinement: Confinement,
+    confinement: Option<Confinement>,
     mcp_retry: Option<Change>,
 }
 struct Turn {
+    waiting: Option<crate::approval::Answer>,
     start_input: Option<u64>,
     progress: progress::Progress,
     started: Instant,
@@ -101,6 +103,7 @@ struct Turn {
 impl Turn {
     fn new() -> Self {
         Self {
+            waiting: None,
             start_input: None,
             progress: progress::Progress::default(),
             started: Instant::now(),
@@ -122,25 +125,25 @@ impl Default for Animation {
         }
     }
 }
-pub(super) struct PendingInput {
-    pub(super) input: Input,
-    display: Clean,
+pub(super) struct PendingInput<T = Input> {
+    input: T,
     order: u64,
 }
 impl PendingInput {
-    fn new(input: Input, order: u64) -> Self {
-        let display = Clean::new(&input.text);
-        Self {
-            input,
-            display,
-            order,
-        }
+    pub(super) fn submit(
+        self,
+        enqueue: impl FnOnce(Input) -> Result<Submission, RejectedInput>,
+    ) -> Result<PendingInput<Submission>, (Self, String)> {
+        let Self { input, order } = self;
+        enqueue(input)
+            .map(|input| PendingInput { input, order })
+            .map_err(|RejectedInput { input, reason }| (Self { input, order }, reason))
     }
 }
 struct Drafts {
     composer: Composer,
     queued: Vec<PendingInput>,
-    steers: Vec<PendingInput>,
+    steers: Vec<PendingInput<Submission>>,
     next_pending: u64,
     media: Vec<InlineMedia>,
     next_image: usize,
@@ -154,14 +157,36 @@ struct Drafts {
     mention_closed: bool,
 }
 impl Drafts {
+    fn clear_command(&mut self) {
+        self.composer.clear();
+        self.media.clear();
+        self.browsing = None;
+        self.menu = 0;
+    }
+
     fn pending(&mut self, input: Input) -> PendingInput {
         let order = self.next_pending;
         self.next_pending += 1;
-        PendingInput::new(input, order)
+        PendingInput { input, order }
     }
 
     fn has_pending(&self) -> bool {
         !self.queued.is_empty() || !self.steers.is_empty()
+    }
+
+    fn inputs(&self) -> impl Iterator<Item = &Input> {
+        self.queued
+            .iter()
+            .map(|pending| &pending.input)
+            .chain(self.steers.iter().map(|pending| &*pending.input))
+    }
+
+    fn take_steer(&mut self, id: &InputId) -> Option<PendingInput<Submission>> {
+        let at = self
+            .steers
+            .iter()
+            .position(|pending| id.matches(&pending.input))?;
+        Some(self.steers.remove(at))
     }
 
     fn restored_composer(&self, text: &str) -> io::Result<Composer> {
@@ -202,6 +227,7 @@ impl Default for Drafts {
 }
 #[derive(Default)]
 struct Paint {
+    refresh: bool,
     logo: ratatui::layout::Rect,
     last: Option<view::Painted>,
     seq: u64,
@@ -216,6 +242,7 @@ struct Geometry {
 struct Work {
     pending: std::collections::HashMap<Kind, Ticket>,
     next_ticket: u64,
+    on_open: Option<KeyEvent>,
     preferences: Option<(Ticket, Change)>,
 }
 
@@ -262,19 +289,6 @@ pub(super) enum CatalogUse {
     Settings,
 }
 
-pub(super) fn merge(inputs: Vec<Input>, separator: &str) -> Input {
-    let mut merged = Input::default();
-    let mut texts = Vec::new();
-    for input in inputs {
-        texts.push(input.text);
-        merged.media.extend(input.media);
-        merged.pasted_bytes += input.pasted_bytes;
-        merged.skills.extend(input.skills);
-    }
-    merged.text = texts.join(separator);
-    merged
-}
-
 mod events;
 mod input;
 mod keys;
@@ -283,6 +297,7 @@ mod results;
 mod view;
 
 pub(super) struct SessionView {
+    settings: crate::agent::LiveSettings,
     id: String,
     inbox: Inbox,
     live: Arc<crate::tool::Live>,
@@ -292,7 +307,11 @@ pub(super) struct SessionView {
 
 enum Surface {
     Picker(Picker),
-    Viewer(Box<Viewer>, Option<Picker>),
+    Viewer {
+        viewer: Box<Viewer>,
+        live: Arc<crate::tool::Live>,
+        picker: Option<Picker>,
+    },
     Approval(Approval),
 }
 impl SessionView {
@@ -324,15 +343,13 @@ pub(in crate::tui) enum Msg {
     RegistryChanged,
     Size(ratatui::layout::Size),
     Clipboard(io::Result<String>),
-    Attached(Box<crate::tui::tasks::Opened>),
-    Begin,
+    Begin(Option<Box<crate::record::Resumed>>),
     CommandRefused(Command),
     InputRecovered(Vec<Input>),
     AdvanceQueue,
-    SteerRecalled(Option<Composer>),
+    SteerRecalled(InputId, Option<Composer>),
     Steering {
-        pending: PendingInput,
-        accepted: bool,
+        result: Result<PendingInput<Submission>, (PendingInput, String)>,
         start: bool,
     },
 }
@@ -356,7 +373,7 @@ pub(in crate::tui) enum Effect {
         start: bool,
     },
     RecallSteer {
-        input: Input,
+        id: InputId,
         composer: Composer,
     },
     InputBoundary {
@@ -369,7 +386,6 @@ pub(in crate::tui) enum Effect {
         text: String,
         what: String,
     },
-    Clear,
     Suspend,
     Reassert,
     RebindRegistry,
@@ -386,7 +402,7 @@ impl App {
     pub(super) fn new(
         settings: Settings,
         preferences: crate::preferences::Current,
-        shared: super::tasks::Shared,
+        shared: Arc<super::tasks::Shared>,
         size: ratatui::layout::Size,
         first_run: bool,
     ) -> Self {
@@ -395,12 +411,12 @@ impl App {
             session: None,
             info: SessionInfo {
                 settings,
-                preferences,
+                preferences: Arc::new(preferences),
                 accounting: crate::agent::Accounting::default(),
                 limits: None,
                 name: None,
                 recording_stopped: false,
-                confinement: Confinement::Unrestricted,
+                confinement: None,
                 mcp_retry: None,
             },
             turn: None,
@@ -426,8 +442,11 @@ impl App {
         let surface = self.surface.as_ref().map(std::mem::discriminant);
         match msg {
             Msg::Input(ReadEvent::Terminal(event)) => self.input(event),
+            Msg::Input(ReadEvent::Theme(theme)) => {
+                let _ = super::THEME.set(*theme);
+            }
             Msg::Input(ReadEvent::Refused(reason)) => self.set_status(StatusKind::Info, reason),
-            Msg::Input(ReadEvent::Resized) => self.geometry.resized_at = Some(Instant::now()),
+            Msg::Input(ReadEvent::Resized) => self.resize_pending(),
             Msg::Input(ReadEvent::Terminate) => self.effects.push(Effect::Quit),
             Msg::Input(ReadEvent::Suspend) => self.effects.push(Effect::Suspend),
             Msg::Input(ReadEvent::Continued) => self.effects.push(Effect::Reassert),
@@ -435,6 +454,9 @@ impl App {
                 for event in batch {
                     let text = self.agent_event(event, self.geometry.size.width);
                     self.append_display(text);
+                }
+                if !self.live_visible() && self.transcript.flush_due() {
+                    self.flush_transcript();
                 }
             }
             Msg::Done(done) => self.task_done(done),
@@ -454,25 +476,28 @@ impl App {
                     self.submit_input(next);
                 }
             }
-            Msg::SteerRecalled(composer) => {
-                if let Some(composer) = composer {
-                    self.restore_pending(true, composer);
-                } else {
-                    self.drafts.steers.pop();
-                    self.set_status(StatusKind::Info, "steering already received by the agent");
+            Msg::SteerRecalled(id, composer) => {
+                if let Some(pending) = self.drafts.take_steer(&id) {
+                    if let Some(composer) = composer {
+                        if self.turn.as_ref().and_then(|turn| turn.start_input)
+                            == Some(pending.order)
+                        {
+                            self.turn = None;
+                        }
+                        self.restore_pending(composer, pending.input.into_input().media);
+                    } else {
+                        self.set_status(StatusKind::Info, "steering already received by the agent");
+                    }
                 }
             }
-            Msg::Steering {
-                pending,
-                start,
-                accepted,
-            } => {
-                if accepted {
+            Msg::Steering { result, start } => match result {
+                Ok(pending) => {
                     if start && let Some(turn) = &mut self.turn {
                         turn.start_input = Some(pending.order);
                     }
                     self.drafts.steers.push(pending);
-                } else {
+                }
+                Err((pending, reason)) => {
                     if start {
                         self.turn = None;
                     }
@@ -481,9 +506,9 @@ impl App {
                     } else {
                         self.drafts.queued.insert(0, pending);
                     }
-                    self.set_status(StatusKind::Info, INPUT_FULL);
+                    self.set_status(StatusKind::Info, reason);
                 }
-            }
+            },
             Msg::Clipboard(result) => match result {
                 Ok(text) => self.set_status(StatusKind::Info, text),
                 Err(error) => self.set_status(StatusKind::Error, error.to_string()),
@@ -491,7 +516,7 @@ impl App {
             Msg::Size(size) => self.resized(size),
             Msg::CommandRefused(command) => {
                 match command {
-                    Command::Compact | Command::Rename(_) => self.turn = None,
+                    Command::Compact => self.turn = None,
                     Command::Prefer(..) => {
                         self.work.preferences = None;
                         if let Some(Surface::Picker(picker)) = &mut self.surface {
@@ -505,18 +530,30 @@ impl App {
                     "agent command queue is full or closed; command refused",
                 );
             }
-            Msg::Attached(opened) => self.attach_session(*opened),
-            Msg::Begin => {
-                self.set_picker(Some(Picker::providers(Vec::new(), false)));
-                self.load_providers(None);
+            Msg::Begin(resumed) => {
+                self.load_skills();
+                if self.first_run {
+                    self.set_picker(Some(Picker::providers(Vec::new(), false)));
+                    self.load_providers(None);
+                } else {
+                    self.open(
+                        self.info.settings.clone(),
+                        resumed.map_or(OpenFrom::New, OpenFrom::Resume),
+                    );
+                }
             }
         }
-        if surface != self.surface.as_ref().map(std::mem::discriminant)
-            || self
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Clear))
+        if matches!(&self.surface, Some(Surface::Approval(approval)) if !approval.answer.pending())
         {
+            self.surface = None;
+        }
+        if self.surface.is_none()
+            && let Some(answer) = self.turn.as_mut().and_then(|turn| turn.waiting.take())
+            && answer.pending()
+        {
+            self.set_approval(answer);
+        }
+        if surface != self.surface.as_ref().map(std::mem::discriminant) {
             self.invalidate_paint();
         }
         std::mem::take(&mut self.effects)
@@ -614,7 +651,22 @@ impl App {
         if !confirm.review.lines.is_empty() {
             confirm.review.lines.remove(0);
         }
-        self.surface = Some(Surface::Approval(Approval { answer, confirm }));
+        let draft = self.drafts.composer.text();
+        let command = if self.drafts.media.is_empty()
+            && draft.starts_with('/')
+            && SETTINGS_COMMAND.starts_with(draft)
+        {
+            let prefix = draft.to_owned();
+            self.drafts.clear_command();
+            Some(prefix)
+        } else {
+            None
+        };
+        self.surface = Some(Surface::Approval(Approval {
+            answer,
+            confirm,
+            command,
+        }));
     }
 
     fn copy_text(&mut self, text: String, what: String) {
@@ -623,6 +675,10 @@ impl App {
 
     fn start_task(&mut self, task: Task) {
         let ticket = self.work.ticket(task.kind());
+        self.spawn_task(ticket, task);
+    }
+
+    fn spawn_task(&mut self, ticket: Ticket, task: Task) {
         self.work.pending.insert(ticket.kind, ticket);
         self.effects.push(Effect::Spawn(ticket, task));
     }
@@ -631,6 +687,14 @@ impl App {
         if self.work.pending.remove(&kind).is_some() {
             self.effects.push(Effect::Cancel(kind));
         }
+    }
+
+    fn opening(&self) -> bool {
+        self.active_task(Kind::Validate) || self.active_task(Kind::Open)
+    }
+
+    pub(in crate::tui) fn starting(&self) -> bool {
+        self.session.is_none() && !self.first_run && self.opening()
     }
 
     fn active_task(&self, kind: Kind) -> bool {
@@ -642,7 +706,7 @@ impl App {
     }
 
     fn close_details(&mut self) {
-        if let Some(Surface::Viewer(_, picker)) = self.surface.take() {
+        if let Some(Surface::Viewer { picker, .. }) = self.surface.take() {
             self.surface = picker.map(Surface::Picker);
         }
     }
@@ -652,7 +716,9 @@ impl App {
             self.set_status(StatusKind::Info, "detail is no longer retained");
             return;
         };
-        self.show_viewer(viewer);
+        if let Some(session) = &self.session {
+            self.show_viewer(viewer, session.live.clone());
+        }
     }
 
     fn open_details(&mut self, error: Option<String>) {
@@ -664,10 +730,10 @@ impl App {
             return;
         };
         let viewer = Viewer::new(self.transcript.details(), &session.live, latest);
-        self.show_viewer(viewer);
+        self.show_viewer(viewer, session.live.clone());
     }
 
-    fn show_viewer(&mut self, viewer: Viewer) {
+    fn show_viewer(&mut self, viewer: Viewer, live: Arc<crate::tool::Live>) {
         self.scrollback.clear_hover();
         self.scrollback.cancel_click();
         self.cancel_picker_tasks();
@@ -677,19 +743,19 @@ impl App {
             Some(Surface::Picker(picker)) => Some(picker),
             _ => None,
         };
-        self.surface = Some(Surface::Viewer(Box::new(viewer), picker));
+        self.surface = Some(Surface::Viewer {
+            viewer: Box::new(viewer),
+            live,
+            picker,
+        });
     }
 
     pub(in crate::tui) fn session_view(&self) -> Option<&SessionView> {
         self.session.as_ref()
     }
 
-    pub(in crate::tui) fn title(&self) -> String {
-        self.info
-            .name
-            .as_deref()
-            .unwrap_or(&self.shared.directory)
-            .replace(['\n', '\t'], " ")
+    pub(in crate::tui) fn title(&self) -> &str {
+        self.info.name.as_deref().unwrap_or(&self.shared.directory)
     }
 
     pub(in crate::tui) fn state_path(&self) -> PathBuf {
@@ -711,7 +777,7 @@ mod tests {
         tui::{
             Runtime,
             session::Command,
-            tasks::{self, CatalogLoader, Shared},
+            tasks::{self, Shared},
         },
     };
     use ratatui::layout::Size;
@@ -719,6 +785,15 @@ mod tests {
     fn run_runtime_effects(app: &mut App, runtime: &mut Runtime, initial: Vec<Effect>) {
         let mut effects: std::collections::VecDeque<_> = initial.into();
         while runtime.next_effect(app, &mut effects).is_some() {}
+    }
+
+    fn key(app: &mut App, runtime: &mut Runtime, code: KeyCode) {
+        let msg = Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
+            code,
+            Modifiers::NONE,
+        ))));
+        let effects = app.update(msg);
+        run_runtime_effects(app, runtime, effects);
     }
 
     #[tokio::test]
@@ -739,13 +814,13 @@ mod tests {
             )))))
         };
         let enter = |app: &mut App| {
-            key(app, KeyCode::Enter, KeyModifiers::NONE)
+            key(app, KeyCode::Enter, Modifiers::NONE)
                 .into_iter()
                 .any(|effect| matches!(effect, Effect::Spawn(_, Task::SignIn)))
         };
         assert!(enter(&mut app));
         assert!(
-            key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL)
+            key(&mut app, KeyCode::Char('c'), Modifiers::CONTROL)
                 .into_iter()
                 .any(|effect| matches!(effect, Effect::Cancel(Kind::Catalog)))
         );
@@ -762,7 +837,7 @@ mod tests {
             app.insert(command);
             app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
                 KeyCode::Enter,
-                KeyModifiers::NONE,
+                Modifiers::NONE,
             )))))
         };
         let copy = |app: &mut App, command, expected_text, expected_what| {
@@ -827,13 +902,13 @@ mod tests {
         for code in ['c', 'C'] {
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
                 KeyCode::Char(code),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                Modifiers::CONTROL | Modifiers::SHIFT,
             )))));
             assert!(effects.is_empty() && app.quit_armed.is_none());
         }
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
+            Modifiers::CONTROL,
         )))));
         assert!(
             !effects
@@ -886,28 +961,16 @@ mod tests {
             reasoning_effort: None,
         };
         let store = crate::auth::Store::new(dir.path().join("auth.json"));
-        let config = dir.path().join("config");
         let state = dir.path().join("state.json");
         let sessions = crate::record::Sessions::new(&dir.path().join("sessions"), dir.path());
         let client = reqwest::Client::new();
-        let opener = crate::agent::Opener {
-            sessions: sessions.clone(),
-            cwd: dir.path().to_path_buf(),
-            executable: crate::bart_exe(),
-            client: client.clone(),
-            store: store.clone(),
-        };
-        let shared = Shared {
-            loader: CatalogLoader {
-                client: client.clone(),
-                store: store.clone(),
-                config,
-            },
-            opener,
+        let shared = Shared::new(
             sessions,
+            dir.path().to_owned(),
+            crate::bart_exe(),
+            store.clone(),
             state,
-            directory: Clean::new("test"),
-        };
+        );
 
         let provider_name = settings.provider.name().to_owned();
         let session = Session::new_ephemeral(
@@ -932,7 +995,8 @@ mod tests {
             false,
         );
         let mut runtime = Runtime::new(app.sessions());
-        let attached = app.update(Msg::Attached(tasks::opened((session, "s1".into())).await));
+        app.attach_session(*tasks::opened((session, "s1".into())).await.unwrap());
+        let attached = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, attached);
 
         entered.notified().await;
@@ -947,7 +1011,7 @@ mod tests {
 
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Up,
-            KeyModifiers::NONE,
+            Modifiers::NONE,
         )))));
         run_runtime_effects(&mut app, &mut runtime, effects);
         assert_eq!(app.drafts.composer.text(), "inspect this [image #1]");
@@ -974,17 +1038,11 @@ mod tests {
             .expect("driver did not reach idle after recall")
             .expect("driver exited early");
         assert!(matches!(batch.as_slice(), [UiEvent::Messages(messages)] if messages.is_empty()));
-        assert!(
-            requests.lock().unwrap().is_empty(),
-            "recall must not auto-name an empty session"
-        );
+        assert!(requests.lock().unwrap().is_empty());
 
-        app.input(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        app.input(Event::Key(KeyEvent::new(KeyCode::Tab, Modifiers::NONE)));
         assert!(app.drafts.queued.is_empty());
-        app.input(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
+        app.input(Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE)));
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
 
@@ -1030,42 +1088,35 @@ mod tests {
         assert_eq!(app.drafts.media, vec![image]);
 
         app.surface = None;
-        let ticket = Ticket {
-            kind: Kind::Preferences,
-            seq: 1,
-        };
-        run_runtime_effects(
-            &mut app,
-            &mut runtime,
-            vec![Effect::Send(Command::Prefer(
-                Change::ContextWindow {
-                    provider: provider_name,
-                    model: "fixture".into(),
-                    tokens: Some(crate::preferences::ContextWindow::try_from(100_000).unwrap()),
-                },
-                ticket,
-            ))],
-        );
+        let window = crate::preferences::ContextWindow::try_from(100_000).unwrap();
+        app.prefer(Change::ContextWindow {
+            provider: provider_name.clone(),
+            model: "fixture".into(),
+            tokens: Some(window),
+        });
+        let effects = std::mem::take(&mut app.effects);
+        run_runtime_effects(&mut app, &mut runtime, effects);
         loop {
             let batch = tokio::time::timeout(Duration::from_secs(5), runtime.events.recv())
                 .await
                 .expect("timed out waiting for Preferred")
                 .expect("driver exited");
-            let mut saved = false;
-            for event in &batch {
-                if let UiEvent::Preferred(got, result) = event
-                    && *got == ticket
-                {
-                    result.as_ref().expect("saving context window failed");
-                    saved = true;
-                }
-            }
+            let saved = batch
+                .iter()
+                .any(|event| matches!(event, UiEvent::Preferred(..)));
             let effects = app.update(Msg::Events(batch));
             run_runtime_effects(&mut app, &mut runtime, effects);
             if saved {
                 break;
             }
         }
+        assert_eq!(
+            app.info
+                .preferences
+                .effective
+                .context_override(&provider_name, "fixture"),
+            Some(window)
+        );
         assert_eq!(
             app.info
                 .accounting
@@ -1080,7 +1131,7 @@ mod tests {
         entered.notified().await;
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Up,
-            KeyModifiers::NONE,
+            Modifiers::NONE,
         )))));
         run_runtime_effects(&mut app, &mut runtime, effects);
         assert!(
@@ -1094,7 +1145,7 @@ mod tests {
         run_runtime_effects(&mut app, &mut runtime, effects);
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Up,
-            KeyModifiers::NONE,
+            Modifiers::NONE,
         )))));
         run_runtime_effects(&mut app, &mut runtime, effects);
         assert_eq!(app.drafts.composer.text(), "second unclaimed steer");
@@ -1146,7 +1197,7 @@ mod tests {
         let (provider, _) =
             crate::provider::mock::serve(dir.path(), vec![Reply::text("unused")]).await;
         let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
-        app.update(Msg::Events(vec![UiEvent::Started(Vec::new())]));
+        app.update(Msg::Events(vec![UiEvent::Started(None)]));
         app.insert("queued prompt");
         app.prepare_or_commit(Delivery::Queue);
 
@@ -1173,7 +1224,7 @@ mod tests {
         assert!(runtime.next_effect(&mut app, &mut effects).is_none());
         applied.try_recv().unwrap();
         assert_eq!(
-            app.session_view().unwrap().inbox().pop().unwrap().text,
+            app.session_view().unwrap().inbox().take()[0].text,
             "queued prompt"
         );
         assert!(app.drafts.queued.is_empty());
@@ -1186,14 +1237,14 @@ mod tests {
         let (provider, _) =
             crate::provider::mock::serve(dir.path(), vec![Reply::text("unused")]).await;
         let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
-        app.update(Msg::Events(vec![UiEvent::Started(Vec::new())]));
+        app.update(Msg::Events(vec![UiEvent::Started(None)]));
         app.insert("steered prompt");
         app.prepare_or_commit(Delivery::Send);
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
         assert_eq!(app.drafts.steers.len(), 1);
         assert_eq!(
-            app.session_view().unwrap().inbox().pop().unwrap().text,
+            app.session_view().unwrap().inbox().take()[0].text,
             "steered prompt"
         );
 
@@ -1212,30 +1263,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_message_during_auto_rename_is_delivered_and_answered() {
-        for interrupt in [None, Some(false), Some(true)] {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                rename_case(interrupt, NameReply::Valid),
-            )
-            .await
-            .unwrap();
-        }
-    }
-
-    #[tokio::test]
     async fn steer_after_model_refusal_waits_for_an_explicit_resubmit() {
         let dir = crate::tool::test_support::TempDir::new("late-steer");
-        let mut refusal = Reply::text("");
-        refusal.chunks[0]["choices"][0]["delta"] = serde_json::json!({"refusal":"No"});
+        let refusal = Reply::refusal("No");
         let (provider, requests) =
             crate::provider::mock::serve(dir.path(), vec![refusal, Reply::text("accepted")]).await;
         let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
         let enter = |app: &mut App, runtime: &mut Runtime| {
-            app.input(Event::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE,
-            )));
+            app.input(Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE)));
             let effects = std::mem::take(&mut app.effects);
             run_runtime_effects(app, runtime, effects);
         };
@@ -1290,22 +1325,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_rename_returns_pending_input_without_starting_a_turn() {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            rename_case(None, NameReply::Refusal),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn tab_submissions_remain_separate_turns_across_auto_rename() {
+    async fn tab_submissions_remain_separate_turns() {
         tab_turns(false).await;
     }
 
     #[tokio::test]
-    async fn recall_during_auto_rename_restores_the_newer_tab_submission() {
+    async fn recall_restores_the_newer_tab_submission() {
         tab_turns(true).await;
     }
 
@@ -1315,7 +1340,7 @@ mod tests {
         let gate = release.clone();
         let (provider, requests) = crate::provider::mock::serve_with(
             dir.path(),
-            ["first answer", r#"{"name":"auto"}"#, "answer A", "answer B"]
+            ["first answer", "answer A", "answer B"]
                 .map(Reply::text)
                 .into(),
             move |index| {
@@ -1339,7 +1364,7 @@ mod tests {
             app.drafts
                 .media
                 .push(InlineMedia::new(PNG.to_vec(), None, label.into()).unwrap());
-            app.input(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+            app.input(Event::Key(KeyEvent::new(KeyCode::Tab, Modifiers::NONE)));
         }
         let effects = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, effects);
@@ -1354,7 +1379,7 @@ mod tests {
                 {
                     let sent = requests.lock().unwrap();
                     assert!(
-                        !sent[2].to_string().contains("queued B"),
+                        !sent[1].to_string().contains("queued B"),
                         "B arrived before A was answered"
                     );
                 }
@@ -1364,7 +1389,7 @@ mod tests {
                 let effects = app.update(Msg::Events(batch));
                 run_runtime_effects(&mut app, &mut runtime, effects);
                 if recall && started == 2 && app.drafts.composer.is_empty() {
-                    app.input(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+                    app.input(Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::NONE)));
                     assert_eq!(app.drafts.composer.text(), "queued B [image #2]");
                     assert_eq!(app.drafts.media, [InlineMedia::new(PNG.to_vec(), None, "[image #2]".into()).unwrap()]);
                     release.notify_one();
@@ -1377,8 +1402,8 @@ mod tests {
         runtime.running.take().unwrap().driver.stop().await.unwrap();
         assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
         let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), if recall { 3 } else { 4 });
-        for (request, text) in sent[2..]
+        assert_eq!(sent.len(), if recall { 2 } else { 3 });
+        for (request, text) in sent[1..]
             .iter()
             .zip(["queued A [image #1]", "queued B [image #2]"])
         {
@@ -1404,28 +1429,9 @@ mod tests {
             reasoning_effort: None,
         };
         let store = crate::auth::Store::new(dir.join("auth.json"));
-        let config = dir.join("config");
         let state = dir.join("state.json");
         let sessions = crate::record::Sessions::new(&dir.join("sessions"), dir);
-        let client = reqwest::Client::new();
-        let opener = crate::agent::Opener {
-            sessions: sessions.clone(),
-            cwd: dir.to_path_buf(),
-            executable: crate::bart_exe(),
-            client: client.clone(),
-            store: store.clone(),
-        };
-        let shared = Shared {
-            loader: CatalogLoader {
-                client,
-                store,
-                config,
-            },
-            opener,
-            sessions,
-            state,
-            directory: Clean::new("test"),
-        };
+        let shared = Shared::new(sessions, dir.to_owned(), crate::bart_exe(), store, state);
         App::new(settings, preferences, shared, Size::new(80, 24), false)
     }
 
@@ -1434,11 +1440,11 @@ mod tests {
         provider: Provider,
     ) -> (App, Runtime) {
         let mut app = fixture_app(dir, provider);
-        let session = Session::new_ephemeral(
-            app.shared.opener.client.clone(),
-            app.shared.opener.store.clone(),
+        let mut session = Session::new_ephemeral(
+            app.shared.client().await.unwrap().clone(),
+            app.shared.store.clone(),
             app.info.settings.clone(),
-            app.info.preferences.clone(),
+            app.info.preferences.as_ref().clone(),
             crate::tool::test_support::context_with(
                 dir,
                 crate::bart_exe(),
@@ -1447,187 +1453,129 @@ mod tests {
             ),
             "fixture".into(),
         );
+        session
+            .rename("fixture", |_: crate::agent::Event<'_>| {})
+            .await
+            .unwrap();
         let mut runtime = Runtime::new(app.sessions());
-        let attached = app.update(Msg::Attached(tasks::opened((session, "s1".into())).await));
+        app.attach_session(*tasks::opened((session, "s1".into())).await.unwrap());
+        let attached = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, attached);
 
         (app, runtime)
     }
 
     #[tokio::test]
-    async fn malformed_auto_name_restores_late_input_until_resubmit() {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            rename_case(None, NameReply::Malformed),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[derive(PartialEq)]
-    enum NameReply {
-        Valid,
-        Refusal,
-        Malformed,
-    }
-
-    async fn rename_case(interrupt: Option<bool>, name: NameReply) {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let gate = (entered.clone(), release.clone());
-        let dir = crate::tool::test_support::TempDir::new("tui-rename-queue");
-        let (provider, requests) = crate::provider::mock::serve_with(
-            dir.path(),
-            vec![
-                Reply::text("reply-1"),
-                if name == NameReply::Refusal {
-                    let mut reply = Reply::text("");
-                    reply.chunks[0]["choices"][0]["delta"] =
-                        serde_json::json!({"refusal":"Cannot name this session"});
-                    reply
-                } else if name == NameReply::Malformed {
-                    Reply::text("not name JSON")
-                } else {
-                    Reply::text(r#"{"name":"auto-named"}"#)
-                },
-                Reply::text("reply-2"),
-            ],
-            move |i| {
-                let (entered, release) = gate.clone();
-                async move {
-                    if i == Some(1) {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                }
-            },
-        )
-        .await;
+    async fn a_returned_paste_keeps_its_contents_when_it_cannot_fit_beside_the_draft() {
+        let dir = crate::tool::test_support::TempDir::new("tui-returned-paste");
+        let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
         let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+        let artifacts = app.session_view().unwrap().context.artifacts();
+        let text = "界".repeat(250_000);
+        app.paste_visible(&text);
+        app.insert(" end");
+        let mut saving = app.drafts.composer.draft().clone();
+        app.drafts.composer.left();
+        let sent = saving.save(&artifacts).unwrap();
+        assert!(app.drafts.composer.prepared(saving));
+        app.insert("!");
+        assert!(app.drafts.composer.text().ends_with(" en!d"));
 
-        app.insert("first");
-        app.prepare_or_commit(Delivery::Send);
-        let image = InlineMedia::new(PNG.to_vec(), None, "[image #1]".into()).unwrap();
-        app.insert("distinct-second [image #1]");
-        app.drafts.media.push(image.clone());
-        app.prepare_or_commit(Delivery::Queue);
-        let effects = std::mem::take(&mut app.effects);
+        let next = "a".repeat(400_000);
+        assert!(app.drafts.composer.set(next.clone()));
+        app.restore_steers(vec![Input::from(sent.clone())]);
+        assert_eq!(app.drafts.composer.text(), next);
+        app.drafts.composer.clear();
+        let recall = Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::ALT));
+        let effects = app.update(Msg::Input(ReadEvent::Terminal(recall)));
         run_runtime_effects(&mut app, &mut runtime, effects);
+        assert_eq!(app.drafts.composer.pasted_bytes(), text.len());
+        assert_eq!(app.drafts.composer.draft().ready(), Some(sent));
+        runtime.running.take().unwrap().driver.stop().await.unwrap();
+        assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
+    }
 
-        let mut started = 0;
-        loop {
-            let batch = runtime.events.recv().await.unwrap();
-            started += batch
-                .iter()
-                .filter(|e| matches!(e, UiEvent::Started(_)))
-                .count();
-            let effects = app.update(Msg::Events(batch));
-            run_runtime_effects(&mut app, &mut runtime, effects);
-            if started == 2 {
-                break;
-            }
-        }
-        entered.notified().await;
-        app.insert("distinct-third");
-        app.prepare_or_commit(Delivery::Send);
-        if let Some(resend) = interrupt {
-            app.interrupt(resend);
-        }
-        let effects = std::mem::take(&mut app.effects);
-        run_runtime_effects(&mut app, &mut runtime, effects);
-        release.notify_one();
-        let reclaim = interrupt == Some(false) || name != NameReply::Valid;
-        let late = InlineMedia::new(PNG.to_vec(), None, "[image #2]".into()).unwrap();
-        loop {
-            let batch = runtime.events.recv().await.unwrap();
-            let done = batch.iter().any(|e| match e {
-                UiEvent::Interrupted { .. } => interrupt == Some(false),
-                UiEvent::Ended {
-                    error: Some(message),
-                    ..
-                } if name == NameReply::Refusal => message.contains("refused"),
-                UiEvent::Ended { .. } => name == NameReply::Malformed,
-                UiEvent::Text(text) => text.contains("reply-2"),
-                _ => false,
-            });
-            if done && reclaim {
-                // The outcome exists, but the composer still belongs to the busy UI.
-                app.insert("late steer [image #2]");
-                app.drafts.media.push(late.clone());
-                app.prepare_or_commit(Delivery::Send);
-                let effects = std::mem::take(&mut app.effects);
-                run_runtime_effects(&mut app, &mut runtime, effects);
-            }
-            let effects = app.update(Msg::Events(batch));
-            run_runtime_effects(&mut app, &mut runtime, effects);
-            if done {
-                break;
-            }
-        }
-        if reclaim {
-            assert_eq!(requests.lock().unwrap().len(), 2);
-            assert_eq!(
-                app.drafts.composer.text(),
-                "distinct-second [image #1]\ndistinct-third\nlate steer [image #2]"
-            );
-            assert_eq!(app.drafts.media, [image, late]);
-            assert!(app.session_view().unwrap().inbox().is_empty());
-            app.prepare_or_commit(Delivery::Send);
-            let effects = std::mem::take(&mut app.effects);
-            run_runtime_effects(&mut app, &mut runtime, effects);
+    #[tokio::test]
+    async fn a_late_receipt_cannot_hide_an_identical_pending_steer() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = crate::tool::test_support::TempDir::new("tui-repeat-input");
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let gate = (entered.clone(), release.clone());
+            let (provider, requests) = crate::provider::mock::serve_with(
+                dir.path(),
+                vec![Reply::text("done")],
+                move |index| {
+                    let (entered, release) = gate.clone();
+                    async move {
+                        if index == Some(0) {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                },
+            )
+            .await;
+            let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+            app.insert("repeat");
+            key(&mut app, &mut runtime, KeyCode::Enter);
+            entered.notified().await;
+            key(&mut app, &mut runtime, KeyCode::Up);
+            assert!(app.drafts.composer.is_empty());
+            app.insert("repeat");
+            key(&mut app, &mut runtime, KeyCode::Enter);
             loop {
                 let batch = runtime.events.recv().await.unwrap();
-                let answered = batch
+                let started = batch
                     .iter()
-                    .any(|event| matches!(event, UiEvent::Text(text) if text.contains("reply-2")));
+                    .any(|event| matches!(event, UiEvent::Started(_)));
                 let effects = app.update(Msg::Events(batch));
                 run_runtime_effects(&mut app, &mut runtime, effects);
-                if answered {
+                if started {
                     break;
                 }
             }
-        }
-        if let Some(mut active) = runtime.running.take() {
-            active.driver.stop().await.unwrap();
-        }
-        assert_eq!(
-            runtime.tasks.finish(app.sessions()).await,
-            Vec::<String>::new()
-        );
-
-        let sent = requests.lock().unwrap();
-        {
-            assert_eq!(sent.len(), 3);
-            let body = sent[2].to_string();
-            assert_eq!(body.matches("late steer").count(), usize::from(reclaim));
-            assert_eq!(body.matches("distinct-second").count(), 1);
-            assert_eq!(body.matches("distinct-third").count(), 1);
-            assert!(body.find("distinct-second") < body.find("distinct-third"));
-            assert!(body.contains(PNG_BASE64));
-            assert!(app.drafts.composer.is_empty());
-        }
+            let recall = Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::ALT));
+            let effects = app.update(Msg::Input(ReadEvent::Terminal(recall)));
+            run_runtime_effects(&mut app, &mut runtime, effects);
+            assert_eq!(app.drafts.composer.text(), "repeat");
+            release.notify_one();
+            loop {
+                let batch = runtime.events.recv().await.unwrap();
+                let ended = batch
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Ended { .. }));
+                let effects = app.update(Msg::Events(batch));
+                run_runtime_effects(&mut app, &mut runtime, effects);
+                if ended {
+                    break;
+                }
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(app.drafts.composer.text(), "repeat");
+            runtime.running.take().unwrap().driver.stop().await.unwrap();
+            assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
     async fn fork_enters_a_separate_session_with_the_same_transcript() {
         let dir = tempfile::tempdir().unwrap();
-        let (provider, _) = crate::provider::mock::serve(
-            dir.path(),
-            vec![
-                Reply::text("original answer"),
-                Reply::text(r#"{"name":"source"}"#),
-            ],
-        )
-        .await;
+        let (provider, _) =
+            crate::provider::mock::serve(dir.path(), vec![Reply::text("original answer")]).await;
         let mut app = fixture_app(dir.path(), provider);
         let mut runtime = Runtime::new(app.sessions());
         let (mut source, id) = app
             .shared
-            .opener
+            .opener()
+            .await
+            .unwrap()
             .open(
                 app.info.settings.clone(),
-                app.info.preferences.clone(),
-                None,
+                app.info.preferences.as_ref().clone(),
+                crate::agent::SessionSource::New,
             )
             .await
             .unwrap();
@@ -1638,12 +1586,13 @@ mod tests {
             )
             .await
             .unwrap();
-        let attached = app.update(Msg::Attached(tasks::opened((source, id.clone())).await));
+        app.attach_session(*tasks::opened((source, id.clone())).await.unwrap());
+        let attached = std::mem::take(&mut app.effects);
         run_runtime_effects(&mut app, &mut runtime, attached);
         app.insert("/fork");
         let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
             KeyCode::Enter,
-            KeyModifiers::NONE,
+            Modifiers::NONE,
         )))));
         run_runtime_effects(&mut app, &mut runtime, effects);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1689,11 +1638,8 @@ mod tests {
                 },
             )
             .await;
-            let (provider_b, requests_b) = crate::provider::mock::serve(
-                &dir_b,
-                vec![Reply::text("from-b"), Reply::text(r#"{"name":"switched"}"#)],
-            )
-            .await;
+            let (provider_b, requests_b) =
+                crate::provider::mock::serve(&dir_b, vec![Reply::text("from-b")]).await;
             let (mut app, mut runtime) = attached_fixture(dir.path(), provider_a).await;
 
             // Hold the driver in prewarm so switch and submit are pending together
@@ -1706,7 +1652,7 @@ mod tests {
             run_runtime_effects(&mut app, &mut runtime, effects);
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
                 KeyCode::Up,
-                KeyModifiers::NONE,
+                Modifiers::NONE,
             )))));
             run_runtime_effects(&mut app, &mut runtime, effects);
             assert_eq!(app.drafts.composer.text(), "recalled-before-switch");
@@ -1763,7 +1709,6 @@ mod tests {
                 dir.path(),
                 vec![
                     Reply::text("reply-1"),
-                    Reply::text(r#"{"name":"named"}"#),
                     Reply::text("reply-2"),
                     Reply::text("reply-after-rewind"),
                 ],
@@ -1790,18 +1735,6 @@ mod tests {
                     run_runtime_effects(&mut app, &mut runtime, effects);
                     if saw_reply && ended {
                         break;
-                    }
-                }
-                if prompt == "first-kept" {
-                    // Wait for automatic rename to finish before turn 2.
-                    loop {
-                        let batch = runtime.events.recv().await.unwrap();
-                        let renamed = batch.iter().any(|e| matches!(e, UiEvent::Ended { .. }));
-                        let effects = app.update(Msg::Events(batch));
-                        run_runtime_effects(&mut app, &mut runtime, effects);
-                        if renamed {
-                            break;
-                        }
                     }
                 }
             }
@@ -1831,8 +1764,8 @@ mod tests {
             assert!(runtime.tasks.finish(app.sessions()).await.is_empty());
 
             let sent = requests.lock().unwrap();
-            assert_eq!(sent.len(), 4);
-            let final_req = sent[3].to_string();
+            assert_eq!(sent.len(), 3);
+            let final_req = sent[2].to_string();
             assert!(final_req.contains("first-kept"), "{final_req}");
             assert!(final_req.contains("after-rewind"), "{final_req}");
             assert!(
@@ -1930,7 +1863,6 @@ mod tests {
                         }),
                     ),
                     Reply::text("work-done"),
-                    Reply::text("mcp-retry-session"),
                     Reply::python(
                         "call_verify",
                         &serde_json::json!({
@@ -1954,7 +1886,7 @@ mod tests {
                 reasoning_effort: None,
             };
             let sessions = crate::record::Sessions::new(&dir.path().join("sessions"), &project);
-            let session = Session::new_ephemeral(
+            let mut session = Session::new_ephemeral(
                 client.clone(),
                 store.clone(),
                 settings.clone(),
@@ -1962,31 +1894,15 @@ mod tests {
                 context,
                 "tui-mcp-retry".into(),
             );
-            let shared = Shared {
-                opener: crate::agent::Opener {
-                    executable: crate::bart_exe(),
-                    sessions: sessions.clone(),
-                    cwd: project.clone(),
-                    client: client.clone(),
-                    store: store.clone(),
-                },
-                loader: CatalogLoader {
-                    client,
-                    store,
-                    config: config.clone(),
-                },
-                sessions,
-                state: dir.path().join("state.json"),
-                directory: Clean::new("project"),
-            };
+            session.rename("fixture", |_: crate::agent::Event<'_>| {}).await.unwrap();
+            let shared = Shared::new(sessions, project.clone(), crate::bart_exe(), store, dir.path().join("state.json"));
             let mut app = App::new(settings, preferences, shared, Size::new(80, 24), false);
             let mut runtime = Runtime::new(app.sessions());
-            let attached = app.update(Msg::Attached(
-                tasks::opened((session, "tui-mcp-retry".into())).await,
-            ));
+            app.attach_session(*tasks::opened((session, "tui-mcp-retry".into())).await.unwrap());
+        let attached = std::mem::take(&mut app.effects);
             run_runtime_effects(&mut app, &mut runtime, attached);
 
-            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            let key = |code| KeyEvent::new(code, Modifiers::NONE);
             let open_settings = |app: &mut App, runtime: &mut Runtime| {
                 app.insert("/settings");
                 let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
@@ -2054,11 +1970,11 @@ mod tests {
             assert_eq!(picker.menu().selected_key(), Some("MCP restart"));
 
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
-                KeyCode::Esc,
+                KeyCode::Escape,
             )))));
             run_runtime_effects(&mut app, &mut runtime, effects);
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
-                KeyCode::Esc,
+                KeyCode::Escape,
             )))));
             run_runtime_effects(&mut app, &mut runtime, effects);
             assert!(app.surface.is_none());
@@ -2092,18 +2008,6 @@ mod tests {
                 }
             };
             run_turn(&mut app, &mut runtime, "do intervening work", "work-done").await;
-            // Wait for automatic rename to finish before opening /settings.
-            loop {
-                let batch = runtime.events.recv().await.unwrap();
-                let renamed = batch
-                    .iter()
-                    .any(|event| matches!(event, UiEvent::Ended { .. }));
-                let effects = app.update(Msg::Events(batch));
-                run_runtime_effects(&mut app, &mut runtime, effects);
-                if renamed {
-                    break;
-                }
-            }
             assert_eq!(app.session.as_ref().unwrap().jobs.running_count(), 1);
             assert!(
                 app.session
@@ -2165,7 +2069,7 @@ mod tests {
             assert!(marker.exists());
 
             let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Key(key(
-                KeyCode::Esc,
+                KeyCode::Escape,
             )))));
             run_runtime_effects(&mut app, &mut runtime, effects);
             assert!(app.surface.is_none());

@@ -1,8 +1,8 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    conversation::{Conversation, Estimate, ModelContext},
-    history::{Message, Notification, Review, ToolDefinition as Definition},
+    conversation::{Conversation, Estimate, Exchange, ModelContext},
+    history::{Message, Notification, Review, ToolCall, ToolDefinition as Definition, ToolResult},
     record::{Meta, PendingWrite, RecordedPrompt, Recorder},
 };
 
@@ -21,19 +21,14 @@ pub struct Journal {
     name: Option<String>,
     recorded_prompt: Option<RecordedPrompt>,
     resume_notices: Range<usize>,
-    unanswered: bool,
-    pending: Option<PendingWrite>,
-    recording: Recording,
+    recorder: Option<Recorder>,
+    write: Write,
 }
 
-enum Recording {
-    Healthy(Recorder),
-    Faulted {
-        recorder: Option<Recorder>,
-        reason: String,
-        unreported: bool,
-    },
-    Off,
+enum Write {
+    Idle,
+    Pending(PendingWrite),
+    Faulted { reason: String, unreported: bool },
 }
 
 impl Journal {
@@ -44,9 +39,8 @@ impl Journal {
             name: None,
             recorded_prompt: None,
             resume_notices: 0..0,
-            unanswered: false,
-            pending: None,
-            recording: recorder.map_or(Recording::Off, Recording::Healthy),
+            recorder,
+            write: Write::Idle,
         }
     }
 
@@ -79,9 +73,9 @@ impl Journal {
     }
 
     pub fn recording_warning(&self) -> Option<&str> {
-        match &self.recording {
-            Recording::Faulted { reason, .. } => Some(reason),
-            Recording::Healthy(_) | Recording::Off => None,
+        match &self.write {
+            Write::Faulted { reason, .. } => Some(reason),
+            Write::Idle | Write::Pending(_) => None,
         }
     }
 
@@ -113,26 +107,22 @@ impl Journal {
             })
     }
 
-    fn recorder(&self) -> Option<&Recorder> {
-        match &self.recording {
-            Recording::Healthy(recorder) => Some(recorder),
-            Recording::Faulted { .. } | Recording::Off => None,
+    pub(super) fn recorder(&self) -> Option<&Recorder> {
+        match self.write {
+            Write::Idle | Write::Pending(_) => self.recorder.as_ref(),
+            Write::Faulted { .. } => None,
         }
     }
 
-    pub(super) async fn automatic_name(&self, base: &str) -> Result<String, String> {
-        match self.recorder() {
-            Some(recorder) => recorder
-                .automatic_name(base)
-                .await
-                .map_err(|error| error.to_string()),
-            None => Ok(base.to_owned()),
+    fn stage(&mut self, write: impl FnOnce(&Recorder) -> PendingWrite) {
+        if let Some(recorder) = self.recorder() {
+            self.write = Write::Pending(write(recorder));
         }
     }
 
     pub(crate) fn take_recording_notice(&mut self) -> Option<&str> {
-        match &mut self.recording {
-            Recording::Faulted {
+        match &mut self.write {
+            Write::Faulted {
                 reason, unreported, ..
             } if *unreported => {
                 *unreported = false;
@@ -143,25 +133,18 @@ impl Journal {
     }
 
     pub(crate) async fn settle_recording(&mut self) {
-        let Some(pending) = &mut self.pending else {
+        let Write::Pending(pending) = &mut self.write else {
             return;
         };
-        let result = pending.as_mut().await;
-        self.pending = None;
-        if let Err(error) = result {
-            let Recording::Healthy(recorder) =
-                std::mem::replace(&mut self.recording, Recording::Off)
-            else {
-                unreachable!("only a healthy record has writes");
-            };
-            self.recording = Recording::Faulted {
-                recorder: Some(recorder),
+        self.write = match pending.as_mut().await {
+            Ok(()) => Write::Idle,
+            Err(error) => Write::Faulted {
                 reason: format!(
                     "recording stopped ({error}); this session will not be resumable past this point"
                 ),
                 unreported: true,
-            };
-        }
+            },
+        };
     }
 
     pub(super) async fn append(&mut self, messages: Vec<Message>) -> &[Message] {
@@ -171,21 +154,15 @@ impl Journal {
 
     fn stage_append(&mut self, messages: Vec<Message>) -> &[Message] {
         let start = self.history().len();
-        let pending = if messages.is_empty() {
-            None
-        } else {
-            self.recorder()
-                .map(|recorder| recorder.append_batch(messages.clone()))
-        };
-        self.apply(messages);
-        self.pending = pending;
+        if !messages.is_empty() {
+            self.stage(|recorder| recorder.append_batch(messages.clone()));
+            self.apply(messages);
+        }
         &self.history()[start..]
     }
 
     fn apply(&mut self, messages: Vec<Message>) {
         for message in messages {
-            self.unanswered |= matches!(&message, Message::Assistant(assistant)
-                if assistant.parts.iter().any(|part| matches!(part.content, crate::history::Content::ToolCall(_))));
             self.bytes = self
                 .bytes
                 .saturating_add(crate::history::message_len(&message));
@@ -193,20 +170,33 @@ impl Journal {
         }
     }
 
-    pub(super) fn answered(&mut self) {
-        self.unanswered = false;
+    pub(super) fn calls_pending(&self) -> bool {
+        matches!(self.conversation.exchange(), Exchange::Open(_))
+    }
+
+    pub(super) fn dispatch(&mut self) -> Option<ToolCall> {
+        self.conversation.dispatch()
+    }
+
+    pub(super) fn unstarted(&self, output: &str) -> Vec<Message> {
+        let Exchange::Open(step) = self.conversation.exchange() else {
+            return Vec::new();
+        };
+        let output: Arc<str> = output.into();
+        step.remaining(self.history())
+            .map(|call| ToolResult::failed(call, Arc::clone(&output)).into())
+            .collect()
     }
 
     pub(super) async fn rename(&mut self, name: String) {
         self.settle_recording().await;
-        let pending = self.recorder().map(|recorder| recorder.rename(&name));
+        self.stage(|recorder| recorder.rename(&name));
         self.name = Some(name);
-        self.pending = pending;
     }
 
     pub(super) async fn describe(&mut self, meta: &Meta) {
         self.settle_recording().await;
-        self.pending = self.recorder().map(|recorder| recorder.describe(meta));
+        self.stage(|recorder| recorder.describe(meta));
     }
 
     pub(super) async fn record_prompt(&mut self, instructions: &str, definitions: &[Definition]) {
@@ -222,16 +212,14 @@ impl Journal {
             instructions: instructions.to_owned(),
             tools: definitions.to_vec(),
         };
-        let pending = self.recorder().map(|recorder| recorder.prompt(&prompt));
+        self.stage(|recorder| recorder.prompt(&prompt));
         self.recorded_prompt = Some(prompt);
-        self.pending = pending;
     }
 
     pub(crate) async fn review(&mut self, review: &Review) {
         self.settle_recording().await;
-        let pending = self.recorder().map(|recorder| recorder.review(review));
+        self.stage(|recorder| recorder.review(review));
         self.conversation.review(review.clone());
-        self.pending = pending;
     }
 
     pub(super) async fn rewind(&mut self, at: usize) -> Result<Arc<str>, String> {
@@ -240,38 +228,51 @@ impl Journal {
             return Err("that message is no longer in the conversation".into());
         };
         let text = Arc::clone(text);
-        let pending = self.recorder().map(|recorder| recorder.rewind(at));
+        self.stage(|recorder| recorder.rewind(at));
         self.conversation.rewind(at);
         self.resume_notices = 0..0;
         self.bytes = total_bytes(self.history());
-        self.pending = pending;
         Ok(text)
     }
 
     pub(super) async fn checkpoint(&mut self, window: Vec<Message>, estimate: Estimate) {
         self.settle_recording().await;
-        let pending = self
-            .recorder()
-            .map(|recorder| recorder.compact(&window, estimate));
+        self.stage(|recorder| recorder.compact(&window, estimate));
         self.conversation.compact(window, estimate);
-        self.pending = pending;
     }
 
     pub(super) async fn recover(&mut self, output: &str) -> bool {
         self.settle_recording().await;
-        if !self.unanswered {
-            return false;
+        match self.conversation.exchange() {
+            Exchange::Closed => false,
+            Exchange::Open(step) => {
+                let skipped: Arc<str> =
+                    bart!(const NotRun, "the turn ended before this call was dispatched").into();
+                let messages = step
+                    .remaining(self.history())
+                    .enumerate()
+                    .map(|(index, call)| {
+                        let reason = if index == 0 && step.dispatched() {
+                            Arc::from(output)
+                        } else {
+                            Arc::clone(&skipped)
+                        };
+                        ToolResult::failed(call, reason).into()
+                    })
+                    .collect();
+                self.stage_append(messages);
+                true
+            }
+            Exchange::Incomplete => {
+                let (history, window) = self.conversation.recover(output);
+                self.bytes = total_bytes(self.history());
+                let changed = !history.is_empty() || !window.is_empty();
+                if changed {
+                    self.stage(|recorder| recorder.repair(history, window));
+                }
+                changed
+            }
         }
-        let (history, window) = self.conversation.recover(output);
-        self.bytes = total_bytes(self.history());
-        self.unanswered = false;
-        if !history.is_empty() || !window.is_empty() {
-            self.pending = self
-                .recorder()
-                .map(|recorder| recorder.repair(history, window));
-            return true;
-        }
-        false
     }
 
     pub(super) async fn resume(&mut self, meta: Option<&Meta>, restored: Restored) {
@@ -287,7 +288,7 @@ impl Journal {
         self.name = name;
         self.recorded_prompt = prompt;
         let start = self.history().len();
-        let pending = self.recorder().map(|recorder| {
+        self.stage(|recorder| {
             recorder.opening(
                 meta,
                 recovered.repairs,
@@ -303,25 +304,10 @@ impl Journal {
                 .collect(),
         );
         self.resume_notices = start..self.history().len();
-        self.pending = pending;
-    }
-
-    fn take_recorder(&mut self) -> Option<Recorder> {
-        match &mut self.recording {
-            Recording::Healthy(_) => {
-                let Recording::Healthy(recorder) =
-                    std::mem::replace(&mut self.recording, Recording::Off)
-                else {
-                    unreachable!()
-                };
-                Some(recorder)
-            }
-            Recording::Faulted { recorder, .. } => recorder.take(),
-            Recording::Off => None,
-        }
     }
 
     pub(super) async fn finish(&mut self, notifications: impl FnOnce() -> Vec<Notification>) {
+        self.recover(crate::conversation::INTERRUPTED_BY_EXIT).await;
         self.settle_recording().await;
         self.stage_append(
             notifications()
@@ -330,12 +316,12 @@ impl Journal {
                 .collect(),
         );
         self.settle_recording().await;
-        drop(self.take_recorder());
+        self.recorder = None;
     }
 
     pub(super) fn close_on_drop(&mut self, notifications: Vec<Notification>) {
         let healthy = self.recorder().is_some();
-        if let Some(recorder) = self.take_recorder() {
+        if let Some(recorder) = self.recorder.take() {
             recorder.close(if healthy {
                 notifications.clone()
             } else {

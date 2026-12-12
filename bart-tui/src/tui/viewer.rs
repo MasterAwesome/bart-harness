@@ -12,7 +12,6 @@ use crate::{
     detail_excerpt::{self, CODE_BYTES as MAX_CODE_BYTES, OUTPUT_BYTES as MAX_OUTPUT_BYTES},
     tool::{Live, LiveState, Snapshot},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect, Size},
@@ -21,6 +20,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use std::borrow::Cow;
+use termina::event::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
@@ -70,11 +70,11 @@ impl Pane {
         let rows = usize::from(self.area.height);
         let page = rows.saturating_sub(1).max(1);
         let half = (rows / 2).max(1);
-        let control = key.modifiers == KeyModifiers::CONTROL;
+        let control = key.modifiers == Modifiers::CONTROL;
         self.scroll = match key.code {
             KeyCode::Char('d') if control => self.scroll.saturating_add(half),
             KeyCode::Char('u') if control => self.scroll.saturating_sub(half),
-            _ if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => return false,
+            _ if !key.modifiers.difference(Modifiers::SHIFT).is_empty() => return false,
             KeyCode::Down | KeyCode::Char('j') => self.scroll.saturating_add(1),
             KeyCode::Up | KeyCode::Char('k') => self.scroll.saturating_sub(1),
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll.saturating_add(page),
@@ -199,7 +199,7 @@ impl Viewer {
             .iter()
             .filter_map(|detail| {
                 let id = detail.live_run_id?;
-                (live.snapshot(id)?.summary.state == LiveState::Running)
+                live.is_running(id)
                     .then_some((id, Selection::Detail(detail.sequence)))
             })
             .chain(
@@ -278,7 +278,7 @@ impl Viewer {
             return None;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return Some(Action::Close),
+            KeyCode::Escape | KeyCode::Char('q') => return Some(Action::Close),
             KeyCode::Char('/') if key.modifiers.is_empty() => {
                 self.focus = Focus::Output;
                 self.search.open();
@@ -380,7 +380,7 @@ impl Viewer {
                     } else {
                         KeyCode::Down
                     },
-                    KeyModifiers::NONE,
+                    Modifiers::NONE,
                 ));
                 return None;
             }
@@ -395,10 +395,10 @@ impl Viewer {
             return None;
         }
         if mouse.row < area.y {
-            pane.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            pane.key(KeyEvent::new(KeyCode::Up, Modifiers::NONE));
         }
         if mouse.row >= area.bottom() {
-            pane.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            pane.key(KeyEvent::new(KeyCode::Down, Modifiers::NONE));
         }
         let row = pane.scroll + usize::from(mouse.row.clamp(area.y, area.bottom() - 1) - area.y);
         let rows = match self.focus {
@@ -461,6 +461,9 @@ impl Viewer {
         self.has_code = !content.markdown && !content.code.is_empty();
         if !self.has_code {
             self.focus = Focus::Output;
+            self.code.lines.clear();
+            self.code_key = None;
+            return false;
         }
         let code = detail_excerpt::head(&content.code, MAX_CODE_BYTES);
         let code_excerpt = code.len() < content.code.len() || !content.code_complete;
@@ -496,17 +499,13 @@ impl Viewer {
             if code_excerpt {
                 code_lines.push(Line::raw(code_notice(content.code_complete)));
             }
-            self.code.lines = if self.has_code {
-                code_lines
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(number, line)| {
-                        selection::wrap_line(&line, number as u64, 0, usize::from(size.width))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            self.code.lines = code_lines
+                .into_iter()
+                .enumerate()
+                .flat_map(|(number, line)| {
+                    selection::wrap_line(&line, number as u64, 0, usize::from(size.width))
+                })
+                .collect();
         }
         code_excerpt
     }
@@ -948,8 +947,11 @@ fn content<'a>(selected: Selection, details: &'a [Detail], live: &Live) -> Optio
                 content.code_complete = true;
                 return Some(content);
             }
-            let (output, output_complete, highlights) =
-                output_excerpt(&detail.output, true, &detail.highlights);
+            let (output, output_complete, highlights) = output_excerpt(
+                Cow::Borrowed(&detail.output),
+                true,
+                Cow::Borrowed(&detail.highlights),
+            );
             Some(Content {
                 title: detail.title.chars().take(160).collect(),
                 review: detail.review.as_deref(),
@@ -967,7 +969,7 @@ fn content<'a>(selected: Selection, details: &'a [Detail], live: &Live) -> Optio
     }
 }
 fn from_snapshot(snapshot: Snapshot) -> Content<'static> {
-    let mut output = Clean::new(&snapshot.output).to_string();
+    let mut output = text::clean(snapshot.output);
     let mut highlights = Vec::new();
     if let Some(path) = snapshot.saved {
         let target = super::links::file(&path);
@@ -985,16 +987,16 @@ fn from_snapshot(snapshot: Snapshot) -> Content<'static> {
         }
     }
     let (output, output_complete, highlights) =
-        output_excerpt(&output, snapshot.output_complete, &highlights);
+        output_excerpt(output.into(), snapshot.output_complete, highlights.into());
     Content {
-        title: Clean::new(&snapshot.summary.title).to_string(),
+        title: text::clean(snapshot.summary.title),
         review: None,
-        code: Clean::new(&snapshot.code).to_string().into(),
+        code: text::clean(snapshot.code).into(),
         code_complete: snapshot.code_complete,
-        output: output.into_owned().into(),
+        output,
         output_complete,
         ui_notice_truncated: false,
-        highlights: highlights.into_owned().into(),
+        highlights,
         state: Some(snapshot.summary.state),
         markdown: false,
     }
@@ -1009,15 +1011,15 @@ fn code_notice(complete: bool) -> &'static str {
 }
 
 fn output_excerpt<'a>(
-    text: &'a str,
+    text: Cow<'a, str>,
     complete: bool,
-    highlights: &'a [Highlight],
+    highlights: Cow<'a, [Highlight]>,
 ) -> (Cow<'a, str>, bool, Cow<'a, [Highlight]>) {
     if complete && text.len() <= MAX_OUTPUT_BYTES {
-        return (Cow::Borrowed(text), true, Cow::Borrowed(highlights));
+        return (text, true, highlights);
     }
     const NOTICE: &str = "[output excerpt; beginning omitted]\n";
-    let tail = detail_excerpt::tail(text, MAX_OUTPUT_BYTES - NOTICE.len());
+    let tail = detail_excerpt::tail(&text, MAX_OUTPUT_BYTES - NOTICE.len());
     let omitted = text.len() - tail.len();
     let highlights = highlights
         .iter()
@@ -1054,7 +1056,7 @@ mod tests {
                 kind,
                 column,
                 row,
-                modifiers: KeyModifiers::NONE,
+                modifiers: Modifiers::NONE,
             },
             stamp,
         )
@@ -1087,7 +1089,7 @@ mod tests {
         let size = Size::new(40, 16);
         let mut status = Status::default();
         viewer.prepare(size, &[], &runtime, &mut status);
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let key = |code| KeyEvent::new(code, Modifiers::NONE);
         viewer.key(key(KeyCode::Char('/')), &[], &runtime, &mut status);
         viewer.paste("needle").unwrap();
         assert!(viewer.code.area.height > 0);
@@ -1181,7 +1183,7 @@ mod tests {
             let mut viewer = Viewer::new(details, &runtime, true);
             let mut status = Status::default();
             viewer.key(
-                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('/'), Modifiers::NONE),
                 details,
                 &runtime,
                 &mut status,
@@ -1222,7 +1224,7 @@ mod tests {
             let mut viewer = Viewer::new(details, &runtime, true);
             let mut status = Status::default();
             viewer.key(
-                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('/'), Modifiers::NONE),
                 details,
                 &runtime,
                 &mut status,
@@ -1276,7 +1278,7 @@ mod tests {
                 .collect::<String>()
         };
         let key = |v: &mut Viewer, s: &mut Status, code| {
-            v.key(KeyEvent::new(code, KeyModifiers::NONE), details, &live, s);
+            v.key(KeyEvent::new(code, Modifiers::NONE), details, &live, s);
         };
         key(&mut viewer, &mut status, KeyCode::Char('/'));
         viewer.paste("needle").unwrap();
@@ -1298,7 +1300,7 @@ mod tests {
         let mut viewer = Viewer::new(details, &live, true);
         let mut status = Status::default();
         viewer.key(
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('/'), Modifiers::NONE),
             details,
             &live,
             &mut status,

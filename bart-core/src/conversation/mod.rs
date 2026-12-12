@@ -1,11 +1,14 @@
+mod exchange;
 mod payloads;
 mod recovery;
+pub(crate) use exchange::Exchange;
+pub(crate) use recovery::INTERRUPTED_BY_EXIT;
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
-use crate::history::{Cost, Message, Review, Usage, checkpoint_summary};
+use crate::history::{Cost, Media, Message, Review, ToolCall, Usage, checkpoint_summary};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct UsageSummary {
@@ -60,7 +63,7 @@ pub(crate) enum Anchor {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModelContext<'a> {
-    messages: &'a [Message],
+    messages: &'a Arc<Vec<Message>>,
     anchor: Anchor,
     reports: &'a [(usize, Usage)],
     route: Option<(&'a crate::provider::Provider, &'a str)>,
@@ -68,6 +71,10 @@ pub(crate) struct ModelContext<'a> {
 }
 
 impl<'a> ModelContext<'a> {
+    pub(crate) fn shared(self) -> &'a Arc<Vec<Message>> {
+        self.messages
+    }
+
     pub(crate) fn messages(self) -> &'a [Message] {
         self.messages
     }
@@ -150,7 +157,7 @@ enum Selected {
     #[default]
     Original,
     Compacted {
-        messages: Vec<Message>,
+        messages: Arc<Vec<Message>>,
         checkpoint: Checkpoint,
         reports: Reports,
     },
@@ -175,7 +182,7 @@ impl Selected {
                     checkpoint.inserted.push(at);
                     checkpoint.estimate.messages += 1;
                 }
-                messages.insert(at, message);
+                Arc::make_mut(messages).insert(at, message);
             }
         }
     }
@@ -189,7 +196,10 @@ struct SavedSelection {
 
 #[derive(Default)]
 pub(crate) struct Conversation {
-    history: Vec<Message>,
+    history: Arc<Vec<Message>>,
+    exchange: Exchange,
+    attachments: Vec<Media>,
+    serial_tail: bool,
     selected: Selected,
     checkpoints: Vec<SavedSelection>,
     // Valid provider measurements, indexed by the end of their original history.
@@ -276,18 +286,60 @@ impl Conversation {
 
     pub(crate) fn share_payloads(&mut self) {
         if let Selected::Compacted { messages, .. } = &mut self.selected {
-            payloads::share_payloads(&mut self.history, messages);
+            payloads::share_payloads(
+                Arc::make_mut(&mut self.history).as_mut_slice(),
+                Arc::make_mut(messages).as_mut_slice(),
+            );
         }
     }
 
+    pub(crate) fn replay(&mut self, messages: Vec<Message>, serial_tools: bool) {
+        for message in messages {
+            if !matches!(message, Message::ToolResult(_) | Message::Media(_)) {
+                self.serial_tail = serial_tools && matches!(message, Message::Assistant(_));
+            }
+            self.push(message);
+        }
+    }
+
+    pub(crate) fn exchange(&self) -> &Exchange {
+        &self.exchange
+    }
+
+    pub(crate) fn dispatch(&mut self) -> Option<ToolCall> {
+        self.exchange.dispatch(&self.history)
+    }
+
     pub(crate) fn push(&mut self, message: Message) {
+        match message {
+            Message::Media(file)
+                if file.call_id.is_some() && matches!(self.exchange, Exchange::Open(_)) =>
+            {
+                self.attachments.push(file);
+                return;
+            }
+            other => self.append(other),
+        }
+        self.exchange.observe(&self.history);
+        if !matches!(self.exchange, Exchange::Open(_)) {
+            self.release_attachments();
+        }
+    }
+
+    fn release_attachments(&mut self) {
+        for file in std::mem::take(&mut self.attachments) {
+            self.append(Message::Media(file));
+        }
+    }
+
+    fn append(&mut self, message: Message) {
         self.usage.observe(&message);
         let usage = message.context_usage();
         if let Selected::Compacted {
             messages, reports, ..
         } = &mut self.selected
         {
-            messages.push(message.clone());
+            Arc::make_mut(messages).push(message.clone());
             if let Some(usage) = usage {
                 reports.push(messages.len(), usage);
             }
@@ -295,11 +347,17 @@ impl Conversation {
         if let Some(usage) = usage {
             self.reports.push(self.history.len() + 1, usage);
         }
-        self.history.push(message);
+        Arc::make_mut(&mut self.history).push(message);
     }
 
     pub(crate) fn rewind(&mut self, at: usize) {
-        self.history.truncate(at);
+        self.serial_tail = false;
+        Arc::make_mut(&mut self.history).truncate(at);
+        self.attachments.clear();
+        self.exchange = Exchange::Closed;
+        for end in 1..=self.history.len() {
+            self.exchange.observe(&self.history[..end]);
+        }
         self.usage = UsageSummary::of(&self.history);
         self.checkpoints.retain(|saved| saved.through <= at);
         self.reports.valid.retain(|(after, _)| *after <= at);
@@ -311,7 +369,7 @@ impl Conversation {
             } = &mut selected
             {
                 let prefix = messages.len();
-                messages.extend_from_slice(&self.history[saved.through..]);
+                Arc::make_mut(messages).extend_from_slice(&self.history[saved.through..]);
                 let start = self
                     .reports
                     .valid
@@ -342,7 +400,7 @@ impl Conversation {
             })
             .collect();
         self.selected = Selected::Compacted {
-            messages,
+            messages: Arc::new(messages),
             checkpoint: Checkpoint {
                 estimate: checkpoint,
                 inserted: Vec::new(),
@@ -372,7 +430,7 @@ impl Conversation {
                     saved.through += 1;
                 }
             }
-            self.history.insert(at, message);
+            Arc::make_mut(&mut self.history).insert(at, message);
         }
         if changes_usage {
             self.usage = UsageSummary::of(&self.history);
@@ -398,13 +456,18 @@ impl Conversation {
             saved.selected.repair_window(prefix);
         }
         self.selected.repair_window(window);
+        self.exchange = Exchange::Closed;
+        self.release_attachments();
     }
 
     pub(crate) fn recover(&mut self, output: &str) -> (Repairs, Repairs) {
-        let history = recovery::orphaned_calls(&self.history, output);
+        let serial = std::mem::take(&mut self.serial_tail);
+        let history = recovery::orphaned_calls(&self.history, output, serial);
         let window = match &self.selected {
             Selected::Original => Vec::new(),
-            Selected::Compacted { messages, .. } => recovery::orphaned_calls(messages, output),
+            Selected::Compacted { messages, .. } => {
+                recovery::orphaned_calls(messages, output, serial)
+            }
         };
         self.repair(history.clone(), window.clone());
         (history, window)

@@ -144,10 +144,14 @@ pub fn skill_summaries() -> Vec<SkillSummary> {
     skills
 }
 
-pub(super) fn resolve(text: &str) -> Result<Option<Skill>, String> {
+pub(super) fn resolve(text: &str, first_label: Option<&str>) -> Result<Option<Skill>, String> {
     let Some(command) = text.strip_prefix('/') else {
         return Ok(None);
     };
+    let command = first_label
+        .filter(|label| !label.is_empty())
+        .and_then(|label| command.split_once(label))
+        .map_or(command, |(before, _)| before);
     let name = command.split(char::is_whitespace).next().unwrap_or("");
     let root = root().ok_or("cannot locate the home directory for skills")?;
     load(&root, name)

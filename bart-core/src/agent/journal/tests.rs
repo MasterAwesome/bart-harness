@@ -243,7 +243,7 @@ async fn a_failure_discovered_inside_a_canceled_mutation_remains_reportable_once
 #[test]
 fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_review() {
     use crate::{
-        approval::{Approval, Gate, Notice, Reviewer},
+        approval::{Gate, Notice, Reviewer},
         provider::mock::{Reply, serve_catalog},
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -256,8 +256,9 @@ fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_
         let (_, requests, _, _) = serve_catalog(dir.path(), vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], serde_json::json!({"data":[{"id":"codex-auto-review","visibility":"hide"}]})).await;
         let client = reqwest::Client::new();
         let store = crate::auth::Store::new(dir.path().join("auth.json"));
-        let mut approval = Approval::default();
-        approval.auto(crate::choice::Choice { provider: "mock".into(), model: "codex-auto-review".into(), effort: None });
+        let mut current = crate::preferences::Current::default();
+        current.effective.permissions.approval.auto(crate::choice::Choice { provider: "mock".into(), model: "codex-auto-review".into(), effort: None });
+        let preferences = current.into();
         let sessions = Sessions::new(&dir.path().join("records"), dir.path());
         let (id, record) = sessions.create(&meta(), "").unwrap();
         let mut journal = Journal::new(Some(record));
@@ -267,12 +268,12 @@ fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_
         let mut reviews = 0;
         let mut report = |notice: Notice<'_>| { reviews += usize::from(matches!(notice, Notice::Review(_))); };
         {
-            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, approval: &approval };
+            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
             assert!(gate.check("call", serde_json::json!({"code":"print(1)"}), "permission").now_or_never().is_none());
             assert!(requests.lock().unwrap().is_empty(), "settle before obtaining a verdict that cannot be discarded");
             assert!(journal.reviews().is_empty());
             worker.release().await;
-            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, approval: &approval };
+            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
             gate.check("call", serde_json::json!({"code":"print(1)"}), "permission").await.unwrap();
         }
         assert_eq!(reviews, 1);

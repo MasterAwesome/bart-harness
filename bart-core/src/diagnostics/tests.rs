@@ -17,7 +17,7 @@ fn diagnostics_repair_torn_rows_rotate_and_record_cancellation() {
         0o600
     );
     {
-        let mut trace = log.start("fixture", "offline", false, 1, None);
+        let mut trace = log.start(&json!({"provider": "fixture", "model": "offline"}));
         trace.headers(200);
         trace.chunk(50);
         trace.generation(0, 0, 12);
@@ -47,7 +47,7 @@ fn diagnostics_repair_torn_rows_rotate_and_record_cancellation() {
     *padding.last_mut().unwrap() = b'\n';
     fs::write(&path, padding).unwrap();
     let log = Arc::new(Log::open(dir.path()).unwrap());
-    drop(log.start("fixture", "offline", false, 1, None));
+    drop(log.start(&json!({"provider": "fixture", "model": "offline"})));
     assert!(path.with_extension("jsonl.1").exists());
     assert!(fs::metadata(&path).unwrap().len() <= MAX_BYTES);
     assert!(fs::metadata(path.with_extension("jsonl.1")).unwrap().len() <= MAX_BYTES);

@@ -73,10 +73,11 @@ async fn check_prompt_lifetime(helper: Helper, jobs_policy: BackgroundJobs, repl
     let code = format!(
         "{code}\nimport socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('client.sock')\ns.listen()\nb = bg_run(['bash', '-c', 'echo finite'])\nb.wait()\nassert b.return_code == 0"
     );
-    let mut final_reply = Reply::text("done");
-    if fail {
-        final_reply.status = 400;
-    }
+    let final_reply = if fail {
+        Reply::error(400, "request failed")
+    } else {
+        Reply::text("done")
+    };
     let (provider, requests) = serve(
         dir.path(),
         vec![Reply::python("start", &json!({"code":code})), final_reply],

@@ -5,7 +5,6 @@ use crate::tui::{
     text::{self, Clean, Item},
     theme,
 };
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -13,6 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
+use termina::event::{KeyCode, KeyEvent};
 
 const RESIZE_HINT: &str = "Resize to review";
 
@@ -77,9 +77,8 @@ impl Confirm {
             }
         }
         match (&self.actions, key.code) {
-            (_, KeyCode::Esc) | (Actions::Approve, KeyCode::Char('n' | 'd') | KeyCode::Enter) => {
-                Outcome::Cancel
-            }
+            (_, KeyCode::Escape)
+            | (Actions::Approve, KeyCode::Char('n' | 'd') | KeyCode::Enter) => Outcome::Cancel,
             (Actions::PythonInstall, KeyCode::Char('p'))
                 if key.modifiers.is_empty() && self.painted.is_some() && self.painted == frame =>
             {
@@ -268,6 +267,13 @@ impl Confirm {
                 priority: if approval { 1 } else { 2 },
             });
         }
+        if approval {
+            hints.push(Item {
+                full: "/settings".into(),
+                short: None,
+                priority: 0,
+            });
+        }
         if matches!(self.actions, Actions::PythonInstall) {
             hints.push(Item {
                 full: "p choose interpreter".into(),
@@ -390,7 +396,7 @@ mod tests {
                     allowed
                 );
                 assert!(matches!(
-                    confirm.key(KeyCode::Esc.into(), Some(stamp)),
+                    confirm.key(KeyCode::Escape.into(), Some(stamp)),
                     Outcome::Cancel
                 ));
             }

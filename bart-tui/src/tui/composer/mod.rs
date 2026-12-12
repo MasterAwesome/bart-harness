@@ -1,26 +1,36 @@
+use crate::tui::paste::{self, Reference};
 use crate::tui::selection::{self, Point, Row};
 use crate::tui::text::{self, Clean};
 use ratatui::{
     layout::Rect,
     text::{Line, Span},
 };
-use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
 
 #[derive(Clone, Default)]
-pub(super) struct Composer {
+pub(super) struct Draft {
     text: String,
+    pastes: Vec<Fold>,
+}
+
+#[derive(Default)]
+pub(super) struct Composer {
+    draft: Draft,
     cursor: usize,
     width: usize,
-    pastes: Vec<Fold>,
-    layout: Option<DraftLayout>,
+    layout: DraftLayout,
     selection: Option<(Point, Point, bool)>,
     dragging: bool,
     area: Rect,
     first: usize,
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 struct DraftLayout {
+    unchanged: Option<(usize, usize)>,
+    bytes: usize,
+    indent: usize,
+    links: bool,
     width: usize,
     rows: Vec<Row>,
 }
@@ -29,28 +39,100 @@ struct DraftLayout {
 struct Fold {
     start: usize,
     end: usize,
-    id: usize,
+    reference: Reference,
     content: std::sync::Arc<str>,
-    saved: Option<super::paste::Reference>,
+    saved: bool,
+}
+
+const TOO_LARGE: &str = "paste or draft exceeds 1 MiB; paste refused";
+
+impl Draft {
+    pub(super) fn ready(&self) -> Option<String> {
+        self.pastes
+            .iter()
+            .all(|paste| paste.saved)
+            .then(|| self.render())
+    }
+
+    pub(super) fn save(&mut self, artifacts: &crate::tool::Artifacts) -> std::io::Result<String> {
+        for paste in self.pastes.iter_mut().filter(|paste| !paste.saved) {
+            let id = paste.reference.id;
+            if let Err(error) = artifacts.save_paste(id as u64, &paste.content)
+                && !std::fs::read(paste.reference.file(artifacts.dir()))
+                    .is_ok_and(|bytes| bytes == paste.content.as_bytes())
+            {
+                return Err(error);
+            }
+            paste.saved = true;
+        }
+        Ok(self.render())
+    }
+
+    fn render(&self) -> String {
+        let mut text = String::with_capacity(self.text.len());
+        let mut end = 0;
+        for paste in &self.pastes {
+            text.push_str(&self.text[end..paste.start]);
+            text.push_str(&paste.reference.text());
+            if paste.end < self.text.len() {
+                text.push('\n');
+            }
+            end = paste.end;
+        }
+        text.push_str(&self.text[end..]);
+        text
+    }
+
+    pub(super) fn paste_previews(&self) -> paste::Previews {
+        self.pastes
+            .iter()
+            .map(|paste| {
+                let id = paste.reference.id;
+                (id, paste::preview(id, &paste.content))
+            })
+            .collect()
+    }
 }
 
 impl Composer {
+    pub(super) fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
+    pub(super) fn prepared(&mut self, draft: Draft) -> bool {
+        if draft.text != self.draft.text
+            || draft.pastes.len() != self.draft.pastes.len()
+            || draft
+                .pastes
+                .iter()
+                .zip(&self.draft.pastes)
+                .any(|(saved, current)| {
+                    saved.start != current.start
+                        || !std::sync::Arc::ptr_eq(&saved.content, &current.content)
+                })
+        {
+            return false;
+        }
+        self.draft = draft;
+        true
+    }
+
     pub(super) fn append(&mut self, mut other: Self) {
-        let offset = self.text.len();
-        for paste in &mut other.pastes {
+        let offset = self.draft.text.len();
+        for paste in &mut other.draft.pastes {
             paste.start += offset;
             paste.end += offset;
         }
-        self.layout = None;
-        self.clear_selection();
-        self.text.push_str(&other.text);
-        self.pastes.extend(other.pastes);
+        self.changed(offset..offset);
+        self.draft.text.push_str(&other.draft.text);
+        self.draft.pastes.extend(other.draft.pastes);
         self.end();
     }
 
     pub(super) fn content_bytes(&self) -> usize {
-        self.text.len()
+        self.draft.text.len()
             - self
+                .draft
                 .pastes
                 .iter()
                 .map(|paste| paste.end - paste.start)
@@ -59,79 +141,94 @@ impl Composer {
     }
 
     pub(super) fn pasted_bytes(&self) -> usize {
-        self.pastes.iter().map(|paste| paste.content.len()).sum()
-    }
-
-    pub(super) fn paste(&mut self, text: &str, id: usize) -> bool {
-        let bytes = super::paste::normalized_bytes(text);
-        if bytes > super::MAX_DRAFT_BYTES
-            || self.content_bytes().saturating_add(bytes) > super::MAX_DRAFT_BYTES
-        {
-            return false;
-        }
-        let text = super::paste::normalize(text);
-        if !super::paste::folds(&text) {
-            return self.insert(&text);
-        }
-        let token = super::paste::composer_token(id, &text);
-        let start = self.byte(self.cursor);
-        let cursor = self.cursor + token.chars().count();
-        self.insert_text(&token);
-        self.pastes.push(Fold {
-            start,
-            end: start + token.len(),
-            id,
-            content: text.as_ref().into(),
-            saved: None,
-        });
-        self.pastes.sort_by_key(|paste| paste.start);
-        self.cursor = cursor;
-        true
-    }
-
-    pub(super) fn needs_save(&self) -> bool {
-        self.pastes.iter().any(|paste| paste.saved.is_none())
-    }
-
-    pub(super) fn save_pastes(
-        &mut self,
-        artifacts: &crate::tool::Artifacts,
-    ) -> std::io::Result<()> {
-        for paste in &mut self.pastes {
-            if paste.saved.is_none() {
-                let reference = super::paste::Reference {
-                    id: paste.id,
-                    chars: paste.content.chars().count(),
-                };
-                if let Err(error) = artifacts.save_paste(paste.id as u64, &paste.content)
-                    && !std::fs::read(reference.file(artifacts.dir()))
-                        .is_ok_and(|bytes| bytes == paste.content.as_bytes())
-                {
-                    return Err(error);
-                }
-                paste.saved = Some(reference);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn paste_previews(&self) -> super::paste::Previews {
-        self.pastes
+        self.draft
+            .pastes
             .iter()
-            .map(|paste| (paste.id, super::paste::preview(paste.id, &paste.content)))
-            .collect()
+            .map(|paste| paste.content.len())
+            .sum()
     }
 
-    pub(super) fn text_with_references(&self) -> String {
-        let mut text = self.text.clone();
-        for paste in self.pastes.iter().rev() {
-            let mut reference = paste.saved.as_ref().expect("paste saved").text();
-            if paste.end < text.len() {
-                reference.push('\n');
-            }
-            text.replace_range(paste.start..paste.end, &reference);
+    pub(super) fn number_pastes(&mut self, first: usize) -> Result<usize, &'static str> {
+        let next = first
+            .checked_add(self.draft.pastes.len())
+            .ok_or("paste numbering exhausted")?;
+        if self.draft.pastes.is_empty() {
+            return Ok(next);
         }
-        text
+        self.changed(0..self.draft.text.len());
+        let mut text = String::with_capacity(self.draft.text.len());
+        let mut from = 0;
+        let cursor = self.cursor;
+        for (id, paste) in (first..next).zip(&mut self.draft.pastes) {
+            text.push_str(&self.draft.text[from..paste.start]);
+            from = paste.end;
+            paste.reference.id = id;
+            paste.start = text.len();
+            text.push_str(&paste::composer_token(id, &paste.content));
+            paste.end = text.len();
+            if cursor >= from {
+                self.cursor = paste.end + (cursor - from);
+            }
+        }
+        text.push_str(&self.draft.text[from..]);
+        self.draft.text = text;
+        Ok(next)
+    }
+
+    pub(super) fn paste(
+        &mut self,
+        text: &str,
+        id: usize,
+        room: usize,
+    ) -> Result<bool, &'static str> {
+        if !paste::folds(text) {
+            self.insert_with_room(text, room)?;
+            return Ok(false);
+        }
+        if id == usize::MAX {
+            return Err("paste numbering exhausted; paste refused");
+        }
+        let reference = Reference {
+            id,
+            chars: text.chars().count(),
+        };
+        self.fold(text, reference, false, room)?;
+        Ok(true)
+    }
+
+    fn fold(
+        &mut self,
+        text: &str,
+        reference: Reference,
+        saved: bool,
+        room: usize,
+    ) -> Result<(), &'static str> {
+        if self.content_bytes().saturating_add(text.len()) > super::MAX_DRAFT_BYTES {
+            return Err(TOO_LARGE);
+        }
+        let token = paste::composer_token(reference.id, text);
+        if token.len() + text.len() > room {
+            return Err(crate::agent::INPUT_FULL);
+        }
+        let start = self.cursor;
+        let end = start + token.len();
+        self.insert_text(&token);
+        let index = self
+            .draft
+            .pastes
+            .partition_point(|paste| paste.start < start);
+        self.draft.pastes.insert(
+            index,
+            Fold {
+                start,
+                end,
+                reference,
+                content: text.into(),
+                saved,
+            },
+        );
+        self.cursor = end;
+        Ok(())
     }
 
     pub(super) fn restore(text: &str, artifacts: &crate::tool::Artifacts) -> std::io::Result<Self> {
@@ -149,17 +246,17 @@ impl Composer {
             let bytes = load().map_err(|error: std::io::Error| {
                 std::io::Error::other(format!("cannot read saved paste {}: {error}", reference.id))
             })?;
-            let folds = composer.pastes.len();
-            if !composer.insert(&text[end..range.start]) || !composer.paste(&bytes, reference.id) {
+            if !composer.insert(&text[end..range.start]) {
                 return Err(std::io::Error::other("restored draft exceeds 1 MiB"));
             }
-            if composer.pastes.len() == folds {
+            if !paste::folds(&bytes) {
                 return Err(std::io::Error::other(
                     "saved paste could not be restored as a fold",
                 ));
             }
-            let paste = composer.pastes.last_mut().expect("saved paste is folded");
-            paste.saved = Some(reference);
+            composer
+                .fold(&bytes, reference, true, usize::MAX)
+                .map_err(std::io::Error::other)?;
             end = range.end;
         }
         if !composer.insert(&text[end..]) {
@@ -169,93 +266,127 @@ impl Composer {
     }
 
     pub(super) fn text(&self) -> &str {
-        &self.text
+        &self.draft.text
     }
 
     pub(super) fn has_meaningful_input(&self) -> bool {
         let mut end = 0;
-        for paste in &self.pastes {
-            if !self.text[end..paste.start].trim().is_empty() || !paste.content.trim().is_empty() {
+        for paste in &self.draft.pastes {
+            if !self.draft.text[end..paste.start].trim().is_empty()
+                || !paste.content.trim().is_empty()
+            {
                 return true;
             }
             end = paste.end;
         }
-        !self.text[end..].trim().is_empty()
+        !self.draft.text[end..].trim().is_empty()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.draft.text.is_empty()
     }
 
-    fn byte(&self, chars: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(chars)
-            .map_or(self.text.len(), |(index, _)| index)
+    fn changed(&mut self, range: std::ops::Range<usize>) {
+        let before = range.start;
+        let after = self.draft.text.len() - range.end;
+        self.layout.unchanged = Some(
+            self.layout
+                .unchanged
+                .map_or((before, after), |(prefix, suffix)| {
+                    (prefix.min(before), suffix.min(after))
+                }),
+        );
+        self.clear_selection();
     }
 
     pub(super) fn insert(&mut self, text: &str) -> bool {
+        self.insert_with_room(text, usize::MAX).is_ok()
+    }
+
+    fn insert_with_room(&mut self, text: &str, room: usize) -> Result<(), &'static str> {
         let mut clean;
-        let text = if text
-            .chars()
-            .any(|c| c != '\n' && crate::terminal_text::unsafe_character(c))
-        {
-            clean = Clean::new(&self.text[..self.byte(self.cursor)]);
+        let text = if crate::terminal_text::plain_lines(text) {
+            text
+        } else {
+            let before = &self.draft.text[..self.cursor];
+            let line = before.rsplit_once('\n').map_or(before, |(_, tail)| tail);
+            clean = Clean::new(line);
             let start = clean.len();
             clean.append(text, &mut crate::terminal_text::Display::default());
             &clean[start..]
-        } else {
-            text
         };
         if self.content_bytes().saturating_add(text.len()) > super::MAX_DRAFT_BYTES {
-            return false;
+            return Err(TOO_LARGE);
+        }
+        if text.len() > room {
+            return Err(crate::agent::INPUT_FULL);
         }
         self.insert_text(text);
-        true
+        Ok(())
     }
 
     fn insert_text(&mut self, text: &str) {
-        let at = self.byte(self.cursor);
-        for paste in &mut self.pastes {
+        let at = self.cursor;
+        for paste in &mut self.draft.pastes {
             if paste.start >= at {
                 paste.start += text.len();
                 paste.end += text.len();
             }
         }
-        self.layout = None;
-        self.clear_selection();
-        self.text.insert_str(at, text);
-        self.cursor += text.chars().count();
-        let cursor = self
-            .boundaries()
-            .find(|&at| at >= self.cursor)
-            .unwrap_or(self.cursor);
-        self.cursor = cursor;
+        self.changed(at..at);
+        self.draft.text.insert_str(at, text);
+        self.cursor = self.boundary(at + text.len(), true);
     }
 
-    fn boundaries(&self) -> impl Iterator<Item = usize> + '_ {
-        let mut segments = Vec::with_capacity(self.pastes.len() * 2 + 1);
-        let mut end = 0;
-        for paste in &self.pastes {
-            segments.push((&self.text[end..paste.start], false));
-            segments.push((&self.text[paste.start..paste.end], true));
-            end = paste.end;
+    fn boundary(&self, at: usize, forward: bool) -> usize {
+        if at == 0 || at == self.draft.text.len() {
+            return at;
         }
-        segments.push((&self.text[end..], false));
-        let units = segments.into_iter().flat_map(|(text, folded)| {
-            std::iter::once(text).take(usize::from(folded)).chain(
-                text.graphemes(true)
-                    .take(if folded { 0 } else { usize::MAX }),
-            )
-        });
-        std::iter::once(0).chain(units.scan(0, |chars, unit| {
-            *chars += unit.chars().count();
-            Some(*chars)
-        }))
+        let index = self.draft.pastes.partition_point(|paste| paste.end <= at);
+        let next = self.draft.pastes.get(index);
+        if let Some(paste) = next
+            && at > paste.start
+        {
+            return if forward { paste.end } else { paste.start };
+        }
+        let start = self.draft.pastes[..index]
+            .last()
+            .map_or(0, |paste| paste.end);
+        let end = next.map_or(self.draft.text.len(), |paste| paste.start);
+        let text = &self.draft.text[start..end];
+        let mut cursor = GraphemeCursor::new(at - start, text.len(), true);
+        if matches!(cursor.is_boundary(text, 0), Ok(true)) {
+            at
+        } else if forward {
+            start
+                + cursor
+                    .next_boundary(text, 0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(text.len())
+        } else {
+            start + cursor.prev_boundary(text, 0).ok().flatten().unwrap_or(0)
+        }
+    }
+
+    fn previous(&self) -> usize {
+        self.boundary(
+            self.draft
+                .text
+                .floor_char_boundary(self.cursor.saturating_sub(1)),
+            false,
+        )
+    }
+
+    fn next(&self) -> usize {
+        self.boundary(self.draft.text.ceil_char_boundary(self.cursor + 1), true)
     }
 
     pub(super) fn mention(&self) -> Option<&str> {
-        let before = &self.text[..self.byte(self.cursor)];
+        let before = self.draft.text[..self.cursor].rsplit(' ').next()?;
+        if !before.contains('@') {
+            return None;
+        }
         let word = &before[before
             .char_indices()
             .rfind(|(_, c)| c.is_whitespace())
@@ -272,37 +403,24 @@ impl Composer {
         {
             return false;
         }
-        let start = self.cursor - query.chars().count() - 1;
+        let start = self.cursor - replaced;
         self.remove(start, self.cursor);
         self.insert(&format!("{path} "))
     }
 
     pub(super) fn backspace(&mut self) {
-        let start = self
-            .boundaries()
-            .take_while(|&at| at < self.cursor)
-            .last()
-            .unwrap_or(0);
-        self.remove(start, self.cursor);
+        self.remove(self.previous(), self.cursor);
     }
 
     pub(super) fn delete(&mut self) {
-        let end = self
-            .boundaries()
-            .find(|&at| at > self.cursor)
-            .unwrap_or(self.cursor);
-        self.remove(self.cursor, end);
+        self.remove(self.cursor, self.next());
     }
 
     pub(super) fn delete_to_space(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut start = self.cursor;
-        while start > 0 && chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
+        let start = self.draft.text[..self.cursor]
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len();
         self.remove(start, self.cursor);
     }
 
@@ -317,7 +435,7 @@ impl Composer {
     }
 
     pub(super) fn delete_to_end(&mut self) {
-        self.remove(self.cursor, self.text.chars().count());
+        self.remove(self.cursor, self.draft.text.len());
     }
 
     pub(super) fn delete_to_start(&mut self) {
@@ -325,52 +443,31 @@ impl Composer {
     }
 
     pub(super) fn word_left(&mut self) {
-        let target = self.word_left_of(self.cursor);
-        let cursor = self
-            .boundaries()
-            .take_while(|&at| at <= target)
-            .last()
-            .unwrap_or(0);
-        self.cursor = cursor;
+        self.cursor = self.boundary(self.word_left_of(self.cursor), false);
     }
 
     pub(super) fn word_right(&mut self) {
-        let target = self.word_right_of(self.cursor);
-        let cursor = self.boundaries().find(|&at| at >= target).unwrap_or(target);
-        self.cursor = cursor;
+        self.cursor = self.boundary(self.word_right_of(self.cursor), true);
     }
 
-    fn word_left_of(&self, mut at: usize) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        while at > 0 && !chars[at - 1].is_alphanumeric() {
-            at -= 1;
-        }
-        while at > 0 && chars[at - 1].is_alphanumeric() {
-            at -= 1;
-        }
-        at
+    fn word_left_of(&self, at: usize) -> usize {
+        self.draft.text[..at]
+            .trim_end_matches(|c: char| !c.is_alphanumeric())
+            .trim_end_matches(char::is_alphanumeric)
+            .len()
     }
 
-    fn word_right_of(&self, mut at: usize) -> usize {
-        let chars: Vec<char> = self.text.chars().collect();
-        while at < chars.len() && !chars[at].is_alphanumeric() {
-            at += 1;
-        }
-        while at < chars.len() && chars[at].is_alphanumeric() {
-            at += 1;
-        }
-        at
+    fn word_right_of(&self, at: usize) -> usize {
+        let rest = self.draft.text[at..]
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .trim_start_matches(char::is_alphanumeric);
+        self.draft.text.len() - rest.len()
     }
 
     fn remove(&mut self, start: usize, end: usize) {
-        let start = self
-            .boundaries()
-            .take_while(|&at| at <= start)
-            .last()
-            .unwrap_or(0);
-        let end = self.boundaries().find(|&at| at >= end).unwrap_or(end);
-        let (from, to) = (self.byte(start), self.byte(end));
-        self.pastes.retain_mut(|paste| {
+        let from = self.boundary(start, false);
+        let to = self.boundary(end, true);
+        self.draft.pastes.retain_mut(|paste| {
             if paste.start < to && paste.end > from {
                 return false;
             }
@@ -380,27 +477,17 @@ impl Composer {
             }
             true
         });
-        self.layout = None;
-        self.clear_selection();
-        self.text.replace_range(from..to, "");
-        self.cursor = start;
+        self.changed(from..to);
+        self.draft.text.replace_range(from..to, "");
+        self.cursor = self.boundary(from, true);
     }
 
     pub(super) fn left(&mut self) {
-        let cursor = self
-            .boundaries()
-            .take_while(|&at| at < self.cursor)
-            .last()
-            .unwrap_or(0);
-        self.cursor = cursor;
+        self.cursor = self.previous();
     }
 
     pub(super) fn right(&mut self) {
-        let cursor = self
-            .boundaries()
-            .find(|&at| at > self.cursor)
-            .unwrap_or(self.cursor);
-        self.cursor = cursor;
+        self.cursor = self.next();
     }
 
     pub(super) fn home(&mut self) {
@@ -408,7 +495,7 @@ impl Composer {
     }
 
     pub(super) fn end(&mut self) {
-        self.cursor = self.text.chars().count();
+        self.cursor = self.draft.text.len();
     }
 
     pub(super) fn line_up(&mut self) {
@@ -429,7 +516,7 @@ impl Composer {
 
     fn visual_position(&mut self) -> (usize, usize) {
         self.cache_rows();
-        self.cached().position(&self.text, self.cursor)
+        self.layout.position(&self.draft.text, self.cursor)
     }
 
     fn vertical(&mut self, direction: isize) {
@@ -438,17 +525,14 @@ impl Composer {
             return;
         };
         let mut target = None;
-        self.cached().walk(&self.text, |index, at, col, _| {
-            if at == target_row && (target.is_none() || col <= column) {
-                target = Some(index);
-            }
-        });
+        self.layout
+            .walk_row(&self.draft.text, target_row, |byte, col| {
+                if target.is_none() || col <= column {
+                    target = Some(byte);
+                }
+            });
         if let Some(target) = target {
-            self.cursor = self
-                .boundaries()
-                .take_while(|&at| at <= target)
-                .last()
-                .unwrap_or(0);
+            self.cursor = self.boundary(target, false);
         }
     }
 
@@ -459,31 +543,19 @@ impl Composer {
     pub(super) fn on_last_line(&mut self) -> bool {
         self.visual_position().0
             == self
-                .cached()
-                .position(&self.text, self.text.chars().count())
+                .layout
+                .position(&self.draft.text, self.draft.text.len())
                 .0
     }
 
-    fn cached(&self) -> &DraftLayout {
-        self.layout.as_ref().expect("layout populated")
-    }
-
     fn cache_rows(&mut self) {
-        let width = self.visual_width();
-        if self
-            .layout
-            .as_ref()
-            .is_none_or(|cached| cached.width != width)
-        {
-            let rows = selection::wrap_line(&Line::from(Span::raw(self.text.clone())), 0, 0, width);
-            self.layout = Some(DraftLayout { width, rows });
-        }
+        self.layout.reflow(&self.draft.text, self.visual_width());
     }
 
     pub(super) fn layout(&mut self, width: usize) -> (&[Row], (usize, usize)) {
         self.width = width.max(1);
         let at = self.visual_position();
-        (&self.cached().rows, at)
+        (&self.layout.rows, at)
     }
 
     pub(super) fn painted(&mut self, area: Rect, first: usize) {
@@ -521,7 +593,7 @@ impl Composer {
             );
         let column = usize::from(column.saturating_sub(self.area.x));
         self.cache_rows();
-        let rows = &self.cached().rows;
+        let rows = &self.layout.rows;
         let Some(row) = rows.get(row.min(rows.len().saturating_sub(1))) else {
             return;
         };
@@ -545,80 +617,191 @@ impl Composer {
 
     fn selected_text(&self) -> Option<String> {
         let range = self.selected_range()?;
-        selection::text(&self.cached().rows, range)
+        selection::text(&self.layout.rows, range)
     }
 
     pub(super) fn remove_last_line(&mut self) {
         let start = self
+            .draft
             .text
             .rsplit_once('\n')
-            .map_or(0, |(rest, _)| rest.chars().count());
-        self.remove(start, self.text.chars().count());
+            .map_or(0, |(rest, _)| rest.len());
+        self.remove(start, self.draft.text.len());
     }
 
     pub(super) fn clear(&mut self) {
-        self.layout = None;
+        self.layout = DraftLayout::default();
         self.clear_selection();
         self.cursor = 0;
-        self.pastes.clear();
-        self.text.clear();
+        self.draft.pastes.clear();
+        self.draft.text.clear();
     }
 
     pub(super) fn set(&mut self, text: String) -> bool {
-        let text = Clean::new(&text).to_string();
+        let text = text::clean(text);
         if text.len() > super::MAX_DRAFT_BYTES {
             return false;
         }
-        self.cursor = text.chars().count();
-        self.layout = None;
+        self.cursor = text.len();
+        self.layout = DraftLayout::default();
         self.clear_selection();
-        self.text = text;
-        self.pastes.clear();
+        self.draft.text = text;
+        self.draft.pastes.clear();
         true
     }
 }
 
 impl DraftLayout {
-    fn walk(&self, text: &str, mut visit: impl FnMut(usize, usize, usize, &str)) {
-        let (mut index, mut byte, mut cells) = (0, 0, 0);
-        for (row, source) in self.rows.iter().enumerate() {
-            cells = source.indent();
-            for (_, _, grapheme, _) in selection::graphemes(source) {
-                visit(index, row, cells, grapheme);
-                index += grapheme.chars().count();
-                byte += grapheme.len();
-                cells += super::text::width(grapheme);
-            }
-            for gap in source.skipped().graphemes(true) {
-                visit(index, row, cells.min(self.width.saturating_sub(1)), gap);
-                index += gap.chars().count();
-                byte += gap.len();
-            }
-            if text[byte..].starts_with('\n') {
-                visit(index, row, cells, "\n");
-                index += 1;
-                byte += 1;
+    fn reflow_start(&self, prefix: &str) -> (usize, usize) {
+        let line = prefix.rfind('\n').map_or(0, |line| line + 1);
+        if prefix.len() - line <= self.width {
+            return (line, 0);
+        }
+        if !self.links {
+            let end = self.rows.partition_point(|row| row.anchor.1 < prefix.len());
+            if let [.., row, _, _, _] = &self.rows[..end]
+                && row.anchor.1 > line
+                && !prefix[row.anchor.1..].contains(char::is_whitespace)
+            {
+                return (row.anchor.1, row.indent());
             }
         }
-        let row = self.rows.len().saturating_sub(1) + usize::from(cells >= self.width);
-        visit(index, row, if cells >= self.width { 0 } else { cells }, "");
+        let before = prefix.floor_char_boundary(prefix.len().saturating_sub(1));
+        let Some(last_break) = prefix[line..before].rfind(' ') else {
+            return (line, 0);
+        };
+        let end = self
+            .rows
+            .partition_point(|row| row.anchor.1 < line + last_break);
+        self.rows[..end]
+            .iter()
+            .rev()
+            .take_while(|row| row.anchor.1 > line)
+            .find(|row| prefix[..row.anchor.1].ends_with(' '))
+            .filter(|row| !super::links::may_span_space(&prefix[..row.anchor.1]))
+            .map_or((line, 0), |row| (row.anchor.1, row.indent()))
+    }
+
+    fn reflow(&mut self, text: &str, width: usize) {
+        if self.width == width && self.unchanged.is_none() {
+            return;
+        }
+        let indent = text::prose_indent(&[Span::raw(text)], width / 2);
+        let links = super::links::may_contain_link(text);
+        let (prefix, suffix) = self
+            .unchanged
+            .take()
+            .filter(|_| self.width == width && self.indent == indent && self.links == links)
+            .unwrap_or_default();
+        let (start, padding) = self.reflow_start(&text[..prefix]);
+        let end = text[text.len() - suffix..]
+            .find('\n')
+            .map_or(text.len(), |offset| text.len() - suffix + offset);
+        let first = self.rows.partition_point(|row| row.anchor.1 < start);
+        let old_end = self.bytes - (text.len() - end);
+        let last = self.rows.partition_point(|row| row.anchor.1 <= old_end);
+        let wrapped = selection::wrap_prefixed(
+            &Line::from(Span::raw(&text[start..end])),
+            &[],
+            &[],
+            (0, start),
+            width,
+            text::Wrap::Indented {
+                first: padding,
+                rest: indent,
+            },
+        );
+        if old_end != end {
+            for row in &mut self.rows[last..] {
+                row.move_text(end + (row.anchor.1 - old_end));
+            }
+        }
+        self.rows.splice(first..last, wrapped);
+        self.bytes = text.len();
+        self.width = width;
+        self.indent = indent;
+        self.links = links;
+    }
+
+    fn walk_row(&self, text: &str, index: usize, mut visit: impl FnMut(usize, usize)) {
+        let Some(row) = self.rows.get(index) else {
+            if index == self.rows.len() && self.position(text, text.len()).0 == index {
+                visit(text.len(), 0);
+            }
+            return;
+        };
+        let mut byte = row.anchor.1;
+        let mut cells = row.indent();
+        for (at, col, grapheme, _) in selection::graphemes(row) {
+            visit(at, col);
+            byte = at + grapheme.len();
+            cells = col + text::grapheme_width(grapheme);
+        }
+        for gap in row.skipped().graphemes(true) {
+            visit(byte, cells.min(self.width.saturating_sub(1)));
+            byte += gap.len();
+        }
+        if text[byte..].starts_with('\n') || (byte == text.len() && cells < self.width) {
+            visit(byte, cells);
+        }
     }
 
     fn position(&self, text: &str, cursor: usize) -> (usize, usize) {
-        let mut at = (0, 0);
-        self.walk(text, |index, row, cells, grapheme| {
-            if index <= cursor && cursor <= index + grapheme.chars().count() {
-                let prefix: String = grapheme.chars().take(cursor - index).collect();
-                at = (row, cells + text::width(&prefix));
-            }
-        });
-        at
+        let index = self
+            .rows
+            .partition_point(|row| row.anchor.1 <= cursor)
+            .saturating_sub(1);
+        let Some(row) = self.rows.get(index) else {
+            return (0, 0);
+        };
+        let next = self
+            .rows
+            .get(index + 1)
+            .map_or(text.len(), |row| row.anchor.1);
+        let end =
+            next - usize::from(text[row.anchor.1..next].ends_with('\n')) - row.skipped().len();
+        let cells = row.indent() + text::width(&text[row.anchor.1..cursor.min(end)]);
+        if cursor == text.len() && cells >= self.width {
+            (index + 1, 0)
+        } else if cursor >= end && cursor < end + row.skipped().len() {
+            (index, cells.min(self.width.saturating_sub(1)))
+        } else {
+            (index, cells)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_continuations_keep_their_indent_after_edits() {
+        let mut composer = Composer::default();
+        composer.insert("......hello world ok  ");
+        composer.layout(12);
+        composer.insert("z");
+        let (rows, cursor) = composer.layout(12);
+        assert_eq!(rows.last().unwrap().line().to_string(), "      ok  z");
+        assert_eq!(cursor, (2, 11));
+    }
+
+    #[test]
+    fn editing_treats_pastes_and_graphemes_as_whole_units() {
+        let mut draft = Composer::default();
+        draft.insert("👩‍💻e\u{301}🇨🇦");
+        draft.left();
+        draft.paste(&"data\n".repeat(50), 1, usize::MAX).unwrap();
+        draft.left();
+        draft.backspace();
+        draft.delete();
+        assert_eq!(draft.text(), "👩‍💻🇨🇦");
+        assert_eq!(draft.pasted_bytes(), 0);
+        draft.backspace();
+        draft.right();
+        draft.backspace();
+        assert!(draft.is_empty());
+    }
 
     #[test]
     fn wrap_boundary_space_has_no_display_row_but_is_copied_and_keeps_cursor_position() {

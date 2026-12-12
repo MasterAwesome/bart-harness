@@ -1,5 +1,5 @@
 use crate::preferences::ContextWindow;
-use crossterm::event::{KeyCode, KeyEvent};
+use termina::event::{KeyCode, KeyEvent};
 
 #[derive(Default)]
 pub(in crate::tui) struct Field {
@@ -32,7 +32,7 @@ impl Field {
     }
     pub(in crate::tui) fn key(&mut self, key: KeyEvent) -> Outcome {
         match key.code {
-            KeyCode::Esc => return Outcome::Cancel,
+            KeyCode::Escape => return Outcome::Cancel,
             KeyCode::Backspace if self.digits.pop().is_some() => return Outcome::Edited,
             KeyCode::Char(c) if c.is_ascii_digit() && self.digits.len() < 20 => {
                 self.digits.push(c);

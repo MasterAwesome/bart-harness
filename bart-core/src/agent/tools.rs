@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
 
@@ -20,155 +23,163 @@ pub(super) fn duration_text(elapsed: Duration) -> String {
     }
 }
 
+pub(super) struct Receipt {
+    call: ToolCall,
+    result: Arc<ToolResult>,
+    displayed: usize,
+    elapsed: Duration,
+}
+
+impl Receipt {
+    pub(super) fn event(&self) -> Event<'_> {
+        Event::ToolFinished {
+            call: &self.call,
+            result: &self.result,
+            text: &self.result.output[..self.displayed],
+            elapsed: self.elapsed,
+        }
+    }
+}
+
 impl Session {
-    /// Returns whether a review stopped the turn. A provider failure leaves the
-    /// remaining calls recorded as not run.
     pub(super) async fn run_calls(
         &mut self,
-        calls: &[ToolCall],
+        require_receipts: bool,
         on_event: &mut impl Reporter,
-    ) -> Result<bool, Error> {
-        let mut stopped = false;
+    ) -> Result<(), Error> {
         let settings = self.routing.settings();
         let route = settings.provider.media_route(&settings.model);
-        let mut media = Vec::new();
-        let mut failed = None;
-        for (index, call) in calls.iter().enumerate() {
-            let cancellation = match self.routing.transport.admit(call).await {
-                Ok(cancellation) => cancellation,
+        let mut stopped = false;
+        while (!require_receipts || self.journal.recording_warning().is_none())
+            && let Some(call) = self.journal.dispatch()
+        {
+            match self.run_call(call, route, stopped, on_event).await {
+                Ok(stop) => stopped |= stop,
                 Err(error) => {
-                    self.not_run(&calls[index..], &error, on_event).await;
-                    failed = Some(error);
-                    break;
-                }
-            };
-            let pending: usize = media.iter().map(crate::history::Media::history_len).sum();
-            let full = Self::check_history_size(self.journal.bytes().saturating_add(pending)).err();
-            let code = call.arguments.get("code").and_then(Value::as_str);
-            let mut live = self
-                .context
-                .live
-                .start(&call.name, code.unwrap_or_default(), None);
-            on_event.event(Event::ToolStarted {
-                call,
-                live: live.id(),
-            });
-            on_event.flush().await;
-            let started = Instant::now();
-            let mut output = {
-                let execute = async {
-                    if let Some(error) = full {
-                        Output::error(bart!(NotRun, "{error}"))
-                    } else if stopped {
-                        Output::error(
-                            bart!(const NotRun, "an earlier review stopped this turn").into(),
-                        )
-                    } else if self
-                        .routing
-                        .preferences()
-                        .effective
-                        .permissions
-                        .approval
-                        .mode()
-                        != Mode::None
-                        || self.context.confinement().jailed()
-                        || (self.interactive && call.name == "python")
-                    {
-                        let (output, stop) = self.reviewed_call(call, &live, on_event).await;
-                        stopped = stop;
-                        output
-                    } else {
-                        tool::run(call, &self.context, &live, None).await
+                    let skipped = self.journal.unstarted(&bart!(NotRun, "{error}"));
+                    if !skipped.is_empty() {
+                        self.publish(skipped, None, on_event).await;
                     }
-                };
-                if let Some(cancellation) = cancellation {
-                    tokio::select! {
-                        biased;
-                        () = cancellation.cancelled() => Output::error(bart!(const Session, "tool request cancelled by Claude Code; earlier effects may remain").into()),
-                        output = execute => output,
-                    }
-                } else {
-                    execute.await
+                    self.report_jobs(on_event).await;
+                    return Err(Error::Model(error));
                 }
-            };
-            for mut attachment in tool::deliver(&mut output, &self.context).await {
-                attachment.route = Some(route);
-                attachment.call_id = Some(call.id.clone());
-                attachment.label = format!("[Tool result {}] {}", call.id, attachment.label);
-                media.push(attachment);
-            }
-            live.result(&output.text);
-            live.finish(output.status);
-            output.activities = live.activities();
-            let elapsed = started.elapsed();
-            on_event.event(Event::ToolFinished {
-                call,
-                output: &output,
-                elapsed,
-            });
-            if output.cell.is_some() {
-                output.text.push_str("\n\n");
-                output
-                    .text
-                    .push_str(&bart!(Cell, "{}", duration_text(elapsed)));
-            }
-            let result = ToolResult {
-                diffs: std::mem::take(&mut output.diffs),
-                activities: std::mem::take(&mut output.activities),
-                call_id: call.id.clone(),
-                is_error: output.is_error(),
-                output: output.text.into(),
-                jobs: output.jobs,
-                waited_jobs: output.waited_jobs,
-                saved: output.saved,
-                cell: output.cell,
-                notes: output.notes,
-            };
-            self.push(Message::ToolResult(result.clone()), on_event)
-                .await;
-            on_event.flush().await;
-            if let Err(error) = self.routing.transport.answer(&result).await {
-                self.not_run(&calls[index + 1..], &error, on_event).await;
-                failed = Some(error);
-                break;
             }
         }
-        for image in media {
-            self.push(Message::Media(image), on_event).await;
+        if self.journal.calls_pending() {
+            let skipped = self
+                .journal
+                .unstarted(bart!(const NotRun, "recording stopped during this group of calls"));
+            self.publish(skipped, None, on_event).await;
         }
         self.report_jobs(on_event).await;
-        failed.map_or(Ok(stopped), |error| Err(Error::Model(error)))
-    }
-
-    async fn not_run(
-        &mut self,
-        calls: &[ToolCall],
-        error: &crate::provider::Error,
-        on_event: &mut impl Reporter,
-    ) {
-        for call in calls {
-            let result = ToolResult {
-                diffs: Vec::new(),
-                activities: crate::tool::Activities::default(),
-                call_id: call.id.clone(),
-                is_error: true,
-                output: bart!(NotRun, "{error}").into(),
-                jobs: Vec::new(),
-                waited_jobs: Vec::new(),
-                saved: None,
-                cell: None,
-                notes: String::new(),
-            };
-            self.push(Message::ToolResult(result), on_event).await;
+        if stopped {
+            self.wakes_paused = true;
+            return Err(Error::NotApproved);
         }
+        Ok(())
     }
 
-    async fn reviewed_call(
+    async fn run_call(
+        &mut self,
+        call: ToolCall,
+        route: [u8; 32],
+        stopped: bool,
+        on_event: &mut impl Reporter,
+    ) -> Result<bool, crate::provider::Error> {
+        let cancellation = self.routing.transport.admit(&call).await?;
+        let code = call.arguments.get("code").and_then(Value::as_str);
+        let mut live = self
+            .context
+            .live
+            .start(&call.name, code.unwrap_or_default(), None);
+        on_event.event(Event::ToolStarted {
+            call: &call,
+            live: live.id(),
+        });
+        on_event.flush().await;
+        let started = Instant::now();
+        let (mut output, stop) = {
+            let execute = self.execute(&call, &live, stopped, on_event);
+            if let Some(cancellation) = cancellation {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => (Output::error(bart!(const Session, "tool request cancelled by Claude Code; earlier effects may remain").into()), false),
+                    result = execute => result,
+                }
+            } else {
+                execute.await
+            }
+        };
+        let mut attachments = tool::deliver(&mut output, &self.context).await;
+        for attachment in &mut attachments {
+            attachment.route = Some(route);
+            attachment.call_id = Some(call.id.clone());
+            attachment.label = format!("[Tool result {}] {}", call.id, attachment.label);
+        }
+        live.result(&output.text);
+        live.finish(output.status);
+        output.activities = live.activities();
+        let elapsed = started.elapsed();
+        let displayed = output.text.len();
+        if output.cell.is_some() {
+            output.text.push_str("\n\n");
+            output
+                .text
+                .push_str(&bart!(Cell, "{}", duration_text(elapsed)));
+        }
+        let result = Arc::new(ToolResult {
+            call_id: call.id.clone(),
+            is_error: output.is_error(),
+            diffs: output.diffs,
+            activities: output.activities,
+            output: output.text.into(),
+            jobs: output.jobs,
+            waited_jobs: output.waited_jobs,
+            saved: output.saved,
+            cell: output.cell,
+            notes: output.notes,
+        });
+        let completed = Receipt {
+            call,
+            result: Arc::clone(&result),
+            displayed,
+            elapsed,
+        };
+        let mut messages = Vec::with_capacity(1 + attachments.len());
+        messages.push(Message::ToolResult(Arc::clone(&result)));
+        messages.extend(attachments.into_iter().map(Message::Media));
+        self.publish(messages, Some(completed), on_event).await;
+        on_event.flush().await;
+        self.routing.transport.answer(&result).await?;
+        Ok(stop)
+    }
+
+    async fn execute(
         &mut self,
         call: &ToolCall,
         live: &tool::Run,
+        stopped: bool,
         on_event: &mut impl Reporter,
     ) -> (Output, bool) {
+        if let Err(error) = Self::check_history_size(self.journal.bytes()) {
+            return (Output::error(bart!(NotRun, "{error}")), false);
+        }
+        if stopped {
+            return (
+                Output::error(bart!(const NotRun, "an earlier review stopped this turn").into()),
+                false,
+            );
+        }
+        let needs_gate = self
+            .routing
+            .preferences()
+            .effective
+            .permissions
+            .approval
+            .mode()
+            != Mode::None
+            || self.context.confinement().jailed()
+            || (self.interactive && call.name == "python");
         let mut report = ReviewReporter { reporter: on_event };
         let mut gate = crate::approval::Gate {
             client: &self.routing.client,
@@ -178,9 +189,9 @@ impl Session {
             interactive: self.interactive,
             report: &mut report,
             stopped: false,
-            approval: &self.routing.preferences().effective.permissions.approval,
+            preferences: &self.context.preferences,
         };
-        let output = Box::pin(tool::run(call, &self.context, live, Some(&mut gate))).await;
+        let output = tool::run(call, &self.context, live, needs_gate.then_some(&mut gate)).await;
         (output, gate.stopped)
     }
 }

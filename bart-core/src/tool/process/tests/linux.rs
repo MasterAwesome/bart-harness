@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use super::*;
-use crate::confinement::{Confinement, Descendants, Escape, Network, launch};
+use crate::confinement::{Confinement, Descendants, Network, launch};
 
 #[tokio::test]
 #[ignore = "needs a systemd user session and bubblewrap"]
@@ -19,16 +19,12 @@ async fn the_jail_can_read_but_not_write_git_metadata() {
         if metadata.starts_with("inner") {
             fs::write(project.join(".git"), "gitdir: inner\n").unwrap();
         }
-        let context = context(
-            &project,
-            Confinement::Jailed(Network::Off, Escape::Withheld),
-            1000,
-        );
+        let context = context(&project, Confinement::Jailed(Network::Off), 1000);
         let script = format!("cat {metadata} && echo planted >> {metadata}; echo edited > file");
-        let collector = crate::tool::output::Collector::new(
+        let collector = crate::tool::output::CommandOutput::create(
             1000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -71,16 +67,12 @@ async fn retention_child(root: &Path) {
     use tokio::io::AsyncReadExt as _;
 
     let project = root.join("project");
-    let context = context(
-        &project,
-        Confinement::Jailed(Network::On, Escape::Withheld),
-        1000,
-    );
+    let context = context(&project, Confinement::Jailed(Network::On), 1000);
 
-    let collector = crate::tool::output::Collector::new(
+    let collector = crate::tool::output::CommandOutput::create(
         1000,
         &context.artifacts,
-        crate::tool::output::Name::Process {
+        crate::tool::output::CommandName::Process {
             cell: context.artifacts.next_cell().unwrap(),
             call: 1,
         },

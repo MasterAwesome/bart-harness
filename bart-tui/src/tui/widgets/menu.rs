@@ -2,7 +2,6 @@ use crate::tui::palette::Ink;
 use crate::tui::palette::{gradient_spans, hint_spans};
 use crate::tui::text::{self, Clean, Item};
 use crate::tui::theme;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -10,6 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 
 #[derive(PartialEq, Eq)]
 pub(in crate::tui) enum State {
@@ -109,7 +109,7 @@ impl Menu {
             self.step(1);
         }
     }
-    fn selected_row(&self) -> Option<&Row> {
+    pub(in crate::tui) fn selected_row(&self) -> Option<&Row> {
         let (s, r) = *self.visible.get(self.selected)?;
         Some(&self.sections[s].rows[r?])
     }
@@ -158,7 +158,7 @@ impl Menu {
         Ok(())
     }
     pub(in crate::tui) fn key(&mut self, key: KeyEvent) -> Outcome {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let control = key.modifiers.contains(Modifiers::CONTROL);
         match key.code {
             KeyCode::Up | KeyCode::Char('p') if key.code == KeyCode::Up || control => self.step(-1),
             KeyCode::Down | KeyCode::Char('n') if key.code == KeyCode::Down || control => {
@@ -166,8 +166,8 @@ impl Menu {
             }
             KeyCode::PageUp => self.step(-8),
             KeyCode::PageDown => self.step(8),
-            KeyCode::Esc if !self.filter.is_empty() => self.reset(),
-            KeyCode::Esc | KeyCode::Left => return Outcome::Back,
+            KeyCode::Escape if !self.filter.is_empty() => self.reset(),
+            KeyCode::Escape | KeyCode::Left => return Outcome::Back,
             KeyCode::Backspace if self.filter.is_empty() => return Outcome::Back,
             KeyCode::Backspace => {
                 self.filter.pop();

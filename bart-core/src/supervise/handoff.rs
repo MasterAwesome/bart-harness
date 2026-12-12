@@ -32,7 +32,11 @@ pub(crate) fn send(socket: impl AsFd, streams: Streams<'_>) -> io::Result<()> {
     let fds = [streams.stdout, streams.stderr];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+    if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(io::Error::other(
+            "cannot fit both job streams in the handoff",
+        ));
+    }
     let n = net::sendmsg(socket, &[IoSlice::new(b"D")], &mut ancillary, flags)?;
     if n != 1 {
         return Err(io::Error::other("incomplete job handoff"));

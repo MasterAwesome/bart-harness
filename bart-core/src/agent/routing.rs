@@ -1,4 +1,4 @@
-use std::{num::NonZeroU64, path::Path, time::Duration};
+use std::{num::NonZeroU64, path::Path, sync::Arc, time::Duration};
 
 use reqwest::Client;
 use tokio::time::Instant;
@@ -18,7 +18,7 @@ pub(super) struct Routing {
     pub(super) transport: crate::provider::Transport,
     pub(super) store: Store,
     settings: Settings,
-    preferences: Current,
+    pub(super) preferences: crate::preferences::State,
     pub(super) catalog: Catalog,
 }
 
@@ -53,16 +53,51 @@ impl Catalog {
         client: &Client,
         store: &Store,
         settings: &Settings,
+        requested_tier: Option<&str>,
     ) -> Result<Self, String> {
-        if settings.reasoning_effort.as_deref() != Some(provider::PERSISTENT) {
+        let persistent = settings.reasoning_effort.as_deref() == Some(provider::PERSISTENT);
+        if !persistent && requested_tier.is_none() {
             return Ok(Self::NotLooked);
         }
         if settings.provider.protocol() != provider::Protocol::Responses {
-            return Err("persistent reasoning requires a Responses provider".into());
+            let feature = if persistent {
+                "persistent reasoning"
+            } else {
+                "a service tier"
+            };
+            return Err(format!("{feature} requires a Responses provider"));
         }
         let catalog = Self::load(client, store, settings, true).await;
         catalog.validate(settings)?;
+        if let Some(tier) = requested_tier {
+            catalog.validate_tier(settings, tier)?;
+        }
         Ok(catalog)
+    }
+
+    fn model(&self) -> Option<&Model> {
+        match self {
+            Self::Looked(entry) => entry.as_ref(),
+            Self::NotLooked | Self::Failed { .. } => None,
+        }
+    }
+
+    fn validate_tier(&self, settings: &Settings, tier: &str) -> Result<(), String> {
+        if let Self::Failed { reason, .. } = self {
+            return Err(format!("cannot verify service tier {tier:?}: {reason}"));
+        }
+        if settings
+            .provider
+            .effective_tier(self.model(), Some(tier))
+            .is_none()
+        {
+            return Err(format!(
+                "{} on {} does not advertise service tier {tier:?}",
+                settings.model,
+                settings.provider.name()
+            ));
+        }
+        Ok(())
     }
 
     fn validate(&self, settings: &Settings) -> Result<(), String> {
@@ -103,7 +138,7 @@ impl Routing {
             transport: crate::provider::Transport::new(cwd),
             store,
             settings,
-            preferences,
+            preferences: preferences.into(),
             catalog: Catalog::NotLooked,
         }
     }
@@ -112,13 +147,13 @@ impl Routing {
         &self.settings
     }
 
-    pub(super) fn preferences(&self) -> &Current {
-        &self.preferences
+    pub(super) fn preferences(&self) -> Arc<Current> {
+        self.preferences.snapshot()
     }
 
     pub(super) fn select(&mut self, settings: Settings, catalog: Catalog) {
-        if self.settings.provider != settings.provider || self.settings.model != settings.model {
-            self.preferences.effective.service_tier = None;
+        if !self.settings.same_model(&settings) {
+            self.preferences.set_tier(None);
         }
         self.settings = settings;
         self.catalog = catalog;
@@ -129,7 +164,7 @@ impl Routing {
             || matches!(self.catalog, Catalog::Failed { retry_at, .. } if Instant::now() >= retry_at)
         {
             let retry = self
-                .preferences
+                .preferences()
                 .effective
                 .context_override(self.settings.provider.name(), &self.settings.model)
                 .is_none();
@@ -139,10 +174,7 @@ impl Routing {
     }
 
     pub(super) fn cached(&self) -> Option<&Model> {
-        match &self.catalog {
-            Catalog::Looked(entry) => entry.as_ref(),
-            Catalog::NotLooked | Catalog::Failed { .. } => None,
-        }
+        self.catalog.model()
     }
 
     pub(super) fn validate_effort(&self) -> Result<(), super::Error> {
@@ -152,7 +184,7 @@ impl Routing {
     }
 
     pub(super) fn modalities(&self) -> provider::Modalities {
-        self.preferences.effective.modalities(
+        self.preferences().effective.modalities(
             &self.settings.provider,
             &self.settings.model,
             self.cached(),
@@ -161,7 +193,7 @@ impl Routing {
 
     pub(super) fn context_budget(&self) -> Result<ContextBudget, super::Error> {
         let entry = self.cached();
-        let preferences = &self.preferences.effective;
+        let preferences = &self.preferences().effective;
         let provider = self.settings.provider.name();
         let model = &self.settings.model;
         let compaction = preferences.compaction_threshold;
@@ -186,7 +218,8 @@ impl Routing {
         &self,
         diagnostics: Option<std::sync::Arc<crate::diagnostics::Log>>,
     ) -> Option<WebRoute> {
-        let choice = self.preferences.effective.search.as_ref()?;
+        let preferences = &self.preferences().effective;
+        let choice = preferences.search.as_ref()?;
         let provider = provider::Provider::named(&choice.provider, self.store.config_dir()).ok()?;
         provider.capabilities().web_search.then(|| WebRoute {
             client: self.client.clone(),
@@ -194,40 +227,42 @@ impl Routing {
             provider,
             model: choice.model.clone(),
             effort: choice.effort.clone(),
-            summaries: self.preferences.effective.reasoning_summaries.enabled(),
+            summaries: preferences.reasoning_summaries.enabled(),
             diagnostics,
         })
     }
 
     pub(super) fn request<'a>(
         &'a self,
-        history: &'a [crate::history::Message],
+        history: provider::History<'a>,
         tools: &'a [tool::Definition],
         instructions: &'a str,
         cache: Option<crate::provider::Cache<'a>>,
     ) -> Request<'a> {
         let entry = self.cached();
+        let preferences = &self.preferences().effective;
         Request {
             provider: &self.settings.provider,
             model: &self.settings.model,
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
-            modalities: self.modalities(),
-            tool_input: self
-                .preferences
-                .effective
-                .tool_input(self.settings.provider.name()),
+            modalities: preferences.modalities(
+                &self.settings.provider,
+                &self.settings.model,
+                entry,
+            ),
+            tool_input: preferences.tool_input(self.settings.provider.name()),
             service_tier: self
                 .settings
                 .provider
-                .effective_tier(entry, self.preferences.effective.service_tier.as_deref()),
+                .effective_tier(entry, preferences.service_tier.as_deref()),
             reasoning_effort: self
                 .settings
                 .reasoning_effort
                 .as_deref()
                 .or_else(|| entry.and_then(|model| model.default_effort.as_deref())),
-            summaries: self.preferences.effective.reasoning_summaries.enabled()
+            summaries: preferences.reasoning_summaries.enabled()
                 && entry.and_then(|model| model.summaries).unwrap_or_else(|| {
                     self.settings.provider.protocol() != provider::Protocol::Responses
                         || self.settings.reasoning_effort.is_some()
@@ -249,7 +284,11 @@ impl Routing {
         mcp_pending: bool,
     ) -> Result<Preferred, String> {
         if let Change::ServiceTier(tier) = change {
-            self.preferences.effective.service_tier.clone_from(tier);
+            if let Some(value) = tier {
+                self.entry().await;
+                self.catalog.validate_tier(&self.settings, value)?;
+            }
+            self.preferences.set_tier(tier.clone());
             return Ok(Preferred {
                 confinement: None,
                 warning: None,
@@ -263,58 +302,31 @@ impl Routing {
                 return Err("context window edit belongs to another model".into());
             }
             let entry = self.entry().await.cloned();
-            let mut proposed = self.preferences.effective.clone();
+            let mut proposed = self.preferences().effective.clone();
             change.apply(&mut proposed)?;
             proposed.window(provider, model, entry.as_ref())?;
         }
         let config = self.store.config_dir().to_owned();
-        let lock = crate::persist::lock(&config.join("settings.json"))
-            .await
-            .map_err(|error| format!("cannot lock settings: {error}"))?;
-        let mut preferences = self.preferences.clone();
-        let change = change.clone();
         let cwd = cwd.to_owned();
-        let (preferences, preferred) = tokio::task::spawn_blocking(move || {
-            let _lock = lock;
-            preferences.saved = crate::preferences::Preferences::load(&config)
-                .map_err(|error| format!("cannot read settings: {error}"))?;
-            preferences.apply(&change)?;
-            let next = preferences.effective.permissions.confinement()?;
-            let retry_mcp = mcp_pending
-                && matches!(
-                    change,
-                    Change::Sandbox(_)
-                        | Change::Network(_)
-                        | Change::Approval(_)
-                        | Change::Reviewer(_)
-                );
-            let confinement = if next == confinement && !retry_mcp {
-                None
-            } else {
-                tool::check_confinement(&cwd, &config, next)?;
-                Some((next, crate::mcp::Config::load(&crate::mcp::path(&config))?))
-            };
-            let warning = match preferences.saved.save(&config) {
-                Ok(()) => None,
-                Err(crate::persist::ReplaceError::Replaced(error)) => Some(format!(
-                    "settings applied, but crash durability is uncertain: {error}"
-                )),
-                Err(crate::persist::ReplaceError::Unchanged(error)) => {
-                    return Err(format!("cannot save settings: {error}"));
+        let retry_mcp = mcp_pending && matches!(change, Change::Sandbox(_) | Change::Network(_));
+        let (confinement, warning) = self
+            .preferences
+            .save(self.store.config_dir(), change, move |effective| {
+                let next = effective.permissions.confinement()?;
+                if next == confinement && !retry_mcp {
+                    return Ok(None);
                 }
-            };
-            Ok::<_, String>((
-                preferences,
-                Preferred {
-                    confinement,
-                    warning,
-                },
-            ))
+                tool::check_confinement(&cwd, &config, next)?;
+                Ok(Some((
+                    next,
+                    crate::mcp::Config::load(&crate::mcp::path(&config))?,
+                )))
+            })
+            .await?;
+        Ok(Preferred {
+            confinement,
+            warning,
         })
-        .await
-        .map_err(|error| format!("settings worker failed: {error}"))??;
-        self.preferences = preferences;
-        Ok(preferred)
     }
 }
 
@@ -322,80 +334,5 @@ impl Routing {
 impl Routing {
     pub(super) fn assume(&mut self, entry: Option<Model>) {
         self.catalog = Catalog::Looked(entry);
-    }
-
-    pub(super) fn preferences_mut(&mut self) -> &mut Current {
-        &mut self.preferences
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        provider::{Custom, HttpProtocol, Provider},
-        tool::test_support::TempDir,
-    };
-
-    #[tokio::test]
-    async fn service_tier_is_session_ephemeral_and_resets_on_model_switch() {
-        let dir = TempDir::new("routing-service-tier");
-        let p = Provider::custom(
-            "p",
-            &Custom {
-                protocol: HttpProtocol::Responses,
-                url: "https://fixture.invalid/v1".into(),
-                key: false,
-            },
-        )
-        .unwrap();
-        let mut routing = Routing::new(
-            Client::new(),
-            Store::new(dir.path().join("auth.json")),
-            Settings {
-                provider: p.clone(),
-                model: "m1".into(),
-                reasoning_effort: None,
-            },
-            Current::default(),
-            dir.path().to_path_buf(),
-        );
-        routing
-            .prefer(
-                &Change::ServiceTier(Some("flex".into())),
-                dir.path(),
-                Confinement::Unrestricted,
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            routing.preferences().effective.service_tier.as_deref(),
-            Some("flex")
-        );
-        assert!(!dir.path().join("settings.json").exists());
-
-        routing.select(
-            Settings {
-                provider: p.clone(),
-                model: "m1".into(),
-                reasoning_effort: Some("high".into()),
-            },
-            Catalog::NotLooked,
-        );
-        assert_eq!(
-            routing.preferences().effective.service_tier.as_deref(),
-            Some("flex")
-        );
-
-        routing.select(
-            Settings {
-                provider: p,
-                model: "m2".into(),
-                reasoning_effort: None,
-            },
-            Catalog::NotLooked,
-        );
-        assert_eq!(routing.preferences().effective.service_tier, None);
     }
 }

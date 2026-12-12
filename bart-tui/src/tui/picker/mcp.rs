@@ -3,8 +3,8 @@ use crate::{
     mcp::{Registry, State},
     tui::widgets::menu::{Hint, Menu, Section, row},
 };
-use crossterm::event::{KeyCode, KeyEvent};
 use std::sync::Arc;
+use termina::event::{KeyCode, KeyEvent};
 pub(in crate::tui) struct McpPicker {
     registry: Arc<Registry>,
     server: Option<String>,

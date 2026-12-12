@@ -177,7 +177,7 @@ async fn manager(url: &str, tokens: Tokens, server: &str) -> Result<Authorizatio
     let failed = |error: AuthError| format!("OAuth setup for {server} failed: {error}");
     let mut manager = AuthorizationManager::new(url).await.map_err(failed)?;
     manager
-        .with_client(crate::http_client::oauth())
+        .with_client(crate::http_client::oauth()?)
         .map_err(failed)?;
     manager.set_credential_store(tokens);
     Ok(manager)

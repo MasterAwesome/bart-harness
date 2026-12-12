@@ -1,5 +1,6 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use super::{Error, Event, Reporter, Session};
 use crate::history::InlineMedia;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,7 +38,7 @@ impl Input {
         let mut file = InlineMedia::read(path)?;
         file.label = format!("[attachment {}]", self.media.len() + 1);
         if !InputSize::draft(&self.text, self.media.iter().chain([&file]))
-            .with_pastes(file.label.len() + self.pasted_bytes)
+            .with_pastes(file.label.len().saturating_add(self.pasted_bytes))
             .fits()
         {
             return Err(FULL.into());
@@ -48,13 +49,37 @@ impl Input {
     }
 
     pub fn resolve_skill(&mut self) -> Result<(), String> {
+        let first_label = self.media.first().map(|file| file.label.as_str());
         if self.skills.is_empty()
-            && let Some(skill) = super::skills::resolve(&self.text)?
+            && let Some(skill) = super::skills::resolve(&self.text, first_label)?
         {
             self.skills.push(skill);
         }
         Ok(())
     }
+
+    fn prepare(mut self) -> Result<Prepared, RejectedInput> {
+        if let Err(reason) = self.resolve_skill() {
+            return Err(self.reject(reason));
+        }
+        Ok(Prepared {
+            usage: InputSize::input(&self),
+            input: self,
+        })
+    }
+
+    pub fn reject(self, reason: impl Into<String>) -> RejectedInput {
+        RejectedInput {
+            input: self,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RejectedInput {
+    pub input: Input,
+    pub reason: String,
 }
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -72,15 +97,13 @@ pub struct InputSize {
 
 impl InputSize {
     fn input(input: &Input) -> Self {
-        Self::draft(&input.text, &input.media).with_pastes(
-            input.pasted_bytes.saturating_add(
-                input
-                    .skills
-                    .iter()
-                    .map(|skill| skill.text.len())
-                    .sum::<usize>(),
-            ),
-        )
+        let extra = input
+            .skills
+            .iter()
+            .fold(input.pasted_bytes, |bytes, skill| {
+                bytes.saturating_add(skill.text.len())
+            });
+        Self::draft(&input.text, &input.media).with_pastes(extra)
     }
 
     pub fn draft<'a>(
@@ -122,21 +145,83 @@ impl InputSize {
     fn fits(self) -> bool {
         self.bytes <= MAX_BYTES && self.media <= MAX_ATTACHMENTS && self.inputs <= MAX_INPUTS
     }
+
+    pub fn remaining<'a>(mut self, pending: impl IntoIterator<Item = &'a Input>) -> Option<usize> {
+        for input in pending {
+            self.add(Self::input(input));
+        }
+        self.fits().then(|| MAX_BYTES - self.bytes)
+    }
 }
 
-pub fn fits<'a>(inputs: impl IntoIterator<Item = &'a Input>, draft: InputSize) -> bool {
-    let mut usage = InputSize::default();
-    for input in inputs {
-        usage.add(InputSize::input(input));
+#[derive(Clone)]
+pub struct Submission(Arc<Prepared>);
+
+pub struct InputId(Weak<Prepared>);
+
+impl InputId {
+    #[must_use]
+    pub fn matches(&self, submitted: &Submission) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&submitted.0))
     }
-    usage.add(draft);
-    usage.fits()
+}
+
+#[derive(Clone)]
+struct Prepared {
+    input: Input,
+    usage: InputSize,
+}
+
+impl Submission {
+    #[must_use]
+    pub fn id(&self) -> InputId {
+        InputId(Arc::downgrade(&self.0))
+    }
+
+    #[must_use]
+    pub fn into_input(self) -> Input {
+        Arc::unwrap_or_clone(self.0).input
+    }
+}
+
+impl std::ops::Deref for Submission {
+    type Target = Input;
+
+    fn deref(&self) -> &Input {
+        &self.0.input
+    }
 }
 
 #[derive(Default)]
 struct Waiting {
-    inputs: std::collections::VecDeque<Input>,
+    inputs: std::collections::VecDeque<Submission>,
     usage: InputSize,
+}
+
+impl Waiting {
+    fn admit(&mut self, prepared: Prepared) -> Result<Submission, RejectedInput> {
+        let mut total = self.usage;
+        total.add(prepared.usage);
+        if !total.fits() {
+            return Err(prepared.input.reject(FULL));
+        }
+        self.usage = total;
+        Ok(Submission(Arc::new(prepared)))
+    }
+
+    fn remove(&mut self, index: usize) -> Option<Submission> {
+        let input = self.inputs.remove(index)?;
+        self.usage.remove(input.0.usage);
+        Some(input)
+    }
+
+    fn drain(&mut self) -> Vec<Submission> {
+        let inputs: Vec<_> = self.inputs.drain(..).collect();
+        for input in &inputs {
+            self.usage.remove(input.0.usage);
+        }
+        inputs
+    }
 }
 
 #[derive(Clone, Default)]
@@ -144,94 +229,90 @@ pub struct Inbox(Arc<Mutex<Waiting>>);
 
 pub(super) struct HeldInput {
     inbox: Inbox,
-    input: Option<Input>,
-    usage: InputSize,
+    input: Submission,
+    released: bool,
 }
 
 impl HeldInput {
-    pub(super) fn input(&self) -> &Input {
-        self.input.as_ref().expect("reserved input")
+    pub(super) fn input(&self) -> &Submission {
+        &self.input
     }
-    pub(super) fn release(mut self) -> Input {
-        self.input.take().expect("reserved input")
+
+    pub(super) fn release(mut self) -> Submission {
+        self.released = true;
+        self.input.clone()
     }
 }
 
 impl Drop for HeldInput {
     fn drop(&mut self) {
         let mut waiting = self.inbox.lock();
-        if let Some(input) = self.input.take() {
-            waiting.inputs.push_front(input);
+        if self.released {
+            waiting.usage.remove(self.input.0.usage);
         } else {
-            waiting.usage.remove(self.usage);
+            waiting.inputs.push_front(self.input.clone());
         }
     }
 }
 
 impl Inbox {
-    pub fn push(&self, input: Input) -> Result<(), Input> {
+    pub fn push(&self, input: Input) -> Result<Submission, RejectedInput> {
+        let prepared = input.prepare()?;
         let mut waiting = self.lock();
-        let mut usage = waiting.usage;
-        usage.add(InputSize::input(&input));
-        if !usage.fits() {
-            return Err(input);
-        }
-        waiting.usage = usage;
-        waiting.inputs.push_back(input);
-        Ok(())
+        let submitted = waiting.admit(prepared)?;
+        waiting.inputs.push_back(submitted.clone());
+        Ok(submitted)
     }
 
-    pub(super) fn reserve(&self, input: Input) -> Result<HeldInput, Input> {
-        let mut waiting = self.lock();
-        let usage = InputSize::input(&input);
-        let mut total = waiting.usage;
-        total.add(usage);
-        if !total.fits() {
-            return Err(input);
-        }
-        waiting.usage = total;
-        Ok(HeldInput {
+    fn hold(&self, input: Submission) -> HeldInput {
+        HeldInput {
             inbox: self.clone(),
-            input: Some(input),
-            usage,
-        })
+            input,
+            released: false,
+        }
     }
 
-    pub fn pop(&self) -> Option<Input> {
-        let mut waiting = self.lock();
-        let input = waiting.inputs.pop_front()?;
-        waiting.usage.remove(InputSize::input(&input));
-        Some(input)
+    pub(super) fn reserve(&self, input: Input) -> Result<HeldInput, RejectedInput> {
+        let prepared = input.prepare()?;
+        self.lock()
+            .admit(prepared)
+            .map(|accepted| self.hold(accepted))
     }
 
     pub(super) fn next(&self) -> Option<HeldInput> {
         let input = self.lock().inputs.pop_front()?;
-        let usage = InputSize::input(&input);
-        Some(HeldInput {
-            inbox: self.clone(),
-            input: Some(input),
-            usage,
-        })
+        Some(self.hold(input))
     }
 
-    pub fn remove(&self, input: &Input) -> Option<Input> {
+    #[must_use]
+    pub fn withdraw(&self, id: &InputId) -> bool {
         let mut waiting = self.lock();
-        let index = waiting
+        let Some(index) = waiting
             .inputs
             .iter()
-            .rposition(|pending| pending == input)?;
-        let input = waiting.inputs.remove(index)?;
-        waiting.usage.remove(InputSize::input(&input));
-        Some(input)
+            .rposition(|pending| id.matches(pending))
+        else {
+            return false;
+        };
+        waiting.remove(index).is_some()
+    }
+
+    #[must_use]
+    pub fn first(&self) -> Option<InputId> {
+        self.lock().inputs.front().map(Submission::id)
+    }
+
+    fn claim(&self, first: &InputId) -> Option<HeldInput> {
+        let mut waiting = self.lock();
+        if !first.matches(waiting.inputs.front()?) {
+            return None;
+        }
+        waiting.inputs.pop_front().map(|input| self.hold(input))
     }
 
     pub fn take(&self) -> Vec<Input> {
-        let mut waiting = self.lock();
-        let inputs: Vec<_> = waiting.inputs.drain(..).collect();
-        for input in &inputs {
-            waiting.usage.remove(InputSize::input(input));
-        }
-        inputs
+        let inputs = self.lock().drain();
+        inputs.into_iter().map(Submission::into_input).collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -239,6 +320,53 @@ impl Inbox {
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiting> {
-        self.0.lock().expect(crate::NOT_POISONED)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub struct Turn<'a> {
+    session: &'a mut Session,
+    held: HeldInput,
+}
+
+impl Turn<'_> {
+    #[must_use]
+    pub fn submission(&self) -> &Submission {
+        &self.held.input
+    }
+
+    pub async fn run(self, report: impl Reporter) -> Result<(), Error> {
+        self.session.run_turn(self.held, report).await
+    }
+}
+
+impl Session {
+    pub fn next_turn(&mut self) -> Option<Turn<'_>> {
+        let held = self.inbox.next()?;
+        Some(Turn {
+            session: self,
+            held,
+        })
+    }
+
+    pub fn claim(&mut self, first: &InputId) -> Option<Turn<'_>> {
+        let held = self.inbox.claim(first)?;
+        Some(Turn {
+            session: self,
+            held,
+        })
+    }
+
+    pub async fn turn(&mut self, input: Input, mut on_event: impl Reporter) -> Result<(), Error> {
+        match self.inbox.reserve(input) {
+            Ok(held) => self.run_turn(held, on_event).await,
+            Err(RejectedInput { input, reason }) => {
+                on_event.event(Event::InputRejected(&input));
+                on_event.flush().await;
+                Err(Error::Context(reason))
+            }
+        }
     }
 }

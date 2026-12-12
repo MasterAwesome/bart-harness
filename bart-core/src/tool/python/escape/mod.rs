@@ -9,17 +9,10 @@ pub(super) async fn approve(
     reason: &str,
 ) -> Result<crate::approval::Outside, String> {
     let context = review.context;
-    let gate = review
-        .gate
-        .as_deref_mut()
-        .expect("a jailed session reviews every cell");
-    let stopped = || {
-        context
-            .interpreter
-            .stopped
-            .load(std::sync::atomic::Ordering::Acquire)
+    let Some(gate) = review.gate.as_deref_mut() else {
+        return Err("not run: running outside the sandbox requires approval".into());
     };
-    if gate.stopped || stopped() {
+    if gate.stopped || context.interpreter.is_stopped() {
         return Err("not run: session stopped".into());
     }
     let prompt = format!(
@@ -28,14 +21,15 @@ pub(super) async fn approve(
         json!(command),
         json!(reason)
     );
-    let outside = gate
-        .check_outside(
-        review.id,
-        json!({"kind": "outside_sandbox", "helper": helper, "command": command, "reason": reason, "cwd": context.cwd}),
-        &prompt,
-    )
-    .await?;
-    if stopped() {
+    let request = json!({
+        "kind": "outside_sandbox",
+        "helper": helper,
+        "command": command,
+        "reason": reason,
+        "cwd": context.cwd,
+    });
+    let outside = gate.check_outside(review.id, request, &prompt).await?;
+    if context.interpreter.is_stopped() {
         return Err("not run: session stopped".into());
     }
     Ok(outside)

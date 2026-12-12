@@ -74,41 +74,34 @@ pub(super) fn store_cookies(
 
 fn serialize_body(
     protocol: HttpProtocol,
-    endpoint: &reqwest::Url,
-    codex: bool,
     request: &Request<'_>,
     client_metadata: Option<BTreeMap<String, String>>,
 ) -> Result<Vec<u8>, Error> {
     match protocol {
-        HttpProtocol::Responses if codex => chatgpt::http_body(request, client_metadata),
+        HttpProtocol::Responses if request.provider.auth() == super::Auth::Chatgpt => {
+            chatgpt::http_body(request, client_metadata)
+        }
         HttpProtocol::Responses => {
-            let options = responses::options(&Request {
-                cache: request
-                    .cache
-                    .filter(|_| super::at(endpoint, "api.openai.com", "/v1")),
-                ..*request
-            });
-            let input = options.input(request, 0).map_err(Error::media_file)?;
-            serde_json::to_vec(&options.payload(input)).map_err(Error::encode_request)
+            let options = responses::options(request);
+            prepare::json_body(&options.payload(request, 0)?)
         }
         HttpProtocol::Chat => {
             let body = chat::body(request).map_err(Error::media_file)?;
-            serde_json::to_vec(&body).map_err(Error::encode_request)
+            prepare::json_body(&body)
         }
         HttpProtocol::Messages => {
             let body = messages::body(
                 request,
-                endpoint,
                 request
                     .max_output_tokens
                     .unwrap_or(messages::DEFAULT_MAX_TOKENS),
             )
             .map_err(Error::media_file)?;
-            serde_json::to_vec(&body).map_err(Error::encode_request)
+            prepare::json_body(&body)
         }
         HttpProtocol::Gemini => {
             let body = gemini::body(request).map_err(Error::media_file)?;
-            serde_json::to_vec(&body).map_err(Error::encode_request)
+            prepare::json_body(&body)
         }
     }
 }
@@ -123,7 +116,6 @@ pub(super) async fn send(
     mut trace: Option<&mut Trace>,
 ) -> Result<Assistant, Error> {
     let protocol = endpoint.protocol();
-    let url = endpoint.base_url().clone();
     let codex = endpoint.codex();
     let tokens = match credential {
         Some(Resolved::Chatgpt(tokens)) if codex => Some(tokens),
@@ -136,13 +128,7 @@ pub(super) async fn send(
         chatgpt::client_metadata(request, tokens, kind, None, turn_metadata.as_deref())
     });
     let body = prepare::encode(request, move |snapshot| {
-        serialize_body(
-            protocol,
-            &url,
-            codex,
-            &snapshot.request(&snapshot.history),
-            metadata,
-        )
+        serialize_body(protocol, &snapshot.request(), metadata)
     })
     .await?;
     let stream_url = endpoint.stream_url(request.model)?;
@@ -153,11 +139,8 @@ pub(super) async fn send(
         credential,
     )?;
     if codex {
-        let version = chatgpt::catalog::version();
         let turn_state = turn.and_then(|turn| turn.state.get().map(String::as_str));
-        for (name, value) in
-            chatgpt::codex_headers(request, version, turn_metadata.as_deref(), turn_state)
-        {
+        for (name, value) in chatgpt::codex_headers(request, turn_metadata.as_deref(), turn_state) {
             builder = builder.header(name, value);
         }
     }
@@ -239,6 +222,67 @@ async fn read_stream(
             if let Some(assistant) = assistant {
                 return Ok(assistant);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        history::{Message, Notification, NotificationKind},
+        provider::{Custom, History, Modalities, Provider, Tools},
+    };
+
+    #[test]
+    fn custom_requests_omit_empty_tool_lists_and_recovery_blocks() {
+        let history = [
+            Message::Notification(Notification {
+                text: "".into(),
+                kind: NotificationKind::Recovery,
+            }),
+            Message::User("hi".into()),
+        ];
+        let encode = |protocol| {
+            let provider = Provider::custom(
+                "fixture",
+                &Custom {
+                    protocol,
+                    url: "https://fixture.invalid/v1".into(),
+                    key: false,
+                },
+            )
+            .unwrap();
+            let request = Request {
+                provider: &provider,
+                model: "fixture",
+                instructions: "",
+                history: History::Slice(&history),
+                tools: Tools::Disabled(&[]),
+                modalities: Modalities::default(),
+                tool_input: crate::preferences::InputMode::default(),
+                service_tier: None,
+                reasoning_effort: None,
+                summaries: false,
+                verbosity: None,
+                max_output_tokens: None,
+                cache: None,
+            };
+            let bytes = serialize_body(protocol, &request, None).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("tools").is_none(), "{body}");
+            body
+        };
+        let chat = encode(HttpProtocol::Chat);
+        assert!(chat.get("tool_choice").is_none(), "{chat}");
+        let messages = encode(HttpProtocol::Messages);
+        let gemini = encode(HttpProtocol::Gemini);
+        for blocks in [
+            &messages["messages"][0]["content"],
+            &gemini["contents"][0]["parts"],
+        ] {
+            assert_eq!(blocks.as_array().unwrap().len(), 1, "{blocks}");
+            assert_eq!(blocks[0]["text"], "hi");
         }
     }
 }

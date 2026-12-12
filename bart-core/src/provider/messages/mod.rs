@@ -78,11 +78,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
 }
 const MAX_BLOCKS: usize = 4096;
 
-pub(super) fn body(
-    request: &Request,
-    endpoint: &reqwest::Url,
-    max_tokens: u64,
-) -> std::io::Result<Value> {
+pub(super) fn body(request: &Request, max_tokens: u64) -> std::io::Result<Value> {
     let cache = json!({ "type": "ephemeral" });
     let mut messages = messages(request)?;
     if let Some(block) = messages
@@ -133,15 +129,12 @@ pub(super) fn body(
         body["tool_choice"] = json!({ "type": "none" });
     }
     if let Some(effort) = request.reasoning_effort {
-        body["thinking"] = json!({ "type": "adaptive" });
-        if super::at(endpoint, "api.anthropic.com", "/v1") {
-            body["thinking"]["display"] = if request.summaries {
-                "summarized"
-            } else {
-                "omitted"
-            }
-            .into();
-        }
+        let display = if request.summaries {
+            "summarized"
+        } else {
+            "omitted"
+        };
+        body["thinking"] = json!({ "type": "adaptive", "display": display });
         body["output_config"] = json!({ "effort": effort });
     }
     Ok(body)
@@ -156,7 +149,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
             .push(block),
         _ => messages.push(json!({ "role": role, "content": [block] })),
     };
-    for message in request.history {
+    for message in request.history.iter() {
         match message {
             Message::User(_)
             | Message::UserSource(_)
@@ -833,54 +826,5 @@ pub(super) fn collect_search(parts: &[Part], search: &mut super::search::SearchR
             }
             _ => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        history::{Notification, NotificationKind},
-        provider::{HttpProtocol, Kind, Provider, Request, Tools},
-    };
-
-    #[test]
-    fn empty_notification_does_not_emit_empty_text_block() {
-        let provider = Provider {
-            kind: Kind::Custom {
-                name: "anthropic".into(),
-                protocol: HttpProtocol::Messages,
-                endpoint: Box::new(
-                    reqwest::Url::parse("https://api.anthropic.com/v1/messages").unwrap(),
-                ),
-                key: true,
-            },
-        };
-        let history = [
-            Message::Notification(Notification {
-                text: "".into(),
-                kind: NotificationKind::Recovery,
-            }),
-            Message::User("hi".into()),
-        ];
-        let request = Request {
-            modalities: Default::default(),
-            tool_input: crate::preferences::InputMode::default(),
-            service_tier: Default::default(),
-            provider: &provider,
-            model: "claude-sonnet-4-6",
-            instructions: "",
-            history: &history,
-            tools: Tools::Functions(&[]),
-            reasoning_effort: None,
-            summaries: false,
-            verbosity: None,
-            max_output_tokens: None,
-            cache: None,
-        };
-        let built = messages(&request).unwrap();
-        let blocks = built[0]["content"].as_array().unwrap();
-        assert_eq!(blocks.len(), 1, "unexpected empty text block: {built:?}");
-        assert_eq!(blocks[0]["text"], "hi");
     }
 }

@@ -5,7 +5,10 @@ use similar::TextDiff;
 use super::{Refusal, host::End};
 use crate::{
     history::InlineMedia,
-    tool::{Diff, Output, Run, Status, output::Collector},
+    tool::{
+        Diff, Output, Run, Status,
+        output::{CellFiles, Collector, StatusWriter},
+    },
 };
 
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
@@ -33,25 +36,25 @@ pub(super) struct Capture {
     pub(super) collector: Collector,
     pub(super) effects: Effects,
     pub(super) stream: crate::tool::live::Stream,
-    pub(super) cancelled: bool,
 }
 
 impl Capture {
-    pub(super) fn new(collector: Collector, effects: Effects, live: &Run) -> Self {
-        Self {
-            cell: collector.cell().expect("Python cell collector"),
+    pub(super) fn new(files: CellFiles, live: &Run) -> Box<Self> {
+        let (cell, collector, status) = files.into_parts();
+        let effects = Effects::new(status, collector.budget());
+        Box::new(Self {
+            cell,
             continued: false,
             collector,
             effects,
             stream: live.progress().stream(),
-            cancelled: false,
-        }
+        })
     }
-    pub(super) fn continuation(collector: Collector, effects: Effects, live: &Run) -> Self {
-        let mut capture = Self {
-            continued: true,
-            ..Self::new(collector, effects, live)
-        };
+
+    pub(super) fn continuation(files: CellFiles, processes: u32, live: &Run) -> Box<Self> {
+        let mut capture = Self::new(files, live);
+        capture.continued = true;
+        capture.effects.processes = processes;
         capture
             .collector
             .line(&bart!(Cell, "cell[{}] output continues", capture.cell));
@@ -59,16 +62,16 @@ impl Capture {
     }
 
     pub(super) async fn finish(
-        mut self,
+        mut self: Box<Self>,
         end: End,
         timeout: Duration,
         participation: Participation,
         note: Option<String>,
         prior: Option<EarlierNotes>,
     ) -> Output {
+        let cell = self.cell;
         tokio::task::spawn_blocking(move || {
             self.stream.finish(|line| self.collector.line(line));
-            let cell = self.cell;
             let (lifecycle, status) = result_notes(
                 end,
                 timeout,
@@ -134,7 +137,13 @@ impl Capture {
             }
         })
         .await
-        .expect("capture worker")
+        .unwrap_or_else(|_| Output {
+            cell: Some(cell),
+            ..Output::error(bart!(
+                Cell,
+                "could not finish collecting cell[{cell}]; effects may remain"
+            ))
+        })
     }
 }
 
@@ -312,7 +321,7 @@ fn shown(text: &str, header: &str) -> bool {
 }
 
 pub(super) struct ProcessSummaries {
-    record: crate::tool::output::StatusWriter,
+    record: StatusWriter,
     lines: Vec<ProcessSummary>,
     bytes: usize,
     limit: usize,
@@ -320,7 +329,7 @@ pub(super) struct ProcessSummaries {
 }
 
 struct ProcessSummary {
-    reference: crate::tool::output::Name,
+    reference: crate::tool::output::CommandName,
     state: String,
     details: Option<String>,
 }
@@ -339,12 +348,12 @@ impl ProcessSummary {
 impl ProcessSummaries {
     const OMISSION_RESERVE: usize = 80;
 
-    fn new(collector: &Collector) -> Self {
+    fn new(record: StatusWriter, budget: usize) -> Self {
         Self {
-            record: collector.status_writer(),
+            record,
             lines: Vec::new(),
             bytes: 0,
-            limit: (collector.budget() / 2).saturating_sub(Self::OMISSION_RESERVE),
+            limit: (budget / 2).saturating_sub(Self::OMISSION_RESERVE),
             omitted: 0,
         }
     }
@@ -352,7 +361,7 @@ impl ProcessSummaries {
     pub(super) fn push(
         &mut self,
         summary: serde_json::Value,
-        reference: crate::tool::output::Name,
+        reference: crate::tool::output::CommandName,
         result: &crate::tool::process::ProgramResult,
     ) {
         self.record.write(&summary);
@@ -416,9 +425,9 @@ impl Effects {
         Ok(())
     }
 
-    pub(super) fn new(collector: &Collector) -> Self {
+    fn new(status: StatusWriter, budget: usize) -> Self {
         Self {
-            process_summaries: ProcessSummaries::new(collector),
+            process_summaries: ProcessSummaries::new(status, budget),
             processes: 0,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
@@ -430,13 +439,42 @@ impl Effects {
 }
 
 pub(super) fn diff(path: String, before: &str, after: &str) -> Option<Diff> {
-    let hunks = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(before, after)
-        .unified_diff()
-        .context_radius(3)
-        .to_string();
+    let mut config = TextDiff::configure();
+    config.timeout(DIFF_TIMEOUT);
+    let (old, new) = (line_bound(before), line_bound(after));
+    let changes = if old + new <= (before.len() + after.len()) / size_of::<[&str; 2]>() {
+        config
+            .newline_terminated(true)
+            .diff_slices(&lines(before, old), &lines(after, new))
+    } else {
+        config.diff_lines(before, after)
+    };
+    let hunks = changes.unified_diff().context_radius(3).to_string();
     (!hunks.is_empty()).then_some(Diff { path, hunks })
+}
+
+fn line_bound(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    memchr::memchr_iter(b'\n', bytes).count()
+        + memchr::memchr_iter(b'\r', bytes).count()
+        + usize::from(!text.is_empty() && !text.ends_with(['\r', '\n']))
+}
+
+fn lines(text: &str, capacity: usize) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut lines = Vec::with_capacity(capacity);
+    for at in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+        if bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n') {
+            continue;
+        }
+        lines.push(&text[start..=at]);
+        start = at + 1;
+    }
+    if start < text.len() {
+        lines.push(&text[start..]);
+    }
+    lines
 }
 
 pub(super) fn separate(text: &mut String) {

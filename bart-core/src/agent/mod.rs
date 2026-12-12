@@ -1,5 +1,3 @@
-//! A cancelled turn's calls are answered as interrupted with unknown effects: providers reject
-//! unanswered calls, and nothing may claim an interrupted call had no effect.
 mod compact;
 mod handoff;
 mod input;
@@ -11,30 +9,59 @@ mod routing;
 mod skills;
 pub use skills::{SkillSummary, skill_summaries};
 mod tools;
-pub use input::{FULL as INPUT_FULL, Inbox, Input, InputSize, fits as inputs_fit};
+pub use input::{
+    FULL as INPUT_FULL, Inbox, Input, InputId, InputSize, RejectedInput, Submission, Turn,
+};
 pub use journal::Journal;
-pub use open::Opener;
+pub use open::{Opener, SessionPlan, SessionSource};
 use prompt::Instructions;
 use routing::Routing;
 
-use std::{fmt, num::NonZeroU64, path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use reqwest::Client;
 
 use crate::{
     auth::Store,
     history::{
-        Assistant, Content, Message, Notification, NotificationKind, Review, ToolCall, Usage,
+        Message, Notification, NotificationKind, Review, ToolCall, ToolResult, Usage,
         checkpoint_summary,
     },
     preferences::{Change, Current},
     provider::{self, Delta, Provider},
     record::{Meta, Recorder},
-    tool::{self, Confinement, Context, Output},
+    tool::{self, Confinement, Context},
 };
 
 const INTERRUPTED: &str = "interrupted before a result was recorded; any effects are unknown. Python state is kept unless the next result reports a restart.";
 const WAKE_COALESCING: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub struct LiveSettings {
+    state: crate::preferences::State,
+    config: PathBuf,
+}
+
+impl LiveSettings {
+    #[must_use]
+    pub fn current(&self) -> Arc<Current> {
+        self.state.snapshot()
+    }
+
+    pub async fn prefer(&self, change: &Change) -> Result<Option<String>, String> {
+        if !change.live() {
+            return Err("this setting requires an idle session".into());
+        }
+        let ((), warning) = self.state.save(&self.config, change, |_| Ok(())).await?;
+        Ok(warning)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -44,6 +71,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    fn same_model(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+
     pub fn choice(&self) -> crate::choice::Choice {
         crate::choice::Choice {
             provider: self.provider.name().to_owned(),
@@ -132,15 +163,15 @@ pub enum Event<'a> {
     },
     ToolFinished {
         call: &'a ToolCall,
-        output: &'a Output,
+        result: &'a ToolResult,
+        text: &'a str,
         elapsed: Duration,
     },
     Responded(Option<Usage>),
-    Refused,
     Accounting(Accounting),
     Notification(&'a Notification),
     InputAccepted(&'a Input),
-    Steered(&'a Input),
+    Steered(&'a Submission),
     InputRejected(&'a Input),
     SkillAttached(&'a crate::history::Skill),
     Media(&'a crate::history::Media),
@@ -163,11 +194,13 @@ pub enum Error {
     Unsupported(String),
     Context(String),
     UnknownWindow(String),
+    Rename(String),
     Overflow {
         error: provider::Error,
         discarded: bool,
     },
     NotApproved,
+    Refused,
 }
 
 impl fmt::Display for Error {
@@ -176,6 +209,8 @@ impl fmt::Display for Error {
             Self::Unsupported(problem) | Self::Context(problem) | Self::UnknownWindow(problem) => {
                 f.write_str(problem)
             }
+            Self::Refused => f.write_str("model refused the turn"),
+            Self::Rename(reason) => write!(f, "cannot rename session: {reason}"),
             Self::NotApproved => f.write_str("turn stopped: an action was not approved"),
             Self::Model(error) => error.fmt(f),
             Self::Overflow { error, .. } => write!(
@@ -229,6 +264,11 @@ impl CompactionGate {
     }
 }
 
+struct Publication {
+    start: usize,
+    completed: Option<tools::Receipt>,
+}
+
 pub struct Session {
     routing: Routing,
     context: Arc<Context>,
@@ -237,7 +277,9 @@ pub struct Session {
     compaction: CompactionGate,
     cache_key: String,
     journal: Journal,
+    publication: Option<Publication>,
     inbox: Inbox,
+    wakes_paused: bool,
     interactive: bool,
     reviewer: crate::approval::Reviewer,
 }
@@ -300,10 +342,6 @@ impl Session {
         cache_key: String,
         record: Option<Recorder>,
     ) -> Self {
-        if let Some(record) = &record {
-            context.bind_artifacts(record.weak_writer());
-        }
-
         if record.is_some()
             && let Err(error) = context.record_diagnostics()
         {
@@ -313,10 +351,7 @@ impl Session {
         }
         let routing = Routing::new(client, store, settings, preferences, context.cwd.clone());
         context.set_python(&routing.preferences().effective.python);
-        context.diffs.store(
-            routing.preferences().effective.diffs,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        context.preferences = routing.preferences.clone();
         context.route_web(routing.web_route(context.diagnostics.clone()));
         context.identify(
             routing.settings().provider.name(),
@@ -333,60 +368,27 @@ impl Session {
             instructions,
             cache_key,
             journal: Journal::new(record),
+            publication: None,
             inbox: Inbox::default(),
+            wakes_paused: false,
             interactive: false,
             reviewer,
         }
     }
 
-    pub async fn rename(
-        &mut self,
-        requested: Option<&str>,
-        mut on_event: impl Reporter,
-    ) -> Result<String, String> {
-        let title = if let Some(title) = requested {
-            title.to_owned()
-        } else {
-            self.settle_recording_with(&mut on_event).await;
-            self.refresh_model(&mut on_event).await;
-            let first = self
-                .journal
-                .history()
-                .iter()
-                .find_map(|message| match message {
-                    Message::User(text) => Some(text.clone()),
-                    _ => None,
-                })
-                .ok_or("session has no user prompt")?;
-            let history = [Message::User(first), Message::User(request::NAME.into())];
-            let mut request = self.routing.request(&history, &[], "", None);
-            request.tools = provider::Tools::Disabled(&[]);
-            request::name(
-                &self.routing,
-                self.context.diagnostics.as_ref(),
-                request,
-                &mut on_event,
-            )
-            .await?
-        };
+    pub async fn rename(&mut self, title: &str, mut on_event: impl Reporter) -> Result<(), Error> {
         if title.trim().is_empty()
             || title.chars().count() > 80
             || title.chars().any(crate::terminal_text::unsafe_character)
         {
-            return Err("name must be 1–80 terminal-safe characters on one line".into());
+            return Err(Error::Rename(
+                "name must be 1–80 terminal-safe characters on one line".into(),
+            ));
         }
-        let title = if requested.is_none() {
-            self.journal.automatic_name(title.trim()).await?
-        } else {
-            title
-        };
-        if title.chars().count() > 80 {
-            return Err("name must be 1–80 terminal-safe characters on one line".into());
-        }
-        self.journal.rename(title.clone()).await;
-        on_event.event(Event::Renamed(&title));
+        self.journal.rename(title.to_owned()).await;
+        on_event.event(Event::Renamed(title));
         self.settle_recording_with(&mut on_event).await;
-        Ok(title.to_owned())
+        Ok(())
     }
 
     async fn resume(&mut self, meta: Option<&Meta>, restored: journal::Restored) {
@@ -420,8 +422,19 @@ impl Session {
         settings: Settings,
         mut on_event: impl Reporter,
     ) -> Result<(), String> {
-        let catalog =
-            routing::Catalog::prepare(&self.routing.client, &self.routing.store, &settings).await?;
+        let preferences = self.routing.preferences();
+        let tier = preferences
+            .effective
+            .service_tier
+            .as_deref()
+            .filter(|_| self.settings().same_model(&settings));
+        let catalog = routing::Catalog::prepare(
+            &self.routing.client,
+            &self.routing.store,
+            &settings,
+            tier,
+        )
+        .await?;
         self.journal
             .describe(&settings.meta(&self.context.cwd))
             .await;
@@ -460,8 +473,9 @@ impl Session {
     }
 
     fn refresh_instructions(&mut self) {
-        self.instructions.refresh(&self.context);
-        self.rebase_context();
+        if self.instructions.refresh(&self.context) {
+            self.rebase_context();
+        }
     }
 
     fn route_context(&self) -> crate::conversation::ModelContext<'_> {
@@ -485,7 +499,8 @@ impl Session {
         );
         self.context
             .route_web(self.routing.web_route(self.context.diagnostics.clone()));
-        self.refresh_instructions();
+        self.instructions.refresh(&self.context);
+        self.rebase_context();
     }
 
     pub async fn rewind(
@@ -496,6 +511,7 @@ impl Session {
         if !matches!(self.journal.history().get(at), Some(Message::User(_))) {
             return Err("that message is no longer in the conversation".into());
         }
+        self.settle_recording_with(&mut on_event).await;
         let evidence = match self.archive_context(&self.journal.history()[at..]).await {
             Ok(number) => {
                 format!("removed messages: history[{number}]")
@@ -523,15 +539,25 @@ impl Session {
     }
 
     pub fn preferences(&self) -> Current {
-        self.routing.preferences().clone()
+        self.routing.preferences().as_ref().clone()
+    }
+
+    pub fn live_settings(&self) -> LiveSettings {
+        LiveSettings {
+            state: self.routing.preferences.clone(),
+            config: self.routing.store.config_dir().to_owned(),
+        }
     }
 
     pub async fn prefer(
         &mut self,
         change: &Change,
         mut on_event: impl Reporter,
-    ) -> Result<(Current, Option<String>), String> {
+    ) -> Result<Option<String>, String> {
         self.settle_recording_with(&mut on_event).await;
+        if change.live() {
+            return self.live_settings().prefer(change).await;
+        }
         if let Change::Python(crate::preferences::Python::Custom(path)) = change {
             self.context.validate_python(path).await?;
         }
@@ -562,15 +588,11 @@ impl Session {
         self.sync_modalities();
         self.context
             .set_python(&self.routing.preferences().effective.python);
-        self.context.diffs.store(
-            self.routing.preferences().effective.diffs,
-            std::sync::atomic::Ordering::Relaxed,
-        );
         self.context
             .route_web(self.routing.web_route(self.context.diagnostics.clone()));
         self.refresh_instructions();
         on_event.event(Event::Accounting(self.accounting()));
-        Ok((self.routing.preferences().clone(), warning))
+        Ok(warning)
     }
 
     async fn apply_confinement(
@@ -654,24 +676,11 @@ impl Session {
         Arc::clone(&self.context.live)
     }
 
-    pub async fn turn(
+    async fn run_turn(
         &mut self,
-        mut input: Input,
+        held: input::HeldInput,
         mut on_event: impl Reporter,
     ) -> Result<(), Error> {
-        if let Err(error) = input.resolve_skill() {
-            on_event.event(Event::InputRejected(&input));
-            on_event.flush().await;
-            return Err(Error::Context(error));
-        }
-        let held = match self.inbox.reserve(input) {
-            Ok(held) => held,
-            Err(input) => {
-                on_event.event(Event::InputRejected(&input));
-                on_event.flush().await;
-                return Err(Error::Context(INPUT_FULL.into()));
-            }
-        };
         self.refresh_model(&mut on_event).await;
         if let Err(error) = self
             .routing
@@ -689,25 +698,20 @@ impl Session {
         self.respond(&mut on_event).await
     }
 
-    async fn prepare_input(
-        &mut self,
-        input: &Input,
-    ) -> Result<(Vec<crate::history::Skill>, Vec<Message>), Error> {
-        let mut input = input.clone();
-        input.resolve_skill().map_err(Error::Context)?;
+    async fn prepare_input(&mut self, input: &Submission) -> Result<Vec<Message>, Error> {
         for attachment in &input.media {
             self.routing
                 .modalities()
                 .require_input(attachment.media_type())
                 .map_err(Error::Unsupported)?;
         }
-        let mut messages = vec![Message::User(input.text.into())];
+        let mut messages = vec![Message::User(Arc::from(input.text.as_str()))];
         let settings = self.routing.settings();
         let route = settings.provider.media_route(&settings.model);
-        for attachment in input.media {
+        for attachment in &input.media {
             let mut file = self
                 .context
-                .save_media(attachment)
+                .save_media(attachment.clone())
                 .await
                 .map_err(|error| Error::Context(format!("cannot save media: {error}")))?;
             file.route = Some(route);
@@ -719,7 +723,7 @@ impl Session {
             .map(crate::history::message_len)
             .fold(self.journal.bytes(), usize::saturating_add);
         Self::check_history_size(bytes)?;
-        Ok((input.skills, messages))
+        Ok(messages)
     }
 
     async fn add_input(
@@ -728,7 +732,7 @@ impl Session {
         steered: bool,
         on_event: &mut impl Reporter,
     ) -> Result<(), Error> {
-        let (skills, messages) = match self.prepare_input(held.input()).await {
+        let messages = match self.prepare_input(held.input()).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 let rejected = held.release();
@@ -737,18 +741,20 @@ impl Session {
                 return Err(error);
             }
         };
-        let appended = self.journal.append(messages).await;
-        compact::appended(&mut self.context_tokens, appended);
+        let appended = self.append(messages).await;
         let input = held.release();
         on_event.event(if steered {
             Event::Steered(&input)
         } else {
             Event::InputAccepted(&input)
         });
-        drop(input);
-        for skill in &skills {
-            on_event.event(Event::SkillAttached(skill));
+        for message in appended {
+            if let Message::Skill(skill) = message {
+                on_event.event(Event::SkillAttached(skill));
+            }
         }
+        drop(input);
+        self.wakes_paused = false;
         on_event.event(Event::Accounting(self.accounting()));
         self.settle_recording_with(on_event).await;
         Ok(())
@@ -799,7 +805,7 @@ impl Session {
         let instructions = self.instructions.as_str().to_owned();
         let definitions = tool::definitions(&self.context);
         let request = self.routing.request(
-            &[],
+            provider::History::Slice(&[]),
             &definitions,
             self.instructions.as_str(),
             Some(self.cache()),
@@ -858,7 +864,7 @@ impl Session {
         let history = messages.to_vec();
         let artifacts = self.context.artifacts();
         tokio::task::spawn_blocking(move || {
-            let bytes = serde_json::to_vec(&history).expect("serializable history");
+            let bytes = serde_json::to_vec(&history)?;
             artifacts.save_history(&bytes)
         })
         .await
@@ -877,9 +883,9 @@ impl Session {
         }
     }
 
-    #[must_use]
-    pub fn has_jobs(&self) -> bool {
-        self.context.jobs.any()
+    pub async fn interrupt(&mut self, mut on_event: impl Reporter) {
+        self.wakes_paused = true;
+        self.recover(&mut on_event).await;
     }
 
     pub async fn settle_recording(&mut self, mut on_event: impl Reporter) {
@@ -890,6 +896,12 @@ impl Session {
         self.journal.settle_recording().await;
         if let Some(reason) = self.journal.take_recording_notice() {
             on_event.event(Event::RecordingStopped(reason));
+        }
+        if let Some(publication) = self.publication.take() {
+            if let Some(receipt) = publication.completed {
+                on_event.event(receipt.event());
+            }
+            self.publish_since(publication.start, on_event);
         }
     }
 
@@ -914,12 +926,27 @@ impl Session {
     }
 
     pub async fn jobs_ready(&self) {
+        if self.wakes_paused {
+            return std::future::pending().await;
+        }
         self.context.jobs.wake_ready().await;
     }
 
     pub async fn wake(&mut self, mut on_event: impl Reporter) -> Result<(), Error> {
+        if self.wakes_paused {
+            return Ok(());
+        }
         tokio::time::sleep(WAKE_COALESCING).await;
         self.respond(&mut on_event).await
+    }
+
+    fn conversation_request<'a>(&'a self, tools: &'a [tool::Definition]) -> provider::Request<'a> {
+        self.routing.request(
+            provider::History::Shared(self.journal.model_context().shared()),
+            tools,
+            self.instructions.as_str(),
+            Some(self.cache()),
+        )
     }
 
     pub async fn prewarm(&mut self, mut on_event: impl Reporter) {
@@ -931,12 +958,7 @@ impl Session {
         on_event.event(Event::Accounting(self.accounting()));
         on_event.flush().await;
         let definitions = tool::definitions(&self.context);
-        let request = self.routing.request(
-            self.journal.model_context().messages(),
-            &definitions,
-            self.instructions.as_str(),
-            Some(self.cache()),
-        );
+        let request = self.conversation_request(&definitions);
         let _ = self
             .routing
             .transport
@@ -1000,12 +1022,7 @@ impl Session {
             self.journal
                 .record_prompt(self.instructions.as_str(), &definitions)
                 .await;
-            let request = self.routing.request(
-                self.journal.model_context().messages(),
-                &definitions,
-                self.instructions.as_str(),
-                Some(self.cache()),
-            );
+            let request = self.conversation_request(&definitions);
             on_event.flush().await;
             let assistant = match request::respond(
                 &self.routing,
@@ -1028,74 +1045,91 @@ impl Session {
                 result => result?,
             };
             on_event.event(Event::Responded(assistant.usage));
-            let calls = tool_calls(&assistant);
             let continues = assistant.continues;
             let refused = assistant.refused;
-            if refused {
-                on_event.event(Event::Refused);
-            }
+            let require_receipts =
+                assistant.has_multiple_calls() && self.journal.recording_warning().is_none();
             self.push(Message::Assistant(assistant), on_event).await;
-            if refused
-                || (calls.is_empty()
-                    && !continues
-                    && self.inbox.is_empty()
-                    && !self.context.jobs.has_notifications())
+            if refused {
+                self.wakes_paused = true;
+                return Err(Error::Refused);
+            }
+            if !self.journal.calls_pending()
+                && !continues
+                && self.inbox.is_empty()
+                && !self.context.jobs.has_notifications()
             {
                 return Ok(());
             }
             Self::check_history_size(self.journal.bytes())?;
             on_event.flush().await;
-            if self.run_calls(&calls, on_event).await? {
-                return Err(Error::NotApproved);
-            }
-            self.journal.answered();
+            self.run_calls(require_receipts, on_event).await?;
         }
     }
 
     async fn recover(&mut self, on_event: &mut impl Reporter) {
+        self.settle_recording_with(on_event).await;
+        let start = self.journal.history().len();
         if self.journal.recover(INTERRUPTED).await {
             self.rebase_context();
-            on_event.event(Event::Accounting(self.accounting()));
+            self.publication = Some(Publication {
+                start,
+                completed: None,
+            });
+            self.settle_recording_with(on_event).await;
         }
-        self.settle_recording_with(on_event).await;
     }
 
     async fn report_jobs(&mut self, on_event: &mut impl Reporter) {
-        // Do not drain notifications while append could still await an earlier write.
         self.settle_recording_with(on_event).await;
         let jobs = self.context.jobs.take_notifications();
-        let appended = self
-            .journal
-            .append(jobs.into_iter().map(Message::Notification).collect())
+        if !jobs.is_empty() {
+            self.publish(
+                jobs.into_iter().map(Message::Notification).collect(),
+                None,
+                on_event,
+            )
             .await;
+        }
+    }
+
+    async fn append(&mut self, messages: Vec<Message>) -> &[Message] {
+        let appended = self.journal.append(messages).await;
         compact::appended(&mut self.context_tokens, appended);
-        let changed = !appended.is_empty();
         for message in appended {
-            if let Message::Notification(job) = message {
-                on_event.event(Event::Notification(job));
+            if let Message::ToolResult(result) = message {
+                self.context.jobs.dismiss_finished(&result.waited_jobs);
             }
         }
-        if changed {
-            on_event.event(Event::Accounting(self.accounting()));
-        }
-        self.settle_recording_with(on_event).await;
+        appended
     }
 
     async fn push(&mut self, message: Message, on_event: &mut impl Reporter) {
-        let appended = self.journal.append(vec![message]).await;
-        compact::appended(&mut self.context_tokens, appended);
-        for message in appended {
+        self.publish(vec![message], None, on_event).await;
+    }
+
+    async fn publish(
+        &mut self,
+        messages: Vec<Message>,
+        completed: Option<tools::Receipt>,
+        on_event: &mut impl Reporter,
+    ) {
+        self.settle_recording_with(on_event).await;
+        let start = self.journal.history().len();
+        self.append(messages).await;
+        self.publication = Some(Publication { start, completed });
+        self.settle_recording_with(on_event).await;
+    }
+
+    fn publish_since(&self, start: usize, on_event: &mut impl Reporter) {
+        for message in &self.journal.history()[start..] {
             match message {
                 Message::Media(image) => on_event.event(Event::Media(image)),
                 Message::Notification(note) => on_event.event(Event::Notification(note)),
-                Message::ToolResult(result) => {
-                    self.context.jobs.dismiss_finished(&result.waited_jobs);
-                }
                 _ => {}
             }
         }
         on_event.event(Event::Accounting(self.accounting()));
-        self.settle_recording_with(on_event).await;
     }
 }
 
@@ -1121,17 +1155,6 @@ impl<R: Reporter> crate::approval::Report for ReviewReporter<'_, R> {
     fn flush(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(self.reporter.flush())
     }
-}
-
-fn tool_calls(assistant: &Assistant) -> Vec<ToolCall> {
-    assistant
-        .parts
-        .iter()
-        .filter_map(|part| match &part.content {
-            Content::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]

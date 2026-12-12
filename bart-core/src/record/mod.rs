@@ -563,8 +563,8 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
     let mut project = None;
     let mut conversation = Conversation::default();
     let mut retained = Retained::default();
-    for entry in entries.by_ref() {
-        let entry = entry?;
+    while let Some(timed) = entries.read_timed()? {
+        let entry = timed.entry;
         retained.apply(&entry)?;
         match entry {
             Entry::Name(latest) => name = Some(latest),
@@ -574,9 +574,7 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
                 project = Some(header.project);
             }
             Entry::Metadata(latest) => meta = Some(latest),
-            Entry::Messages(messages) => messages
-                .into_iter()
-                .for_each(|message| conversation.push(message)),
+            Entry::Messages(messages) => conversation.replay(messages, timed.serial_tools),
             Entry::Rewind(kept) => conversation.rewind(kept),
             Entry::Compact { window, estimate } => conversation.compact(window, estimate),
             Entry::Repair { history, window } => conversation.repair(history, window),
@@ -616,15 +614,21 @@ fn summarize(path: &Path) -> io::Result<Description> {
         ..
     } = outline(&file)?;
     let meta = meta.ok_or_else(|| io::Error::other("record has no session description"))?;
-    let preview = name
+    let mut preview = name
         .or_else(|| {
-            first_user.map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            first_user.map(|(_, text)| {
+                text.split_whitespace()
+                    .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+                    .skip(1)
+                    .take(PREVIEW_CHARS + 1)
+                    .collect()
+            })
         })
         .unwrap_or_default();
-    let preview = match preview.char_indices().nth(PREVIEW_CHARS) {
-        Some((end, _)) => format!("{}…", &preview[..end]),
-        None => preview,
-    };
+    if let Some((end, _)) = preview.char_indices().nth(PREVIEW_CHARS) {
+        preview.truncate(end);
+        preview.push('…');
+    }
     Ok(Description { meta, preview })
 }
 
@@ -687,6 +691,48 @@ pub(crate) struct WriterLease {
 }
 
 impl WeakWriterHandle {
+    pub(crate) async fn automatic_name(self, base: String) -> Option<String> {
+        let path = self
+            .0
+            .upgrade()?
+            .lock()
+            .await
+            .closed_nonempty
+            .as_ref()?
+            .0
+            .clone();
+        tokio::task::spawn_blocking(move || {
+            let project = path.parent()?.parent()?;
+            let highest = fs::read_dir(project)
+                .ok()?
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|e| e.path().join(RECORD))
+                .filter(|candidate| *candidate != path)
+                .filter_map(|candidate| {
+                    let file = crate::persist::open(&candidate).ok()?;
+                    let name = Entries::new(&file).last_name().ok()??;
+                    let rest = name.strip_prefix(&base)?;
+                    if rest.is_empty() {
+                        return Some(1);
+                    }
+                    let suffix = rest.strip_prefix('-')?;
+                    suffix
+                        .bytes()
+                        .all(|c| c.is_ascii_digit())
+                        .then(|| suffix.parse::<u64>().ok())?
+                        .map(|n| n.max(1))
+                })
+                .max();
+            match highest {
+                None => Some(base),
+                Some(n) => Some(format!("{base}-{}", n.checked_add(1)?)),
+            }
+        })
+        .await
+        .ok()?
+    }
+
     pub(crate) fn try_lease_writer(&self) -> io::Result<WriterLease> {
         self.0
             .upgrade()
@@ -777,64 +823,6 @@ impl Recorder {
 
     pub(crate) fn append_batch(&self, messages: Vec<Message>) -> PendingWrite {
         self.line(Entry::Messages(messages))
-    }
-
-    pub(crate) async fn automatic_name(&self, base: &str) -> io::Result<String> {
-        let path = self
-            .writer
-            .lock()
-            .await
-            .closed_nonempty
-            .as_ref()
-            .map(|(path, _)| path.clone())
-            .ok_or_else(|| io::Error::other("session record has no path"))?;
-        let base = base.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let directory = path
-                .parent()
-                .and_then(Path::parent)
-                .ok_or_else(|| io::Error::other("session record has no project directory"))?;
-            let mut highest = 0_u64;
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let candidate = entry.path().join(RECORD);
-                if candidate == path {
-                    continue;
-                }
-                let file = match crate::persist::open(&candidate) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let Ok(Some(name)) = outline(&file).map(|o| o.name) else {
-                    continue;
-                };
-                if name == base {
-                    highest = highest.max(1);
-                } else if let Some(suffix) = name
-                    .strip_prefix(&base)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    && !suffix.is_empty()
-                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                    && let Ok(parsed) = suffix.parse::<u64>()
-                {
-                    highest = highest.max(1).max(parsed);
-                }
-            }
-            if highest == 0 {
-                Ok(base)
-            } else {
-                let next = highest
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("session name suffix overflow"))?;
-                Ok(format!("{base}-{next}"))
-            }
-        })
-        .await
-        .map_err(io::Error::other)?
     }
 
     pub(crate) fn rename(&self, name: &str) -> PendingWrite {
@@ -1005,7 +993,13 @@ impl Writer {
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
-        let entry = Timed { entry, time_ms };
+        let serial_tools = matches!(&entry, Entry::Messages(messages)
+            if matches!(&messages[..], [Message::Assistant(response)] if response.has_multiple_calls()));
+        let entry = Timed {
+            entry,
+            time_ms,
+            serial_tools,
+        };
         let complete = self.file.metadata()?.len();
         let mut line = serde_json::to_vec(&entry).map_err(io::Error::other)?;
         line.push(b'\n');
@@ -1051,7 +1045,7 @@ impl ForkPaths<'_> {
                 }
             }
             Message::ToolResult(result) => {
-                if let Some(saved) = &mut result.saved {
+                if let Some(saved) = &mut Arc::make_mut(result).saved {
                     self.rebase(&mut saved.path);
                 }
             }

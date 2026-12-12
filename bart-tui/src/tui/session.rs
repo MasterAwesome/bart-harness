@@ -1,9 +1,11 @@
 use super::tasks::Ticket;
-use super::{app::merge, transcript::Transcript};
+use super::transcript::Transcript;
 use crate::agent::Reporter as _;
 use crate::{
-    agent::{Event as AgentEvent, Inbox, Input, Session, Settings},
-    preferences::{Change, Current},
+    agent::{
+        Event as AgentEvent, Inbox, Input, InputId, RejectedInput, Session, Settings, Submission,
+    },
+    preferences::Change,
     provider::Delta,
 };
 use crate::{
@@ -11,35 +13,12 @@ use crate::{
     tool::{Diff, Status},
 };
 use std::time::Duration;
-use std::{
-    io,
-    sync::{Arc, Mutex},
-};
+use std::{io, sync::Arc};
 use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub(super) struct Control {
     signal: tokio::sync::watch::Sender<Option<Signal>>,
-    input: Arc<InputStart>,
-}
-
-#[derive(Default)]
-struct InputStart {
-    // Serialize TUI starts, recalls and claims. Core sees only the input queue.
-    ready: Mutex<Ready>,
-}
-
-#[derive(Default)]
-struct Ready {
-    next: u64,
-    active: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Resume {
-    Empty,
-    Started,
-    Refused,
 }
 
 #[derive(Clone, Copy)]
@@ -48,76 +27,31 @@ enum Signal {
     Quit,
 }
 
+pub(super) fn enqueue(
+    inbox: &Inbox,
+    commands: &mpsc::Sender<Command>,
+    input: Input,
+    start: bool,
+) -> Result<Submission, RejectedInput> {
+    let permit = if start {
+        let Ok(permit) = commands.try_reserve() else {
+            return Err(input.reject("cannot start a turn while the session is busy"));
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let submitted = inbox.push(input)?;
+    if let Some(permit) = permit {
+        permit.send(Command::StartTurn(submitted.id()));
+    }
+    Ok(submitted)
+}
+
 impl Control {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             signal: tokio::sync::watch::channel(None).0,
-            input: Default::default(),
-        }
-    }
-    pub(super) fn enqueue(
-        &self,
-        inbox: &Inbox,
-        commands: &mpsc::Sender<Command>,
-        input: Input,
-        start: bool,
-    ) -> bool {
-        let mut ready = self.input.ready.lock().unwrap();
-        let permit = if start {
-            let Ok(permit) = commands.try_reserve() else {
-                return false;
-            };
-            Some(permit)
-        } else {
-            None
-        };
-        if inbox.push(input).is_err() {
-            return false;
-        }
-        if let Some(permit) = permit {
-            ready.next += 1;
-            let token = ready.next;
-            ready.active = Some(token);
-            permit.send(Command::StartTurn(token));
-        }
-        true
-    }
-    pub(super) fn recall(&self, inbox: &Inbox, input: &Input) -> bool {
-        let mut ready = self.input.ready.lock().unwrap();
-        let removed = inbox.remove(input).is_some();
-        if inbox.is_empty() {
-            ready.active = None;
-        }
-        removed
-    }
-    pub(super) fn resume_input(&self, inbox: &Inbox, commands: &mpsc::Sender<Command>) -> Resume {
-        let mut ready = self.input.ready.lock().unwrap();
-        if inbox.is_empty() {
-            ready.active = None;
-            return Resume::Empty;
-        }
-        let Ok(permit) = commands.try_reserve() else {
-            ready.active = None;
-            return Resume::Refused;
-        };
-        ready.next += 1;
-        let token = ready.next;
-        ready.active = Some(token);
-        permit.send(Command::StartTurn(token));
-        Resume::Started
-    }
-    pub(super) fn recover_input(&self, inbox: &Inbox) -> Vec<Input> {
-        let mut ready = self.input.ready.lock().unwrap();
-        ready.active = None;
-        inbox.take()
-    }
-    fn claim_input(&self, inbox: &Inbox, token: u64) -> Vec<Input> {
-        let mut ready = self.input.ready.lock().unwrap();
-        if ready.active == Some(token) {
-            ready.active = None;
-            inbox.take()
-        } else {
-            Vec::new()
         }
     }
     pub(super) fn interrupt(&self, resend: bool) {
@@ -129,7 +63,7 @@ impl Control {
 }
 
 pub(super) enum Command {
-    StartTurn(u64),
+    StartTurn(InputId),
     Compact,
     Rename(String),
     Switch(Settings),
@@ -138,15 +72,17 @@ pub(super) enum Command {
     Rewind(usize),
 }
 
+pub(super) type PreferenceResult = Result<Option<String>, String>;
+
 pub(super) enum UiEvent {
     SkillAttached,
     RegistryReplaced,
-    Started(Vec<Input>),
+    Started(Option<InputId>),
     Accounting(crate::agent::Accounting),
     Limits(crate::provider::Limits),
-    Renamed(Result<String, String>),
+    Renamed(String),
     Switched(Result<Settings, String>),
-    Preferred(Ticket, Result<(Box<Current>, Option<String>), String>),
+    Preferred(Ticket, PreferenceResult),
     Notice(String),
     Ended {
         ack: tokio::sync::oneshot::Sender<()>,
@@ -197,7 +133,7 @@ pub(super) enum UiEvent {
     Compacted(String),
     Responded,
     Notification(Notification),
-    Steered(crate::agent::Input),
+    Steered(Submission),
     WaitingForReset {
         message: String,
         delay: Duration,
@@ -210,12 +146,26 @@ pub(super) enum UiEvent {
     RecordingStopped(String),
 }
 
+impl UiEvent {
+    pub(super) fn is_delta(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(_)
+                | Self::Reasoning(_)
+                | Self::ToolBytes(_)
+                | Self::CompactingBytes(_)
+                | Self::CompactionText(_)
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Sender {
     pub(super) control: Control,
     queue: mpsc::Sender<Vec<UiEvent>>,
 }
 pub(super) type Receiver = mpsc::Receiver<Vec<UiEvent>>;
+
 pub(super) fn channel() -> (Sender, Receiver) {
     let (queue, receiver) = mpsc::channel(8);
     (
@@ -247,7 +197,6 @@ struct Reporter<'a> {
     updates: &'a Sender,
     pending: Vec<UiEvent>,
     rejected: Vec<Input>,
-    refused: bool,
 }
 impl<'a> Reporter<'a> {
     fn new(updates: &'a Sender) -> Self {
@@ -255,16 +204,38 @@ impl<'a> Reporter<'a> {
             updates,
             pending: Vec::new(),
             rejected: Vec::new(),
-            refused: false,
         }
+    }
+
+    async fn interrupted(mut self, session: &mut Session, resend: bool) -> Option<()> {
+        session.interrupt(&mut self).await;
+        (&mut self).flush().await;
+        self.updates
+            .boundary(|ack| UiEvent::Interrupted {
+                resend,
+                rejected: self.rejected,
+                ack,
+            })
+            .await
+    }
+
+    async fn ended(mut self, error: Option<crate::agent::Error>) -> Option<()> {
+        if matches!(error, Some(crate::agent::Error::UnknownWindow(_))) {
+            self.pending.push(UiEvent::WindowUnknown);
+        }
+        (&mut self).flush().await;
+        self.updates
+            .boundary(|ack| UiEvent::Ended {
+                ack,
+                recover_input: error.is_some() || !self.rejected.is_empty(),
+                error: error.map(|error| error.to_string()),
+                rejected: self.rejected,
+            })
+            .await
     }
 }
 impl crate::agent::Reporter for &mut Reporter<'_> {
     fn event(&mut self, event: AgentEvent<'_>) {
-        if matches!(event, AgentEvent::Refused) {
-            self.refused = true;
-            return;
-        }
         if let AgentEvent::InputRejected(input) = event {
             self.rejected.push(input.clone());
             return;
@@ -344,20 +315,57 @@ impl Drop for Driver {
     }
 }
 
+#[derive(Default)]
+struct Naming {
+    attempted: bool,
+    task: tokio::task::JoinSet<Option<String>>,
+}
+
 enum Work {
-    Turn(u64),
+    Turn(InputId),
     Compact,
-    Rename(Option<String>),
     Wake,
+}
+
+impl Work {
+    async fn run(
+        self,
+        session: &mut Session,
+        mut report: &mut Reporter<'_>,
+        naming: &mut Naming,
+    ) -> Option<Result<(), crate::agent::Error>> {
+        if !matches!(self, Self::Turn(_)) {
+            report.pending.push(UiEvent::Started(None));
+            report.flush().await;
+        }
+        Some(match self {
+            Self::Turn(first) => {
+                let turn = session.claim(&first)?;
+                report
+                    .pending
+                    .push(UiEvent::Started(Some(turn.submission().id())));
+                let result = turn.run(&mut *report).await;
+                if result.is_ok()
+                    && report.rejected.is_empty()
+                    && !std::mem::replace(&mut naming.attempted, true)
+                    && let Some(task) = session.suggest_name()
+                {
+                    naming.task.spawn(task);
+                }
+                result
+            }
+            Self::Compact => session.compact(report).await,
+            Self::Wake => session.wake(report).await,
+        })
+    }
 }
 
 enum Outcome {
     Interrupt { resend: bool },
     Ended(Option<crate::agent::Error>),
-    Quit,
 }
 
-pub(super) async fn drive(
+async fn drive(
     mut session: Session,
     commands: mpsc::Receiver<Command>,
     updates: Sender,
@@ -386,105 +394,36 @@ async fn drive_session(
 ) {
     let mut control = updates.control.signal.subscribe();
     control.mark_changed();
-    let inbox: Inbox = session.inbox();
-    let mut rename = false;
-    let mut named = session.journal().name().is_some();
-    loop {
-        let work = if std::mem::take(&mut rename) {
-            Work::Rename(None)
-        } else {
-            let Some(work) = idle(session, &mut commands, &updates, &state, &mut control).await
-            else {
-                break;
-            };
-            work
-        };
+    let mut naming = Naming::default();
+    while let Some(work) = idle(
+        session,
+        &mut commands,
+        &updates,
+        &state,
+        &mut control,
+        &mut naming,
+    )
+    .await
+    {
         if matches!(*control.borrow(), Some(Signal::Quit)) {
             return;
         }
-        let turn = matches!(work, Work::Turn(_));
         let mut report = Reporter::new(&updates);
-        let mut rename_failed = false;
-        let outcome = {
-            let run = async {
-                if !turn {
-                    report.pending.push(UiEvent::Started(Vec::new()));
-                    (&mut report).flush().await;
-                }
-                Some(match work {
-                    Work::Turn(token) => {
-                        let inputs = updates.control.claim_input(&inbox, token);
-                        // A recalled or superseded prompt can leave a stale command behind.
-                        if inputs.is_empty() {
-                            return None;
-                        }
-                        let input = merge(inputs.clone(), "\n\n");
-                        report.pending.push(UiEvent::Started(inputs));
-                        session.turn(input, &mut report).await
-                    }
-                    Work::Compact => session.compact(&mut report).await,
-                    Work::Wake => session.wake(&mut report).await,
-                    Work::Rename(name) => {
-                        let result = session.rename(name.as_deref(), &mut report).await;
-                        rename_failed = result.is_err();
-                        if let (Some(_), Err(error)) = (&name, result) {
-                            report.pending.push(UiEvent::Renamed(Err(error)));
-                        }
-                        Ok(())
-                    }
-                })
-            };
-            tokio::select! {
-                biased;
-                () = async { let _ = control.changed().await; } => match *control.borrow_and_update() {
-                    Some(Signal::Interrupt { resend }) => Outcome::Interrupt { resend },
-                    Some(Signal::Quit) | None => Outcome::Quit,
-                },
-                result = run => match result {
-                    Some(result) => Outcome::Ended(result.err()),
-                    None => continue,
-                },
-                outcome = interruption(&mut commands, &updates) => outcome,
-            }
+        let outcome = tokio::select! {
+            biased;
+            _ = control.changed() => match *control.borrow_and_update() {
+                Some(Signal::Interrupt { resend }) => Outcome::Interrupt { resend },
+                Some(Signal::Quit) | None => return,
+            },
+            result = work.run(session, &mut report, &mut naming) => match result {
+                Some(result) => Outcome::Ended(result.err()),
+                None => continue,
+            },
+            () = reject_while_busy(&mut commands, &updates) => return,
         };
-        if !matches!(outcome, Outcome::Quit) {
-            (&mut report).flush().await;
-        }
         let applied = match outcome {
-            Outcome::Ended(error) => {
-                let refused = report.refused;
-                let successful =
-                    !rename_failed && error.is_none() && !refused && report.rejected.is_empty();
-                if successful && turn && !named {
-                    named = true;
-                    if session.journal().name().is_none() {
-                        rename = true;
-                    }
-                }
-                if matches!(error, Some(crate::agent::Error::UnknownWindow(_))) {
-                    let () = updates.send(UiEvent::WindowUnknown).await;
-                }
-                updates
-                    .boundary(|ack| UiEvent::Ended {
-                        ack,
-                        recover_input: !successful,
-                        error: error
-                            .map(|error| error.to_string())
-                            .or_else(|| refused.then(|| "model refused the turn".into())),
-                        rejected: std::mem::take(&mut report.rejected),
-                    })
-                    .await
-            }
-            Outcome::Interrupt { resend } => {
-                updates
-                    .boundary(|ack| UiEvent::Interrupted {
-                        resend,
-                        rejected: report.rejected,
-                        ack,
-                    })
-                    .await
-            }
-            Outcome::Quit => return,
+            Outcome::Ended(error) => report.ended(error).await,
+            Outcome::Interrupt { resend } => report.interrupted(session, resend).await,
         };
         if applied.is_none() {
             return;
@@ -498,52 +437,68 @@ async fn idle(
     updates: &Sender,
     state: &std::path::Path,
     control: &mut tokio::sync::watch::Receiver<Option<Signal>>,
+    naming: &mut Naming,
 ) -> Option<Work> {
     loop {
-        return Some(tokio::select! {
+        let command = tokio::select! {
             biased;
-            () = async { let _ = control.changed().await; } => {
+            _ = control.changed() => {
                 let signal = *control.borrow_and_update();
                 match signal {
                     Some(Signal::Quit) => return None,
                     Some(Signal::Interrupt { resend }) => {
-                        updates.boundary(|ack| UiEvent::Interrupted { resend, rejected: Vec::new(), ack }).await?;
+                        Reporter::new(updates).interrupted(session, resend).await?;
                     }
                     None => {}
                 }
                 continue;
             }
-            command = commands.recv() => match command {
-                Some(Command::StartTurn(token)) => Work::Turn(token),
-                Some(Command::Compact) => Work::Compact,
-                Some(Command::Rename(name)) => Work::Rename(Some(name)),
-                Some(Command::Prefer(change, ticket)) => {
+            command = commands.recv() => command?,
+            () = session.jobs_ready() => return Some(Work::Wake),
+            result = naming.task.join_next(), if !naming.task.is_empty() => {
+                if let Some(Ok(Some(title))) = result && session.journal().name().is_none() {
                     let mut report = Reporter::new(updates);
-                    let before = session.tool_context().mcp();
-                    let result = session.prefer(&change, &mut report).await;
-                    if !Arc::ptr_eq(&before, &session.tool_context().mcp()) { report.pending.push(UiEvent::RegistryReplaced); }
+                    let _ = session.rename(&title, &mut report).await;
                     (&mut report).flush().await;
-                    let () = updates.send(UiEvent::Preferred(ticket, result.map(|(preferences, warning)| (Box::new(preferences), warning)))).await;
-                    continue;
                 }
-                Some(Command::Switch(settings)) => {
-                    switch(session, settings, updates, state).await;
-                    continue;
+                continue;
+            }
+        };
+        match command {
+            Command::StartTurn(first) => return Some(Work::Turn(first)),
+            Command::Compact => return Some(Work::Compact),
+            Command::Rename(name) => {
+                let mut report = Reporter::new(updates);
+                match session.rename(&name, &mut report).await {
+                    Ok(()) => naming.task.abort_all(),
+                    Err(error) => report.pending.push(UiEvent::Notice(error.to_string())),
                 }
-                Some(Command::Messages) => {
-                    { let mut report = Reporter::new(updates); session.settle_recording(&mut report).await; (&mut report).flush().await; }
-                    let () = updates.send(UiEvent::Messages(session.journal().user_messages())).await;
-                    continue;
+                (&mut report).flush().await;
+            }
+            Command::Prefer(change, ticket) => {
+                let mut report = Reporter::new(updates);
+                let before = session.tool_context().mcp();
+                let result = session.prefer(&change, &mut report).await;
+                if !Arc::ptr_eq(&before, &session.tool_context().mcp()) {
+                    report.pending.push(UiEvent::RegistryReplaced);
                 }
-
-                Some(Command::Rewind(at)) => {
-                    let () = updates.send(rewind(session, at, updates).await).await;
-                    continue;
-                }
-                None => return None,
-            },
-            () = session.jobs_ready(), if session.has_jobs() => Work::Wake,
-        });
+                report.pending.push(UiEvent::Preferred(ticket, result));
+                (&mut report).flush().await;
+            }
+            Command::Switch(settings) => switch(session, settings, updates, state).await,
+            Command::Messages => {
+                let mut report = Reporter::new(updates);
+                session.settle_recording(&mut report).await;
+                report
+                    .pending
+                    .push(UiEvent::Messages(session.journal().user_messages()));
+                (&mut report).flush().await;
+            }
+            Command::Rewind(at) => {
+                naming.task.abort_all();
+                updates.send(rewind(session, at, updates).await).await;
+            }
+        }
     }
 }
 
@@ -555,14 +510,14 @@ async fn switch(
 ) {
     let mut report = Reporter::new(updates);
     if let Err(error) = session.switch(settings.clone(), &mut report).await {
-        let () = updates.send(UiEvent::Switched(Err(error))).await;
+        updates.send(UiEvent::Switched(Err(error))).await;
         return;
     }
     (&mut report).flush().await;
     if let Err(warning) = super::remember(state, &settings).await {
-        let () = updates.send(UiEvent::Notice(warning)).await;
+        updates.send(UiEvent::Notice(warning)).await;
     }
-    let () = updates.send(UiEvent::Switched(Ok(settings))).await;
+    updates.send(UiEvent::Switched(Ok(settings))).await;
 }
 
 async fn rewind(session: &mut Session, at: usize, updates: &Sender) -> UiEvent {
@@ -578,15 +533,10 @@ async fn rewind(session: &mut Session, at: usize, updates: &Sender) -> UiEvent {
     }
 }
 
-async fn interruption(commands: &mut mpsc::Receiver<Command>, updates: &Sender) -> Outcome {
-    loop {
-        match commands.recv().await {
-            None => return Outcome::Quit,
-            Some(command) => {
-                if let Some(event) = refused(command) {
-                    let () = updates.send(event).await;
-                }
-            }
+async fn reject_while_busy(commands: &mut mpsc::Receiver<Command>, updates: &Sender) {
+    while let Some(command) = commands.recv().await {
+        if let Some(event) = refused(command) {
+            updates.send(event).await;
         }
     }
 }
@@ -594,7 +544,7 @@ async fn interruption(commands: &mut mpsc::Receiver<Command>, updates: &Sender) 
 fn refused(command: Command) -> Option<UiEvent> {
     Some(match command {
         Command::StartTurn(_) => return None,
-        Command::Rename(_) => UiEvent::Renamed(Err("cannot rename during a turn".into())),
+        Command::Rename(_) => UiEvent::Notice("cannot rename during a turn".into()),
         Command::Compact => UiEvent::Notice(
             "cannot compact while the model is running; interrupt it and try again".into(),
         ),
@@ -620,7 +570,7 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
             text: input.text.clone(),
             skills: input.skills.clone(),
         },
-        AgentEvent::Renamed(name) => UiEvent::Renamed(Ok(name.to_owned())),
+        AgentEvent::Renamed(name) => UiEvent::Renamed(name.to_owned()),
         AgentEvent::SkillAttached(_) => UiEvent::SkillAttached,
         AgentEvent::Accounting(value) => UiEvent::Accounting(value),
         AgentEvent::ProviderObservation(crate::provider::Observation::Limits(value)) => {
@@ -641,15 +591,20 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
         },
         AgentEvent::ToolFinished {
             call,
-            output,
+            result,
+            text,
             elapsed,
         } => UiEvent::ToolFinished {
             id: call.id.clone(),
-            output: output.text.clone().into(),
-            status: output.status,
-            jobs: output.jobs.clone(),
+            output: text.into(),
+            status: if result.is_error {
+                Status::Failed
+            } else {
+                Status::Succeeded
+            },
+            jobs: result.jobs.clone(),
             elapsed: Some(elapsed),
-            diffs: output.diffs.clone(),
+            diffs: result.diffs.clone(),
         },
         AgentEvent::Compacting => UiEvent::Compacting,
         AgentEvent::CompactingBytes(bytes) => UiEvent::CompactingBytes(bytes),
@@ -661,7 +616,7 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
         AgentEvent::Responded(_) => UiEvent::Responded,
         AgentEvent::Notification(notification) => UiEvent::Notification(notification.clone()),
         AgentEvent::Steered(text) => UiEvent::Steered(text.to_owned()),
-        AgentEvent::Refused | AgentEvent::InputRejected(_) => return None,
+        AgentEvent::InputRejected(_) => return None,
         AgentEvent::RecordingStopped(reason) => UiEvent::RecordingStopped(reason.to_owned()),
         AgentEvent::WaitingForReset { error, delay } => UiEvent::WaitingForReset {
             message: error.to_string(),
@@ -716,7 +671,7 @@ mod tests {
                     model: "m".into(),
                     reasoning_effort: None,
                 },
-                Current::default(),
+                crate::preferences::Current::default(),
                 crate::tool::test_support::context_with(
                     dir.path(),
                     crate::bart_exe(),
@@ -735,8 +690,9 @@ mod tests {
                 session.journal().user_messages()
             });
 
-            assert!(control.enqueue(&inbox, &commands, "unique prompt".to_owned().into(), true));
+            enqueue(&inbox, &commands, "same prompt".to_owned().into(), true).unwrap();
             entered.notified().await;
+            enqueue(&inbox, &commands, "same prompt".to_owned().into(), false).unwrap();
             control.interrupt(true);
             let interrupted = loop {
                 let batch = events.recv().await.unwrap();
@@ -762,20 +718,19 @@ mod tests {
                 }
             };
             assert!(requests.lock().unwrap().is_empty());
-            assert_eq!(
-                control.resume_input(&inbox, &commands),
-                Resume::Started,
-                "interrupted input must be requeued"
-            );
+            let first = inbox.first().expect("interrupted input must be requeued");
+            commands.try_send(Command::StartTurn(first)).unwrap();
             interrupted.send(()).unwrap();
             release.notify_one();
 
             let mut delivered = Vec::new();
+            let mut steered = Vec::new();
             let ended = loop {
                 let mut ended = None;
                 for event in events.recv().await.unwrap() {
                     match event {
                         UiEvent::Delivering { text, .. } => delivered.push(text),
+                        UiEvent::Steered(input) => steered.push(input.text.clone()),
                         UiEvent::Ended { ack, error, .. } => {
                             assert!(error.is_none(), "{error:?}");
                             ended = Some(ack);
@@ -787,12 +742,13 @@ mod tests {
                     break ack;
                 }
             };
-            assert_eq!(delivered, ["unique prompt"]);
+            assert_eq!(delivered, ["same prompt"]);
+            assert_eq!(steered, ["same prompt"]);
             control.quit();
             drop(ended);
             let history = task.await.unwrap();
-            assert_eq!(history.len(), 1);
-            assert_eq!(&*history[0].1, "unique prompt");
+            assert_eq!(history.len(), 2);
+            assert!(history.iter().all(|(_, text)| &**text == "same prompt"));
             assert_eq!(requests.lock().unwrap().len(), 1);
         })
         .await

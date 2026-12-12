@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use super::{Error, Event, Reporter, compact, routing::Routing};
 use crate::{
+    conversation::Exchange,
     history::{Content, Message, SUMMARY, UserSource, is_summary},
     provider,
 };
@@ -38,7 +39,7 @@ fn standing(message: &Message) -> bool {
 }
 
 fn boundaries(history: &[Message]) -> Result<Vec<usize>, Error> {
-    let mut pending = HashSet::new();
+    let mut exchange = Exchange::Closed;
     let mut seen = HashSet::new();
     let mut continuing = false;
     let mut ends = Vec::new();
@@ -46,21 +47,13 @@ fn boundaries(history: &[Message]) -> Result<Vec<usize>, Error> {
         match message {
             Message::Assistant(a) => {
                 continuing = a.continues;
-                for part in &a.parts {
-                    if let Content::ToolCall(call) = &part.content {
-                        if !seen.insert(call.id.as_str()) {
-                            return Err(Error::Context(
-                                "duplicate historical tool call; context retained".into(),
-                            ));
-                        }
-                        pending.insert(call.id.as_str());
+                for call in a.calls() {
+                    if !seen.insert(call.id.as_str()) {
+                        return Err(Error::Context(
+                            "duplicate historical tool call; context retained".into(),
+                        ));
                     }
                 }
-            }
-            Message::ToolResult(result) if !pending.remove(result.call_id.as_str()) => {
-                return Err(Error::Context(
-                    "unmatched historical tool result; context retained".into(),
-                ));
             }
             Message::User(_)
             | Message::UserSource(_)
@@ -71,11 +64,17 @@ fn boundaries(history: &[Message]) -> Result<Vec<usize>, Error> {
             }
             _ => {}
         }
-        if pending.is_empty() && !continuing {
+        exchange.observe(&history[..=index]);
+        if matches!(exchange, Exchange::Incomplete) {
+            return Err(Error::Context(
+                "incomplete or out-of-order tool exchange; context retained".into(),
+            ));
+        }
+        if matches!(exchange, Exchange::Closed) && !continuing {
             ends.push(index + 1);
         }
     }
-    if !pending.is_empty() || continuing {
+    if !matches!(exchange, Exchange::Closed) || continuing {
         return Err(Error::Context(
             "tool calls must settle before checkpointing; context retained".into(),
         ));
@@ -431,7 +430,8 @@ fn select_tail_start(history: &[Message], preflight: &Preflight, source_cost: u6
                 .saturating_add(MIN_OUTPUT_TOKENS + CHECKPOINT_OVERHEAD)
                 <= preflight.budget
     };
-    let is_tool_assistant = |at: usize| matches!(&history[at], Message::Assistant(a) if a.parts.iter().any(|p| matches!(p.content, Content::ToolCall(_))));
+    let is_tool_assistant =
+        |at: usize| matches!(&history[at], Message::Assistant(a) if a.calls().next().is_some());
     let Some(mut start) = history
         .iter()
         .rposition(|m| matches!(m, Message::Assistant(_)))
@@ -710,7 +710,12 @@ pub(super) async fn summarize(
                         .into(),
                 ));
             }
-            let mut request = routing.request(&history, &[], instructions, base.cache);
+            let mut request = routing.request(
+                provider::History::Slice(&history),
+                &[],
+                instructions,
+                base.cache,
+            );
             request.tools = match base.tools {
                 provider::Tools::Functions(definitions)
                 | provider::Tools::Disabled(definitions) => provider::Tools::Disabled(definitions),

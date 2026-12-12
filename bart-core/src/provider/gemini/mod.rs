@@ -74,8 +74,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
             model
                 .supported_generation_methods
                 .iter()
-                .any(|method| method == "generateContent")
-                || model.name.starts_with("models/gemini-omni-")
+                .any(|method| matches!(method.as_str(), "generateContent" | "interactions"))
         })
         .filter_map(|model| {
             Some(super::Model {

@@ -730,13 +730,12 @@ impl Peer {
         if cancellation.is_cancelled() {
             return self.cancelled_reply(&pending.outer, &pending.inner).await;
         }
-        let output = result.output.clone();
         let is_error = result.is_error;
         let outer = pending.outer.clone();
         let inner = pending.inner.clone();
-        let slot = prepare::slot().await;
-        let line = slot
-            .run(move || {
+        let line = prepare::run(
+            || result.output.clone(),
+            move |output| {
                 let mut content = vec![json!({"type":"text","text":output})];
                 for image in media {
                     if !image.label.is_empty() {
@@ -749,8 +748,9 @@ impl Peer {
                     .map_err(|error| failure(error.to_string()))?;
                 line.push(b'\n');
                 Ok(line)
-            })
-            .await?;
+            },
+        )
+        .await?;
         if cancellation.is_cancelled() {
             return self.cancelled_reply(&outer, &inner).await;
         }

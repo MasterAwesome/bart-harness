@@ -18,7 +18,7 @@ const ENVIRONMENT: [(&str, &str); 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confinement {
     Unrestricted,
-    Jailed(Network, Escape),
+    Jailed(Network),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,22 +42,22 @@ impl Confinement {
     pub fn network(self) -> Network {
         match self {
             Self::Unrestricted => Network::On,
-            Self::Jailed(network, _) => network,
+            Self::Jailed(network) => network,
         }
     }
 
-    pub fn escape(self) -> Escape {
-        match self {
-            Self::Unrestricted => Escape::Withheld,
-            Self::Jailed(_, escape) => escape,
+    pub(crate) fn escape(self, mode: crate::approval::Mode) -> Escape {
+        match (self, mode) {
+            (Self::Unrestricted, _) | (_, crate::approval::Mode::None) => Escape::Withheld,
+            (Self::Jailed(_), _) => Escape::Offered,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Unrestricted => "sandbox off",
-            Self::Jailed(Network::On, _) => "sandbox on",
-            Self::Jailed(Network::Off, _) => "sandbox on, network off",
+            Self::Jailed(Network::On) => "sandbox on",
+            Self::Jailed(Network::Off) => "sandbox on, network off",
         }
     }
 }

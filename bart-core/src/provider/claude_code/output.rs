@@ -208,9 +208,9 @@ mod tests {
             tool_input: crate::preferences::InputMode::default(),
             service_tier: Default::default(),
             provider: &provider,
-            model: "claude-sonnet-4-6",
+            model: "fixture-model",
             instructions: "",
-            history: &[],
+            history: crate::provider::History::Slice(&[]),
             tools: Tools::Functions(&[]),
             reasoning_effort: None,
             summaries: false,
@@ -222,7 +222,7 @@ mod tests {
         let mut observer = |_: Delta<'_>| {};
         let first = json!({
             "type": "message_start",
-            "message": { "id": "msg_1", "model": "claude-sonnet-4-6", "usage": { "input_tokens": 10, "output_tokens": 1 } }
+            "message": { "id": "msg_1", "model": "fixture-model", "usage": { "input_tokens": 10, "output_tokens": 1 } }
         });
         let block = json!({
             "type": "content_block_start",
@@ -231,7 +231,7 @@ mod tests {
         });
         let second = json!({
             "type": "message_start",
-            "message": { "id": "msg_2", "model": "claude-sonnet-4-6", "usage": { "input_tokens": 20, "output_tokens": 1 } }
+            "message": { "id": "msg_2", "model": "fixture-model", "usage": { "input_tokens": 20, "output_tokens": 1 } }
         });
         output.event(&first, &request, &mut observer, None).unwrap();
         output.event(&block, &request, &mut observer, None).unwrap();

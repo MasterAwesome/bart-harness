@@ -1,60 +1,79 @@
-use std::{ops::ControlFlow, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    ops::ControlFlow,
+    pin::pin,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{
-    io::{AsyncReadExt, BufReader},
+    io::BufReader,
     process::ChildStderr,
     sync::{Mutex, OwnedMutexGuard},
     time,
 };
 
 use super::{
-    CANCELLED, CellReview, INTERRUPTED, MAX_FRAME_BYTES,
+    Arguments, CANCELLED, CellReview, INTERRUPTED,
     capture::Capture,
     helper_configuration,
-    helpers::{Prepared, Work, finish, prepare},
+    helpers::{Work, finish, prepare},
     jsonl,
-    protocol::HostMessage,
-    transport::{CellOutput, Channel, Exchange, Transition, transition},
+    protocol::{Helper, HostMessage, PythonMessage},
+    transport::{CellOutput, Channel, Exchange, transition},
 };
-use crate::tool::Context;
+use crate::tool::{Context, Run, output::CellFiles};
 
 const HARNESS: &str = include_str!("harness.py");
 
-pub(super) const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
+const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(in crate::tool) struct Interpreter {
-    pub(super) slot: Arc<Mutex<Slot>>,
-    pub(super) stopped: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) reset: std::sync::atomic::AtomicBool,
+    slot: Arc<Mutex<Slot>>,
+    stopped: Arc<AtomicBool>,
+    reset: AtomicBool,
 }
 
 #[derive(Default)]
 pub(super) struct Slot {
-    pub(super) running: Option<Running>,
-    pub(super) notice: Option<&'static str>,
-    pub(super) cancelled: Option<(Capture, End)>,
+    state: State,
 }
 
-pub(super) const LOST: &str = "interpreter had stopped; earlier Python state is gone";
-pub(super) const REWOUND: &str = "interpreter reset; earlier Python state is gone";
+#[derive(Default)]
+enum State {
+    #[default]
+    Empty,
+    Stopped(&'static str),
+    Ready(Box<Running>),
+    Waiting(Box<Running>, Busy),
+    Interrupting(Box<Running>, Box<Capture>),
+    Settled(Option<Box<Running>>, Outcome),
+}
+
+const LOST: &str = "interpreter had stopped; earlier Python state is gone";
+const REWOUND: &str = "interpreter reset; earlier Python state is gone";
 
 impl Interpreter {
     pub(in crate::tool) fn inventory(&self) -> String {
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire)
-            || self.reset.load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.is_stopped() || self.reset.load(Ordering::Acquire) {
             return "Python inventory unavailable: interpreter stopped or reset.".into();
         }
-        let Ok(mut slot) = self.slot.try_lock() else {
+        let Ok(slot) = self.slot.try_lock() else {
             return "Python inventory unavailable: a cell is running.".into();
         };
-        let Some(running) = &mut slot.running else {
-            return "Python inventory unavailable: no live interpreter.".into();
+        let running = match &slot.state {
+            State::Ready(running) | State::Settled(Some(running), ..) => running,
+            State::Waiting(..) | State::Interrupting(..) => {
+                return "Python inventory unavailable: a cell is still running.".into();
+            }
+            State::Empty | State::Stopped(_) | State::Settled(None, ..) => {
+                return "Python inventory unavailable: no live interpreter.".into();
+            }
         };
-        if running.busy.is_some() {
-            return "Python inventory unavailable: a cell is still running.".into();
-        }
         match &running.channel.inventory {
             Some(value) => format!(
                 "Python namespace at the last settled cell {:?} (not restored state; background mutations may occur): {value}",
@@ -65,121 +84,130 @@ impl Interpreter {
     }
 
     pub(in crate::tool) fn reset(&self) {
-        self.reset.store(true, std::sync::atomic::Ordering::Release);
+        self.reset.store(true, Ordering::Release);
         if let Ok(mut slot) = self.slot.try_lock() {
             self.apply_reset(&mut slot);
         }
     }
 
-    pub(super) fn apply_reset(&self, slot: &mut Slot) {
-        if self.reset.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let running = slot.running.take().is_some();
-            let cancelled = slot.cancelled.take().is_some();
-            if running || cancelled || slot.notice.is_some() {
-                slot.notice = Some(REWOUND);
-            }
+    pub(super) async fn acquire(&self) -> OwnedMutexGuard<Slot> {
+        let mut slot = Arc::clone(&self.slot).lock_owned().await;
+        self.apply_reset(&mut slot);
+        slot
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn apply_reset(&self, slot: &mut Slot) {
+        if self.reset.swap(false, Ordering::AcqRel) && !matches!(slot.state, State::Empty) {
+            slot.state = State::Stopped(REWOUND);
         }
     }
 
     pub(in crate::tool) fn stop(&self) {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
         if let Ok(mut slot) = self.slot.try_lock() {
-            slot.running.take();
-            slot.cancelled.take();
+            slot.state = State::Empty;
         }
     }
 }
 
-pub(super) struct Lease {
-    pub(super) stopped: Arc<std::sync::atomic::AtomicBool>,
-    pub(super) slot: Option<OwnedMutexGuard<Slot>>,
-    pub(super) running: Option<Running>,
-    pub(super) capture: Option<Capture>,
+struct Active {
+    slot: OwnedMutexGuard<Slot>,
+    running: Box<Running>,
+    capture: Box<Capture>,
 }
 
-impl Lease {
-    pub(super) fn finish(mut self, end: &End) -> Capture {
-        let capture = self.capture.take().expect("leased capture");
-        let mut running = self.running.take();
-        if let Some(running) = &mut running {
-            running.busy = busy(end, &capture);
-            if matches!(end, End::Done { .. } | End::Cancelled) {
-                running.inventory_cell = capture.collector.cell();
-            }
-        }
-        if let Some(slot) = &mut self.slot {
-            slot.running = running.filter(|_| {
-                !self.stopped.load(std::sync::atomic::Ordering::Acquire)
-                    && matches!(end, End::Done { .. } | End::Cancelled | End::TimedOut)
-            });
-        }
-        capture
-    }
+pub(super) struct Outcome {
+    pub(super) capture: Box<Capture>,
+    pub(super) end: End,
 }
 
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let (Some(mut running), Some(mut slot), Some(mut capture)) =
-            (self.running.take(), self.slot.take(), self.capture.take())
-        else {
-            return;
-        };
-        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+impl Active {
+    fn interrupt(mut self, stopped: Arc<AtomicBool>) {
+        if stopped.load(Ordering::Acquire) {
             return;
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let stopped = Arc::clone(&self.stopped);
             runtime.spawn(async move {
-                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                if stopped.load(Ordering::Acquire) {
                     return;
                 }
-                capture.cancelled = true;
-                let end = running.settle(&mut capture).await;
-                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                let end = self.running.settle(&mut self.capture).await;
+                if stopped.load(Ordering::Acquire) {
                     return;
                 }
-                running.busy = busy(&end, &capture);
-                if matches!(end, End::Done { .. } | End::Cancelled) {
-                    running.inventory_cell = capture.collector.cell();
-                }
-                let keep = matches!(end, End::Done { .. } | End::Cancelled | End::TimedOut);
-                slot.running = keep.then_some(running);
-                if !keep {
-                    slot.notice = Some(LOST);
-                }
-                slot.cancelled = Some((capture, end));
+                let capture = self.capture;
+                self.slot.state = match end {
+                    End::TimedOut => State::Interrupting(self.running, capture),
+                    End::Cancelled | End::Done { .. } => {
+                        self.running.inventory_cell = Some(capture.cell);
+                        State::Settled(Some(self.running), Outcome { capture, end })
+                    }
+                    _ => State::Settled(None, Outcome { capture, end }),
+                };
             });
         }
     }
+
+    async fn drive(
+        self,
+        code: Option<&str>,
+        review: &mut CellReview<'_, '_>,
+    ) -> (OwnedMutexGuard<Slot>, Outcome) {
+        let interpreter = &review.context.interpreter;
+        let mut active = scopeguard::guard(self, |active| {
+            active.interrupt(Arc::clone(&interpreter.stopped));
+        });
+        let Active {
+            running, capture, ..
+        } = &mut *active;
+        let deadline = time::Instant::now() + review.context.cell_timeout;
+        let end = running.cell(code, deadline, capture, review).await;
+        let Active {
+            mut slot,
+            mut running,
+            capture,
+        } = scopeguard::ScopeGuard::into_inner(active);
+        if !interpreter.is_stopped() {
+            slot.state = match end {
+                End::Done { .. } | End::Cancelled => {
+                    running.inventory_cell = Some(capture.cell);
+                    State::Ready(running)
+                }
+                End::TimedOut => State::Waiting(running, Busy::new(&capture)),
+                End::Exited | End::Broken(_) | End::Discarded => State::Empty,
+            };
+        }
+        (slot, Outcome { capture, end })
+    }
 }
 
-pub(super) struct Running {
-    pub(super) child: crate::child::Owner,
-    pub(super) channel: Channel,
-    pub(super) output: ChildStderr,
-    pub(super) emission: CellOutput,
-    pub(super) busy: Option<Busy>,
+struct Running {
+    child: crate::child::Owner,
+    channel: Channel,
+    output: ChildStderr,
+    emission: CellOutput,
     inventory_cell: Option<u64>,
     _runtime: Option<std::fs::File>,
 }
 
-#[derive(Clone)]
-pub(super) struct Busy {
-    pub(super) cell: u64,
-    pub(super) processes: u32,
-    pub(super) saved: crate::history::SavedArtifact,
+struct Busy {
+    cell: u64,
+    processes: u32,
+    saved: crate::history::SavedArtifact,
 }
 
-fn busy(end: &End, capture: &Capture) -> Option<Busy> {
-    matches!(end, End::TimedOut)
-        .then(|| capture.collector.cell())
-        .flatten()
-        .map(|cell| Busy {
-            cell,
+impl Busy {
+    fn new(capture: &Capture) -> Self {
+        Self {
+            cell: capture.cell,
             processes: capture.effects.processes,
             saved: capture.collector.saved(),
-        })
+        }
+    }
 }
 
 pub(super) enum End {
@@ -192,26 +220,109 @@ pub(super) enum End {
 }
 
 pub(super) async fn start_cell(
-    slot: &mut Slot,
-    restart: bool,
-    context: &Context,
-    progress: &crate::tool::live::Progress,
-    gate: Option<&mut crate::approval::Gate<'_>>,
-) -> Result<(Running, Option<&'static str>), String> {
-    let mut note = slot.notice.take();
-    let mut running = slot.running.take();
-    if restart && running.take().is_some() {
-        note = Some("interpreter restarted as asked; earlier Python state is gone");
-    }
+    mut slot: OwnedMutexGuard<Slot>,
+    capture: Box<Capture>,
+    arguments: &Arguments,
+    live: &Run,
+    review: &mut CellReview<'_, '_>,
+) -> Result<(Outcome, Option<&'static str>), String> {
+    let (running, note) = match std::mem::take(&mut slot.state) {
+        State::Ready(running) if !arguments.restart => (Some(running), None),
+        State::Empty => (None, None),
+        State::Stopped(note) => (None, Some(note)),
+        State::Ready(_) | State::Waiting(..) if arguments.restart => (
+            None,
+            Some("interpreter restarted as asked; earlier Python state is gone"),
+        ),
+        pending => {
+            slot.state = pending;
+            capture.collector.discard();
+            return Err("an earlier cell still needs collecting".into());
+        }
+    };
     let running = match running {
         Some(running) => running,
-        None => Running::start(context, progress, gate).await?,
+        None => match Running::start(review.context, live.progress(), review.gate.as_deref_mut())
+            .await
+        {
+            Ok(running) => Box::new(running),
+            Err(error) => {
+                capture.collector.discard();
+                return Err(error);
+            }
+        },
     };
-    Ok((running, note))
+    let (_, outcome) = Active {
+        slot,
+        running,
+        capture,
+    }
+    .drive(Some(&arguments.code), review)
+    .await;
+    Ok((outcome, note))
+}
+
+pub(super) async fn collect(
+    mut slot: OwnedMutexGuard<Slot>,
+    discard: bool,
+    live: &Run,
+    review: &mut CellReview<'_, '_>,
+) -> Result<(OwnedMutexGuard<Slot>, Option<Outcome>), String> {
+    let (running, capture) = match std::mem::take(&mut slot.state) {
+        State::Settled(running, mut outcome) => {
+            slot.state = running.map_or(State::Stopped(LOST), State::Ready);
+            if !discard {
+                outcome.capture.stream.redirect(live.progress());
+            }
+            return Ok((slot, Some(outcome)));
+        }
+        State::Interrupting(running, mut capture) => {
+            if discard {
+                slot.state = State::Waiting(running, Busy::new(&capture));
+                return Ok((
+                    slot,
+                    Some(Outcome {
+                        capture,
+                        end: End::Discarded,
+                    }),
+                ));
+            }
+            capture.stream.redirect(live.progress());
+            (running, capture)
+        }
+        State::Waiting(running, busy) if !discard => {
+            let held = scopeguard::guard((running, busy), |(running, busy)| {
+                slot.state = State::Waiting(running, busy);
+            });
+            let cell = held.1.cell;
+            let files = CellFiles::reopen(
+                review.context.output_budget,
+                &review.context.artifacts,
+                cell,
+                held.1.saved.clone(),
+            )
+            .await
+            .map_err(|e| format!("cannot collect cell[{cell}]: {e}"))?;
+            let (running, busy) = scopeguard::ScopeGuard::into_inner(held);
+            (running, Capture::continuation(files, busy.processes, live))
+        }
+        other => {
+            slot.state = other;
+            return Ok((slot, None));
+        }
+    };
+    let (slot, outcome) = Active {
+        slot,
+        running,
+        capture,
+    }
+    .drive(None, review)
+    .await;
+    Ok((slot, Some(outcome)))
 }
 
 impl Running {
-    pub(super) async fn start(
+    async fn start(
         context: &Context,
         progress: &crate::tool::live::Progress,
         gate: Option<&mut crate::approval::Gate<'_>>,
@@ -255,58 +366,56 @@ impl Running {
                 inventory: None,
             },
             output,
-            emission: CellOutput {
-                marker: [b"\n", marker.as_bytes(), b"\n"].concat(),
-                barrier: [b"\0", marker.as_bytes(), b":remaining\0"].concat(),
-                synchronized: 0,
-                pending: Vec::new(),
-                output: Vec::new(),
-                ended: false,
-            },
-            busy: None,
+            emission: CellOutput::new(marker.as_bytes()),
             inventory_cell: None,
             _runtime: runtime,
         })
     }
 
-    fn prepare_cell(&mut self, cell: u64, code: Option<&str>, context: &Context) {
+    fn prepare_cell(
+        &mut self,
+        cell: u64,
+        code: Option<&str>,
+        context: &Context,
+    ) -> std::io::Result<()> {
         if let Some(code) = code {
-            self.emission.output = std::mem::take(&mut self.emission.pending);
             self.emission.ended = false;
             self.channel.exchange = Exchange::default();
+            let preferences = &context.preferences.snapshot().effective;
             self.channel.exchange.queue(&HostMessage::Run {
                 cell,
                 code,
                 web_search: context.searches(),
-                diffs: context.diffs.load(std::sync::atomic::Ordering::Relaxed),
-            });
+                diffs: preferences.diffs,
+                escape: context
+                    .confinement()
+                    .escape(preferences.permissions.approval.mode())
+                    == crate::tool::Escape::Offered,
+            })?;
         } else if self.channel.exchange.awaiting && self.channel.process.is_none() {
             self.channel
                 .exchange
-                .queue(&HostMessage::Error(INTERRUPTED));
+                .queue(&HostMessage::Error(INTERRUPTED))?;
         }
+        Ok(())
     }
 
-    pub(super) async fn cell(
+    async fn cell(
         &mut self,
         code: Option<&str>,
         deadline: time::Instant,
         capture: &mut Capture,
         review: &mut CellReview<'_, '_>,
     ) -> End {
-        let cancelled = capture.cancelled;
-        let cell = capture
-            .collector
-            .cell()
-            .expect("a cell's collector holds its output");
-        self.prepare_cell(cell, code, review.context);
+        if let Err(error) = self.prepare_cell(capture.cell, code, review.context) {
+            return End::Broken(error);
+        }
         let mut timer = CellTimer::new(deadline);
         match time::timeout_at(timer.deadline, self.channel.send()).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return End::Broken(error),
             Err(_) => return End::TimedOut,
         }
-        let mut buffer = vec![0; 64 * 1024];
         let end = loop {
             match flush_output(
                 &self.child,
@@ -322,7 +431,7 @@ impl Running {
                 Err(error) => break End::Broken(error),
             }
             if let (Some(failed), true) = (self.channel.exchange.done, self.emission.ended) {
-                break if cancelled {
+                break if self.channel.exchange.cancelled {
                     End::Cancelled
                 } else {
                     End::Done {
@@ -331,81 +440,24 @@ impl Running {
                     }
                 };
             }
-            let step = tokio::select! {
-                read = self.output.read(&mut buffer), if !self.emission.ended => read.map(|n| {
-                    self.emission.output.extend_from_slice(&buffer[..n]);
-                    (n == 0).then_some(End::Exited)
-                }),
-                read = async {
-                    if self.channel.process.is_some() { Ok(1) }
-                    else { self.channel.replies.read(MAX_FRAME_BYTES).await }
-                }, if self.channel.exchange.done.is_none() => {
-                    let mut early: Option<std::io::Result<Option<End>>> = None;
-                    let room = if let Ok(super::protocol::PythonMessage::Call(super::protocol::Helper::Remaining { barrier, .. })) =
-                        serde_json::from_slice(&self.channel.replies.frame) {
-                        while self.emission.synchronized < barrier {
-                            match time::timeout_at(timer.deadline, self.output.read(&mut buffer)).await {
-                                Ok(Ok(0)) => {
-                                    early = Some(Ok(Some(End::Exited)));
-                                    break;
-                                }
-                                Ok(Ok(n)) => {
-                                    self.emission.output.extend_from_slice(&buffer[..n]);
-                                    self.emission.capture(&mut capture.collector, &mut capture.stream);
-                                }
-                                Ok(Err(error)) => {
-                                    early = Some(Err(error));
-                                    break;
-                                }
-                                Err(_) => match timer.overdue(&self.child) {
-                                    Ok(true) => {
-                                        early = Some(Ok(Some(End::TimedOut)));
-                                        break;
-                                    }
-                                    Ok(false) => {}
-                                    Err(error) => {
-                                        early = Some(Err(error));
-                                        break;
-                                    }
-                                },
-                            }
-                        }
-                        capture.collector.reserve_page().saturating_sub(capture.stream.pending_bytes())
-                    } else { 0 };
-                    if let Some(early) = early {
-                        early
-                    } else {
-                        let helper_live = capture.stream.progress();
-                        let prepared = drive_helper(
-                            prepare(
-                                read,
-                                &mut self.channel,
-                                &mut capture.effects,
-                                cell,
-                                review,
-                                &helper_live,
-                                room,
-                            ),
-                            &self.child,
-                            (&mut self.output, &mut buffer),
-                            &mut self.emission,
-                            &mut capture.collector,
-                            &mut capture.stream,
-                            &mut timer,
-                        ).await;
-                        match prepared {
-                            Ok(ControlFlow::Continue(Prepared::Handled)) => Ok(None),
-                            Ok(ControlFlow::Break(end) | ControlFlow::Continue(Prepared::End(end))) => Ok(Some(end)),
-                            Ok(ControlFlow::Continue(Prepared::Work(work))) => {
-                                self.run_work(work, capture, review, &mut buffer, &mut timer)
-                                    .await
-                            }
+            let step = if let Some(task) = self.channel.process.take() {
+                self.run_work(Work::Resume(task), capture, review, &mut timer)
+                    .await
+            } else {
+                tokio::select! {
+                    read = self.emission.read(&mut self.output), if !self.emission.ended => {
+                        read.map(|n| (n == 0).then_some(End::Exited))
+                    }
+                    message = self.channel.replies.peek(), if self.channel.exchange.done.is_none() => {
+                        match message {
+                            Ok(Some(message)) => self.respond(message, capture, review, &mut timer).await,
+                            Ok(None) => Ok(Some(End::Exited)),
                             Err(error) => Err(error),
                         }
                     }
-                }
-                () = time::sleep_until(timer.deadline) => {
-                    timer.overdue(&self.child).map(|ended| ended.then_some(End::TimedOut))
+                    () = time::sleep_until(timer.deadline) => {
+                        timer.overdue(&self.child).map(|ended| ended.then_some(End::TimedOut))
+                    }
                 }
             };
             match step {
@@ -414,14 +466,66 @@ impl Running {
                 Err(error) => break End::Broken(error),
             }
         };
-        if !matches!(end, End::Done { .. } | End::Cancelled) {
-            let rest = std::mem::take(&mut self.emission.output);
-            capture
-                .stream
-                .render(&rest, |line, end| capture.collector.part(line, end));
+        if matches!(end, End::Exited | End::Broken(_)) {
+            self.emission
+                .finish(&mut capture.collector, &mut capture.stream);
         }
         capture.stream.finish(|line| capture.collector.line(line));
         end
+    }
+
+    async fn respond(
+        &mut self,
+        message: PythonMessage,
+        capture: &mut Capture,
+        review: &mut CellReview<'_, '_>,
+        timer: &mut CellTimer,
+    ) -> std::io::Result<Option<End>> {
+        let room = if let PythonMessage::Call(Helper::Remaining { barrier, .. }) = message {
+            while self.emission.synchronized < barrier {
+                match time::timeout_at(timer.deadline, self.emission.read(&mut self.output)).await {
+                    Ok(read) => {
+                        if read? == 0 {
+                            return Ok(Some(End::Exited));
+                        }
+                        self.emission
+                            .capture(&mut capture.collector, &mut capture.stream);
+                    }
+                    Err(_) if timer.overdue(&self.child)? => return Ok(Some(End::TimedOut)),
+                    Err(_) => {}
+                }
+            }
+            capture
+                .collector
+                .reserve_page()
+                .saturating_sub(capture.stream.pending_bytes())
+        } else {
+            0
+        };
+        let live = capture.stream.progress();
+        let prepared = drive_helper(
+            pin!(prepare(
+                message,
+                &mut self.channel,
+                &mut capture.effects,
+                capture.cell,
+                review,
+                &live,
+                room,
+            )),
+            &self.child,
+            &mut self.output,
+            &mut self.emission,
+            &mut capture.collector,
+            &mut capture.stream,
+            timer,
+        )
+        .await?;
+        match prepared {
+            ControlFlow::Continue(None) => Ok(None),
+            ControlFlow::Break(end) => Ok(Some(end)),
+            ControlFlow::Continue(Some(work)) => self.run_work(work, capture, review, timer).await,
+        }
     }
 
     async fn run_work(
@@ -429,21 +533,20 @@ impl Running {
         work: Work,
         capture: &mut Capture,
         review: &mut CellReview<'_, '_>,
-        buffer: &mut [u8],
         timer: &mut CellTimer,
     ) -> std::io::Result<Option<End>> {
-        let saved_remaining = timer.pause(work.watchdog(&self.channel));
+        let saved_remaining = timer.pause(work.watchdog());
         let helper_live = capture.stream.progress();
         let result = drive_helper(
-            finish(
+            pin!(finish(
                 work,
                 &mut self.channel,
                 &mut capture.effects,
                 review,
                 &helper_live,
-            ),
+            )),
             &self.child,
-            (&mut self.output, buffer),
+            &mut self.output,
             &mut self.emission,
             &mut capture.collector,
             &mut capture.stream,
@@ -451,13 +554,10 @@ impl Running {
         )
         .await;
         timer.resume(saved_remaining);
-        result.map(|flow| match flow {
-            ControlFlow::Break(end) => Some(end),
-            ControlFlow::Continue(end) => end,
-        })
+        result.map(ControlFlow::break_value)
     }
 
-    pub(super) async fn settle(&mut self, capture: &mut Capture) -> End {
+    async fn settle(&mut self, capture: &mut Capture) -> End {
         if let Err(error) = self.child.interrupt() {
             return End::Broken(error);
         }
@@ -470,10 +570,9 @@ impl Running {
             ..
         } = capture;
         let settled = time::timeout(INTERRUPT_GRACE, async {
-            let mut buffer = vec![0; 64 * 1024];
             loop {
                 if self.channel.exchange.awaiting {
-                    self.channel.exchange.queue(&HostMessage::Error(CANCELLED));
+                    self.channel.exchange.queue(&HostMessage::Error(CANCELLED))?;
                 }
                 self.channel.send().await?;
                 self.emission.capture(collector, stream);
@@ -482,17 +581,12 @@ impl Running {
                     return Ok(End::Cancelled);
                 }
                 tokio::select! {
-                    read = self.output.read(&mut buffer), if !self.emission.ended => {
-                        let n = read?;
-                        if n == 0 { return Ok(End::Exited); }
-                        self.emission.output.extend_from_slice(&buffer[..n]);
+                    read = self.emission.read(&mut self.output), if !self.emission.ended => {
+                        if read? == 0 { return Ok(End::Exited); }
                     }
-                    read = self.channel.replies.read(MAX_FRAME_BYTES), if self.channel.exchange.done.is_none() => {
-                        match transition(read, &mut self.channel, effects).await? {
-                            Transition::End(end) => return Ok(end),
-                            Transition::Call(..) | Transition::Activity(..) => self.channel.exchange.queue(&HostMessage::Error(CANCELLED)),
-                            Transition::Continue => {}
-                        }
+                    message = self.channel.replies.peek(), if self.channel.exchange.done.is_none() => {
+                        let Some(message) = message? else { return Ok(End::Exited); };
+                        transition(message, &mut self.channel, effects).await?;
                     }
                 }
             }
@@ -506,31 +600,30 @@ impl Running {
 }
 
 async fn drive_helper<T>(
-    helper: impl Future<Output = std::io::Result<T>>,
+    mut helper: impl Future<Output = std::io::Result<T>> + Unpin,
     child: &crate::child::Owner,
-    (output, buffer): (&mut ChildStderr, &mut [u8]),
+    output: &mut ChildStderr,
     emission: &mut CellOutput,
     collector: &mut crate::tool::output::Collector,
     stream: &mut crate::tool::live::Stream,
     timer: &mut CellTimer,
 ) -> std::io::Result<ControlFlow<End, T>> {
-    tokio::pin!(helper);
     loop {
         tokio::select! {
+            biased;
             result = &mut helper => return result.map(ControlFlow::Continue),
-            read = output.read(buffer), if !emission.ended => {
+            () = time::sleep_until(timer.deadline) => {
+                if timer.overdue(child)? {
+                    return Ok(ControlFlow::Break(End::TimedOut));
+                }
+            }
+            read = emission.read(output), if !emission.ended => {
                 let n = read?;
                 if n == 0 {
                     return Ok(ControlFlow::Break(End::Exited));
                 }
-                emission.output.extend_from_slice(&buffer[..n]);
                 if let Some(end) = flush_output(child, emission, collector, stream, timer).await? {
                     return Ok(ControlFlow::Break(end));
-                }
-            }
-            () = time::sleep_until(timer.deadline) => {
-                if timer.overdue(child)? {
-                    return Ok(ControlFlow::Break(End::TimedOut));
                 }
             }
         }

@@ -136,8 +136,8 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
     }
     assert_eq!(parsed(&["models"]).unwrap(), Invocation::Models(None));
     assert_eq!(
-        parsed(&["models", "openai"]).unwrap(),
-        Invocation::Models(Some("openai".into()))
+        parsed(&["models", "fixture"]).unwrap(),
+        Invocation::Models(Some("fixture".into()))
     );
     assert_eq!(
         parsed(&["login", "chat:local", "--url", "http://h/v1", "--no-key"]).unwrap(),

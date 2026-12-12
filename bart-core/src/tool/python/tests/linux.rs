@@ -13,7 +13,7 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
             crate::tool::test_support::executable(),
             dir.path().join("saved"),
             1000,
-            Confinement::Jailed(Network::On, crate::tool::Escape::Withheld),
+            Confinement::Jailed(Network::On),
             Arc::default(),
         )
         .unwrap(),
@@ -65,11 +65,7 @@ async fn a_jail_without_network_reaches_no_host_service_and_no_web_search() {
         (Network::Off, "False False True"),
     ] {
         let dir = TempDir::new("python-jail-network");
-        let context = session(
-            dir.path(),
-            Confinement::Jailed(network, crate::tool::Escape::Withheld),
-            10_000,
-        );
+        let context = session(dir.path(), Confinement::Jailed(network), 10_000);
         context.route_web(Some(crate::tool::WebRoute {
             client: reqwest::Client::new(),
             store: crate::auth::Store::new(dir.path().join("auth.json")),
@@ -91,19 +87,40 @@ async fn a_jail_without_network_reaches_no_host_service_and_no_web_search() {
 
 #[tokio::test]
 #[ignore = "needs a systemd user session and bubblewrap"]
-async fn an_interpreter_offering_escape_has_sandbox_on_run_and_bg_run() {
+async fn a_warm_interpreter_updates_helpers_without_granting_old_aliases_permission() {
     let dir = TempDir::new("python-jail-escape");
-    let context = session(
-        dir.path(),
-        Confinement::Jailed(Network::On, crate::tool::Escape::Offered),
-        10_000,
-    );
+    let context = session(dir.path(), Confinement::Jailed(Network::On), 10_000);
+    let set = |mode| {
+        context
+            .preferences
+            .modify(|p| p.effective.permissions.approval.set_mode(mode).unwrap());
+    };
     text(
         &context,
-        "import inspect\n['sandbox' in inspect.signature(f).parameters for f in (run, bg_run)]",
+        "import inspect\nold_run = run\n'sandbox' in inspect.signature(run).parameters",
+        "False",
+    )
+    .await;
+    set(crate::approval::Mode::Manual);
+    text(
+        &context,
+        "alias = run\nok = old_run(['true'], check=True)\n['sandbox' in inspect.signature(f).parameters for f in (run, bg_run)]",
         "[True, True]",
     )
     .await;
+    set(crate::approval::Mode::None);
+    text(
+        &context,
+        "result = alias(['true'], check=True)\n['sandbox' in inspect.signature(f).parameters for f in (run, bg_run)]",
+        "[False, False]",
+    ).await;
+    let result = cell(
+        &context,
+        "alias(['touch', 'unapproved'], check=True, sandbox=False, reason='test')",
+    )
+    .await;
+    assert!(result.is_error(), "{}", result.text);
+    assert!(!dir.path().join("unapproved").exists());
 }
 
 #[tokio::test]
@@ -112,11 +129,7 @@ async fn command_cwd_does_not_move_the_jail_write_boundary() {
     let dir = TempDir::new("python-jail-cwd");
     fs::create_dir(dir.path().join(".git")).unwrap();
     fs::write(dir.path().join(".git/config"), "protected").unwrap();
-    let context = session(
-        dir.path(),
-        Confinement::Jailed(Network::On, crate::tool::Escape::Withheld),
-        4000,
-    );
+    let context = session(dir.path(), Confinement::Jailed(Network::On), 4000);
     let output = cell(&context, r#"
 base = pathlib.Path.cwd()
 program = 'from pathlib import Path; import os; assert os.getcwd() == "/etc"; Path(' + repr(str(base/'allowed')) + ').write_text("ok")'
@@ -143,7 +156,7 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     let dir = TempDir::new("python-jail-lifetime");
     let context = session_with_timeout(
         dir.path(),
-        Confinement::Jailed(Network::On, crate::tool::Escape::Withheld),
+        Confinement::Jailed(Network::On),
         10000,
         Duration::from_secs(1),
     );

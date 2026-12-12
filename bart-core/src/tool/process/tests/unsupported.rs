@@ -1,6 +1,6 @@
 use super::*;
 use crate::tool::{
-    Escape, Network,
+    Network,
     test_support::{TempDir, context},
 };
 
@@ -8,11 +8,7 @@ use crate::tool::{
 async fn a_jail_is_refused_without_starting_commands() {
     let project = TempDir::new("unsupported-jail");
     for network in [Network::On, Network::Off] {
-        let context = context(
-            project.path(),
-            Confinement::Jailed(network, Escape::Withheld),
-            1000,
-        );
+        let context = context(project.path(), Confinement::Jailed(network), 1000);
         assert!(confined("bash", &context).is_err());
         assert!(
             Process::spawn(

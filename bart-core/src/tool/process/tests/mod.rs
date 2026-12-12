@@ -85,10 +85,10 @@ async fn typed_results_bound_output_timeout_and_cancellation() {
         ),
         ("echo partial; sleep 30", Duration::from_millis(80), false),
     ] {
-        let collector = Collector::new(
+        let collector = CommandOutput::create(
             1000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -122,10 +122,10 @@ async fn typed_results_bound_output_timeout_and_cancellation() {
             );
         }
     }
-    let collector = Collector::new(
+    let collector = CommandOutput::create(
         1000,
         &context.artifacts,
-        crate::tool::output::Name::Process {
+        crate::tool::output::CommandName::Process {
             cell: context.artifacts.next_cell().unwrap(),
             call: 1,
         },
@@ -178,10 +178,10 @@ async fn adoption_keeps_descendants_and_the_same_output_file_until_killed() {
         let command = format!(
             "python3 -c \"{daemon}\" {redirect} & until [ -s pid ]; do sleep 0.01; done; echo before; exit {code}"
         );
-        let collector = Collector::new(
+        let collector = CommandOutput::create(
             10000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -226,10 +226,10 @@ async fn session_end_kills_adopted_jobs() {
     let dir = TempDir::new("session-adoption");
     let context = context(dir.path(), Confinement::Unrestricted, 10000);
     let command = "sleep 30 & echo $! > pid";
-    let collector = Collector::new(
+    let collector = CommandOutput::create(
         10000,
         &context.artifacts,
-        crate::tool::output::Name::Process {
+        crate::tool::output::CommandName::Process {
             cell: context.artifacts.next_cell().unwrap(),
             call: 1,
         },
@@ -262,10 +262,10 @@ async fn timeout_and_cancellation_kill_detached_and_double_forked_descendants() 
         let dir = TempDir::new("deadline-tree");
         let context = context(dir.path(), Confinement::Unrestricted, 10000);
         let command = r#"python3 -c "import os,time; p=os.fork(); os._exit(0) if p else None; os.setsid(); p=os.fork(); os._exit(0) if p else None; open('pid','w').write(str(os.getpid())); time.sleep(30)"; while :; do sleep 1; done"#;
-        let collector = Collector::new(
+        let collector = CommandOutput::create(
             10000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -307,10 +307,10 @@ async fn fast_shell_exit_preserves_output_status_and_reaps_the_supervisor() {
     let context = context(dir.path(), Confinement::Unrestricted, 10000);
     for n in 0..64 {
         let command = format!("printf 'output-{n}'; exit {}", n % 8);
-        let collector = Collector::new(
+        let collector = CommandOutput::create(
             10000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -341,10 +341,10 @@ async fn pending_exit_never_adopts_after_deadline_or_cancellation() {
         let dir = TempDir::new("adoption-race");
         let context = context(dir.path(), Confinement::Unrestricted, 10000);
         let command = "sleep 30 & echo $! > pid; exit 0";
-        let collector = Collector::new(
+        let collector = CommandOutput::create(
             10000,
             &context.artifacts,
-            crate::tool::output::Name::Process {
+            crate::tool::output::CommandName::Process {
                 cell: context.artifacts.next_cell().unwrap(),
                 call: 1,
             },
@@ -388,10 +388,10 @@ async fn adopted_partial_output_continues_once_in_the_same_file_and_job_output()
     let dir = TempDir::new("adoption-output");
     let context = context(dir.path(), Confinement::Unrestricted, 10000);
     let command = "(while [ ! -e continue ]; do sleep .01; done; printf 'after\\n'; while [ ! -e release ]; do sleep .01; done) & printf before; exit 4";
-    let collector = Collector::new(
+    let collector = CommandOutput::create(
         10000,
         &context.artifacts,
-        crate::tool::output::Name::Process {
+        crate::tool::output::CommandName::Process {
             cell: context.artifacts.next_cell().unwrap(),
             call: 1,
         },

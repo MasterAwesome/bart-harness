@@ -189,6 +189,7 @@ pub(super) fn glyph_room(spans: &[Span<'_>], width: usize) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Wrap {
     Prose,
+    Indented { first: usize, rest: usize },
     Plain,
     Table,
     Verbatim,
@@ -216,6 +217,7 @@ pub(super) fn wrap(
     let [mut width, continuation] = widths.map(|width| width.max(1));
     let (mut pad, indent) = match mode {
         Wrap::Prose => (0, prose_indent(original, continuation / 2)),
+        Wrap::Indented { first, rest } => (first, rest),
         _ => (0, 0),
     };
     let source = source(original);

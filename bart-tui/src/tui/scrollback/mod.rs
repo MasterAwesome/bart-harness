@@ -5,21 +5,22 @@ use super::{
     status::Status,
     transcript::{DetailSequence, Transcript},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
-use std::{collections::BTreeMap, num::NonZeroIsize, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroIsize, sync::Arc};
+use termina::event::{KeyCode, KeyEvent, Modifiers};
 
-#[derive(PartialEq, Eq)]
-struct IndexKey {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
     width: u16,
     reasoning: crate::preferences::ReasoningText,
     first: u64,
 }
 
-struct SearchIndex {
-    key: IndexKey,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    key: LayoutKey,
     next: u64,
-    revision: u64,
+    tail: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +46,8 @@ pub(super) struct Scrollback {
     pressed_detail: Option<DetailSequence>,
     hovered_row: Option<usize>,
     search: Search,
-    index: Option<SearchIndex>,
+    index: Option<Revision>,
+    viewport: Option<Revision>,
     seek: bool,
 }
 
@@ -85,7 +87,7 @@ impl Scrollback {
                 }
                 PromptKey::Unhandled => {
                     let reopen = (key.code == KeyCode::Char('f')
-                        && key.modifiers == KeyModifiers::CONTROL)
+                        && key.modifiers == Modifiers::CONTROL)
                         || (key.code == KeyCode::Char('/') && key.modifiers.is_empty());
                     if reopen {
                         self.clear_search();
@@ -99,10 +101,10 @@ impl Scrollback {
                         {
                             Some(1)
                         }
-                        (KeyCode::Char('N'), m) if m.difference(KeyModifiers::SHIFT).is_empty() => {
+                        (KeyCode::Char('N'), m) if m.difference(Modifiers::SHIFT).is_empty() => {
                             Some(-1)
                         }
-                        (KeyCode::Enter, m) if m == KeyModifiers::SHIFT => Some(-1),
+                        (KeyCode::Enter, m) if m == Modifiers::SHIFT => Some(-1),
                         (KeyCode::Up, m) if m.is_empty() => Some(-1),
                         _ => None,
                     } && self.search.step_by(delta)
@@ -115,7 +117,7 @@ impl Scrollback {
             self.clear_hover();
             return true;
         }
-        let open = key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL;
+        let open = key.code == KeyCode::Char('f') && key.modifiers == Modifiers::CONTROL;
         if open {
             self.clear_search();
             self.search.open();
@@ -131,27 +133,29 @@ impl Scrollback {
         self.search.paste(text)
     }
 
+    fn revision(&self, transcript: &Transcript) -> Revision {
+        Revision {
+            key: LayoutKey {
+                width: self.width,
+                reasoning: self.reasoning,
+                first: transcript.first(),
+            },
+            next: transcript.next(),
+            tail: transcript.revision(),
+        }
+    }
+
     pub(super) fn prepare_search(&mut self, transcript: &Transcript, status: &mut Status) {
         if !self.search.active() {
             return;
         }
-        let key = IndexKey {
-            width: self.width,
-            reasoning: self.reasoning,
-            first: self.first,
-        };
-        let revision = transcript.revision();
-        let reusable = self
-            .index
-            .as_ref()
-            .filter(|index| self.search.indexed() && index.key == key && index.next <= self.next);
-        if !reusable.is_some_and(|index| index.next == self.next && index.revision == revision) {
+        let current = self.revision(transcript);
+        let reusable = self.index.as_ref().filter(|index| {
+            self.search.indexed() && index.key == current.key && index.next <= current.next
+        });
+        if reusable != Some(&current) {
             self.index_search(transcript, reusable.map(|index| index.next));
-            self.index = Some(SearchIndex {
-                key,
-                next: self.next,
-                revision,
-            });
+            self.index = Some(current);
         }
         self.seek |= self.search.take_seek(status).is_some();
     }
@@ -326,6 +330,7 @@ impl Scrollback {
     }
     pub(super) fn evicted(&mut self, ids: &[u64]) {
         if !ids.is_empty() {
+            self.viewport = None;
             self.index = None;
             self.seek = false;
         }
@@ -414,18 +419,41 @@ impl Scrollback {
         (block, row)
     }
 
-    pub(super) fn view(&mut self, height: usize, transcript: &Transcript) -> Vec<Line<'_>> {
+    pub(super) fn view(
+        &mut self,
+        height: usize,
+        transcript: &Transcript,
+    ) -> Vec<Cow<'_, Line<'_>>> {
         let resized = self.height != height;
         if resized {
             self.hovered_row = None;
         }
         self.height = height;
         if height == 0 {
+            self.viewport = None;
             self.painted_origin = None;
             self.shown.clear();
             return Vec::new();
         }
-        let page = isize::try_from(height).expect("terminal height fits in isize");
+        let revision = self.revision(transcript);
+        if resized || self.pending.is_some() || self.seek || self.viewport != Some(revision) {
+            self.layout(height, transcript, resized);
+            self.viewport = Some(revision);
+            if self.first > 0
+                && let Some(first) = self.shown.first_mut()
+                && first.anchor == (self.first, 0, 0)
+            {
+                self.viewport = None;
+                if self.search.marks(first).is_empty() {
+                    *first = Row::chrome(first.anchor, Line::from("… older display rows omitted"));
+                }
+            }
+        }
+        self.paint()
+    }
+
+    fn layout(&mut self, height: usize, transcript: &Transcript, resized: bool) {
+        let page = isize::try_from(height).unwrap_or(isize::MAX);
         let seek = std::mem::take(&mut self.seek);
         let target = self
             .search
@@ -501,14 +529,9 @@ impl Scrollback {
             row = 0;
         }
         self.painted_origin = self.shown.first().map(|row| row.anchor);
-        if self.first > 0
-            && self.shown.first().is_some_and(|row| {
-                row.anchor == (self.first, 0, 0) && self.search.marks(row).is_empty()
-            })
-        {
-            const OMITTED: &str = "… older display rows omitted";
-            self.shown[0] = Row::chrome(self.shown[0].anchor, Line::from(OMITTED));
-        }
+    }
+
+    fn paint(&self) -> Vec<Cow<'_, Line<'_>>> {
         let selection = self.selected_range();
         let hovered = selection
             .is_none()
@@ -516,13 +539,12 @@ impl Scrollback {
             .flatten()
             .and_then(|row| self.shown.get(row))
             .and_then(Row::detail);
-        let mut lines: Vec<_> = self
-            .shown
+        self.shown
             .iter()
             .map(|row| {
                 let mut line = search::paint(row, selection, Some(&self.search));
                 if hovered.is_some() && row.detail() == hovered {
-                    for span in &mut line.spans {
+                    for span in &mut line.to_mut().spans {
                         if !span.content.trim().is_empty() {
                             span.style = span.style.add_modifier(Modifier::UNDERLINED);
                         }
@@ -530,15 +552,9 @@ impl Scrollback {
                 }
                 line
             })
-            .collect();
-        for line in &mut lines {
-            let pad = usize::from(self.width).saturating_sub(super::text::line_width(line));
-            if line.style.bg.is_some() && pad > 0 {
-                line.spans.push(" ".repeat(pad).into());
-            }
-        }
-        lines
+            .collect()
     }
+
     pub(super) fn scroll(&mut self, down: bool) {
         self.scroll_by(down, self.height.saturating_sub(1).max(1));
     }
@@ -556,7 +572,7 @@ impl Scrollback {
         {
             return;
         }
-        let rows = isize::try_from(rows).expect("terminal height fits in isize");
+        let rows = isize::try_from(rows).unwrap_or(isize::MAX);
         let delta = if down { rows } else { -rows };
         let (origin, previous) = self
             .pending
@@ -567,6 +583,7 @@ impl Scrollback {
             .map(|delta| PendingScroll { origin, delta });
     }
     pub(super) fn follow(&mut self) {
+        self.viewport = None;
         self.cancel_click();
         self.hovered_row = None;
         self.anchor = None;
@@ -699,12 +716,12 @@ mod tests {
     }
 
     fn find(scrollback: &mut Scrollback, query: &str) {
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('f'), Modifiers::CONTROL),));
         scrollback.search_paste(query).unwrap();
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE)));
     }
 
-    fn collect_marks(lines: &[Line<'_>]) -> String {
+    fn collect_marks(lines: &[Cow<'_, Line<'_>>]) -> String {
         use ratatui::style::Modifier;
         lines
             .iter()
@@ -837,9 +854,9 @@ mod tests {
         scrollback.follow();
         assert_eq!(paint(&mut scrollback, &mut transcript, &mut status), "");
         assert!(scrollback.search.step_hint().is_none());
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Char('n'), Modifiers::NONE)));
         assert!(scrollback.search.in_mode());
-        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(scrollback.search_key(KeyEvent::new(KeyCode::Escape, Modifiers::NONE)));
         assert!(!scrollback.search.in_mode());
     }
 

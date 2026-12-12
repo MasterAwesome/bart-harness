@@ -1,14 +1,74 @@
 use std::time::Duration;
 
-use super::{Error, Event, Reporter, routing::Routing};
+use super::{Error, Event, Reporter, Session, routing::Routing};
 use crate::{
     diagnostics::{Attempts, Log},
-    history::{Assistant, Content},
+    history::{Assistant, Content, Message},
     provider::{self, Delta, Request, Retry},
 };
 
 const MAX_RETRIES: u32 = 5;
-pub(super) const NAME: &str = "Name this session from the user's first prompt. Do not continue the work. Reply with only JSON like {\"name\": \"fix-diff-padding\"}: two or three lowercase words joined by hyphens.";
+const NAME: &str = "Name this session from the user's first prompt. Do not continue the work. Reply with only JSON like {\"name\": \"fix-diff-padding\"}: two or three lowercase words joined by hyphens.";
+
+impl Session {
+    pub fn suggest_name(&self) -> Option<impl Future<Output = Option<String>> + use<>> {
+        if self.journal.name().is_some() {
+            return None;
+        }
+        let first = self
+            .journal
+            .history()
+            .iter()
+            .find(|message| matches!(message, Message::User(_)))?;
+        let history = [first.clone(), Message::User(NAME.into())];
+        let routing = &self.routing;
+        let request = Request {
+            tools: provider::Tools::Disabled(&[]),
+            service_tier: None,
+            reasoning_effort: routing
+                .cached()
+                .filter(|model| model.supports_effort("low") == Some(true))
+                .map(|_| "low"),
+            summaries: false,
+            verbosity: None,
+            ..routing.request(provider::History::Slice(&history), &[], "", None)
+        };
+        let reply = routing.transport.background(
+            &routing.client,
+            &routing.store,
+            &request,
+            self.context.diagnostics.clone(),
+        );
+        let record = self
+            .journal
+            .recorder()
+            .map(crate::record::Recorder::weak_writer);
+        Some(async move {
+            #[derive(serde::Deserialize)]
+            struct Name {
+                name: String,
+            }
+            let assistant = reply.await.ok()?;
+            if assistant.refused || assistant.continues {
+                return None;
+            }
+            let text: String = assistant
+                .parts
+                .iter()
+                .filter_map(|part| match &part.content {
+                    Content::Text(text) => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            let title = serde_json::from_str::<Name>(&text).ok()?.name;
+            let base = title.trim().to_owned();
+            match record {
+                Some(record) => record.automatic_name(base).await,
+                None => Some(base),
+            }
+        })
+    }
+}
 
 pub(super) async fn respond(
     routing: &Routing,
@@ -48,15 +108,13 @@ pub(super) async fn respond(
             }
             Err(error) => error,
         };
-        let retry = error.retry();
-        let can_retry = match retry {
-            Retry::Reset(_) => routing.preferences().effective.wait_for_reset,
-            Retry::After(_) => true,
-            Retry::No => false,
+        let (hint, reset) = match error.retry() {
+            Retry::After(hint) => (hint, false),
+            Retry::Reset(delay) if routing.preferences().effective.wait_for_reset => {
+                (Some(delay), true)
+            }
+            Retry::No | Retry::Reset(_) => return Err(Error::Model(error)),
         };
-        if !can_retry {
-            return Err(Error::Model(error));
-        }
         if retries >= MAX_RETRIES {
             if !routing.transport.fall_back(request).await {
                 return Err(Error::Model(error));
@@ -66,30 +124,24 @@ pub(super) async fn respond(
                 attempts.renumber_next(2);
             }
         }
-        let delay = match retry {
-            Retry::Reset(delay) => {
-                on_event.event(Event::WaitingForReset {
-                    error: &error,
-                    delay,
-                });
-                delay
+        let delay = hint.unwrap_or_else(|| backoff(retries));
+        on_event.event(if reset {
+            Event::WaitingForReset {
+                error: &error,
+                delay,
             }
-            Retry::After(hint) => {
-                let delay = hint.unwrap_or_else(|| backoff(retries));
-                on_event.event(Event::Retrying {
-                    error: &error,
-                    delay,
-                    discarded: streamed,
-                });
-                delay
+        } else {
+            Event::Retrying {
+                error: &error,
+                delay,
+                discarded: streamed,
             }
-            Retry::No => unreachable!("checked above"),
-        };
+        });
         if let Some(attempts) = &attempts {
-            attempts.retry(delay, matches!(retry, Retry::Reset(_)));
+            attempts.retry(delay, reset);
         }
         on_event.flush().await;
-        if matches!(retry, Retry::Reset(_)) {
+        if reset {
             let until = std::time::SystemTime::now() + delay;
             while let Ok(remaining) = until.duration_since(std::time::SystemTime::now()) {
                 if remaining.is_zero() {
@@ -101,60 +153,6 @@ pub(super) async fn respond(
             tokio::time::sleep(delay).await;
         }
         retries += 1;
-    }
-}
-
-pub(super) async fn name(
-    routing: &Routing,
-    diagnostics: Option<&std::sync::Arc<Log>>,
-    mut request: Request<'_>,
-    on_event: &mut impl Reporter,
-) -> Result<String, String> {
-    request.service_tier = Default::default();
-    request.reasoning_effort = routing
-        .cached()
-        .filter(|model| model.supports_effort("low") == Some(true))
-        .map(|_| "low");
-    request.summaries = false;
-    request.verbosity = None;
-    let mut attempts = diagnostics.map(|log| Attempts::new(log, 1));
-    let assistant = routing
-        .transport
-        .isolated(
-            &routing.client,
-            &routing.store,
-            &request,
-            StatusReporter(on_event),
-            attempts.as_mut(),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    on_event.event(Event::Responded(assistant.usage));
-    if assistant.refused {
-        on_event.event(Event::Refused);
-        return Err("the model declined to name the session".into());
-    }
-    #[derive(serde::Deserialize)]
-    struct Name {
-        name: String,
-    }
-    let text = assistant_text(&assistant).collect::<String>();
-    serde_json::from_str::<Name>(text.trim())
-        .map(|reply| reply.name)
-        .map_err(|_| "the model did not reply with {\"name\": ...}".into())
-}
-
-struct StatusReporter<'a, R>(&'a mut R);
-
-impl<R: Reporter> provider::Observer for StatusReporter<'_, R> {
-    fn delta(&mut self, _: Delta<'_>) {}
-
-    fn observation(&mut self, observation: provider::Observation) {
-        self.0.event(Event::ProviderObservation(observation));
-    }
-
-    async fn flush(&mut self) {
-        self.0.flush().await;
     }
 }
 
@@ -180,16 +178,6 @@ impl<R: Reporter> provider::Observer for ResponseReporter<'_, R> {
     async fn flush(&mut self) {
         self.reporter.flush().await;
     }
-}
-
-fn assistant_text(assistant: &Assistant) -> impl Iterator<Item = &str> {
-    assistant
-        .parts
-        .iter()
-        .filter_map(|part| match &part.content {
-            Content::Text(text) => Some(&**text),
-            _ => None,
-        })
 }
 
 pub(super) fn backoff(retries: u32) -> Duration {

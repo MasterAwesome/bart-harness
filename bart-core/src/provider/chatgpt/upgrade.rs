@@ -33,8 +33,7 @@ pub(super) enum Upgrade {
     Refused {
         status: StatusCode,
         headers: HeaderMap,
-        body: Vec<u8>,
-        complete: bool,
+        body: Option<Vec<u8>>,
     },
 }
 
@@ -88,12 +87,11 @@ pub(super) async fn connect(url: &reqwest::Url, headers: &HeaderMap) -> Result<U
     let (status, headers, rest) = read_head(&mut io).await?;
     if status != StatusCode::SWITCHING_PROTOCOLS {
         let deadline = tokio::time::Instant::now() + super::super::ERROR_BODY_TIMEOUT;
-        let (body, complete) = read_body(&mut io, status, &headers, rest, deadline).await;
+        let body = read_body(&mut io, status, &headers, rest, deadline).await;
         return Ok(Upgrade::Refused {
             status,
             headers,
             body,
-            complete,
         });
     }
     let tokens = |name: &str| {
@@ -194,12 +192,12 @@ async fn read_body(
     headers: &HeaderMap,
     mut body: Vec<u8>,
     deadline: tokio::time::Instant,
-) -> (Vec<u8>, bool) {
+) -> Option<Vec<u8>> {
     if status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
     {
-        return (Vec::new(), true);
+        return Some(Vec::new());
     }
     let chunked = headers
         .get(reqwest::header::TRANSFER_ENCODING)
@@ -208,43 +206,35 @@ async fn read_body(
     let content_length = headers
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok()?.trim().parse::<usize>().ok());
-    let limit = content_length.map_or(MAX_HEAD_BYTES, |length| length.min(MAX_HEAD_BYTES));
+    if !chunked && content_length.is_some_and(|length| length > MAX_HEAD_BYTES) {
+        return None;
+    }
     let mut chunk = [0u8; 4096];
-    let mut eof = false;
     loop {
-        let complete = if chunked {
-            dechunk(&body).is_some()
-        } else if let Some(length) = content_length {
-            length <= MAX_HEAD_BYTES && body.len() >= length
-        } else {
-            false
-        };
-        if complete || body.len() >= MAX_HEAD_BYTES {
-            break;
-        }
-        match tokio::time::timeout_at(deadline, io.read(&mut chunk)).await {
-            Ok(Ok(0)) => {
-                eof = true;
-                break;
+        if chunked {
+            if let Some(decoded) = dechunk(&body) {
+                return Some(decoded);
             }
-            Ok(Err(_)) | Err(_) => break,
-            Ok(Ok(read)) => body.extend_from_slice(&chunk[..read]),
+        } else if let Some(length) = content_length
+            && body.len() >= length
+        {
+            body.truncate(length);
+            return Some(body);
         }
+        let room = MAX_HEAD_BYTES.checked_sub(body.len())?;
+        if room == 0 {
+            return None;
+        }
+        let limit = room.min(chunk.len());
+        let read = tokio::time::timeout_at(deadline, io.read(&mut chunk[..limit]))
+            .await
+            .ok()?
+            .ok()?;
+        if read == 0 {
+            return (!chunked && content_length.is_none()).then_some(body);
+        }
+        body.extend_from_slice(&chunk[..read]);
     }
-    if chunked {
-        return match dechunk(&body) {
-            Some(decoded) => (decoded, true),
-            None => (Vec::new(), false),
-        };
-    }
-    if let Some(length) = content_length {
-        let complete = length <= MAX_HEAD_BYTES && body.len() >= length;
-        body.truncate(limit);
-        return (body, complete);
-    }
-    let complete = eof && body.len() < MAX_HEAD_BYTES;
-    body.truncate(limit);
-    (body, complete)
 }
 
 fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {

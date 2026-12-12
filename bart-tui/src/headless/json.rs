@@ -7,7 +7,6 @@ use crate::{
     history::NotificationKind,
     provider::Delta,
     signals::Terminations,
-    tool::Status,
 };
 
 #[derive(serde::Deserialize)]
@@ -30,7 +29,7 @@ enum Part {
     File { path: std::path::PathBuf },
 }
 
-fn user(text: String, parts: Vec<Part>) -> Result<agent::Input, String> {
+fn submit(inbox: &agent::Inbox, text: String, parts: Vec<Part>) -> Result<(), String> {
     let mut input = agent::Input::from(text);
     for part in parts {
         match part {
@@ -41,7 +40,7 @@ fn user(text: String, parts: Vec<Part>) -> Result<agent::Input, String> {
     if input.text.trim().is_empty() {
         return Err("a user message requires text or an attachment".into());
     }
-    Ok(input)
+    inbox.push(input).map(drop).map_err(|error| error.reason)
 }
 
 type Lines = Option<mpsc::Receiver<Result<String, String>>>;
@@ -72,23 +71,22 @@ impl Writer {
             Event::ToolStarted { call, .. } => {
                 self.message.clear();
                 self.response_start = 0;
-                let code = serde_json::from_str::<Value>(call.arguments.wire())
-                    .ok()
-                    .and_then(|arguments| arguments.get("code").cloned());
+                let code = call.arguments.get("code");
                 self.output
                     .emit(json!({"id": call.id, "code": code}), "tool_started");
             }
             Event::ToolFinished {
                 call,
-                output,
+                result,
+                text,
                 elapsed,
             } => self.output.emit(
                 json!({
                     "id": call.id,
-                    "cell": output.cell,
-                    "ok": output.status == Status::Succeeded,
-                    "output": output.text,
-                    "jobs_started": output.jobs,
+                    "cell": result.cell,
+                    "ok": !result.is_error,
+                    "output": text,
+                    "jobs_started": result.jobs,
                     "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 }),
                 "tool_finished",
@@ -158,10 +156,10 @@ impl Writer {
     }
 }
 
-enum Work {
-    Turn(agent::Input),
-    Wake,
-    Compact,
+enum Work<'a> {
+    Turn(agent::Turn<'a>),
+    Wake(&'a mut Session),
+    Compact(&'a mut Session),
 }
 
 enum Ended {
@@ -196,30 +194,29 @@ pub(super) async fn session(
     let inbox = session.inbox();
     let mut lines: Lines = Some(stdin_lines()?);
     while lines.is_some() {
-        let work = if let Some(input) = inbox.pop() {
+        let work = if let Some(input) = session.next_turn() {
             Work::Turn(input)
         } else {
             tokio::select! {
                 line = next(&mut lines) => match line? {
-                    Some(Request::User { text, parts }) => match user(text, parts) {
-                        Ok(input) => Work::Turn(input),
-                        Err(error) => {
+                    Some(Request::User { text, parts }) => {
+                        if let Err(error) = submit(&inbox, text, parts) {
                             output.emit(json!({"request": "user", "error": error}), "request_rejected");
-                            continue;
                         }
-                    },
-                    Some(Request::Compact) => Work::Compact,
+                        continue;
+                    }
+                    Some(Request::Compact) => Work::Compact(session),
                     Some(Request::Interrupt) | None => continue,
                 },
-                () = session.jobs_ready(), if session.has_jobs() => Work::Wake,
+                () = session.jobs_ready() => Work::Wake(session),
                 _ = terminations.requested() => return Ok(()),
                 error = output.failed() => return Err(error),
             }
         };
         let cause = match work {
             Work::Turn(_) => "user",
-            Work::Wake => "job",
-            Work::Compact => "compact",
+            Work::Wake(_) => "job",
+            Work::Compact(_) => "compact",
         };
         output.emit(json!({"cause": cause}), "turn_started");
         writer.message.clear();
@@ -228,9 +225,9 @@ pub(super) async fn session(
             let report = |event: Event<'_>| writer.event(event);
             let turn = async {
                 match work {
-                    Work::Turn(input) => session.turn(input, report).await,
-                    Work::Wake => session.wake(report).await,
-                    Work::Compact => session.compact(report).await,
+                    Work::Turn(turn) => turn.run(report).await,
+                    Work::Wake(session) => session.wake(report).await,
+                    Work::Compact(session) => session.compact(report).await,
                 }
             };
             tokio::pin!(turn);
@@ -239,10 +236,7 @@ pub(super) async fn session(
                     result = &mut turn => break Ended::Done(result),
                     line = next(&mut lines), if lines.is_some() => match line {
                         Ok(Some(Request::User { text, parts })) => {
-                            let result = user(text, parts).and_then(|input| {
-                                inbox.push(input).map_err(|_| agent::INPUT_FULL.to_owned())
-                            });
-                            if let Err(error) = result {
+                            if let Err(error) = submit(&inbox, text, parts) {
                                 output.emit(json!({"request": "user", "error": error}), "request_rejected");
                             }
                         }
@@ -260,6 +254,9 @@ pub(super) async fn session(
             }
         };
         if matches!(ended, Ended::Interrupted) {
+            session
+                .interrupt(|event: Event<'_>| writer.event(event))
+                .await;
             for _ in inbox.take() {
                 output.emit(
                     json!({"request": "user", "error": "interrupted"}),

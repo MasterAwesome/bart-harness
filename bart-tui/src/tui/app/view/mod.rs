@@ -1,7 +1,6 @@
 use crate::tui::palette::{Ink, Surface as PaletteSurface};
 use crate::tui::palette::{gradient_spans, hint_spans};
-use crate::tui::text::clip_end;
-use crate::tui::text::{Item, fit, width as text_width};
+use crate::tui::text::{Clean, Item, clip_end, fit, width as text_width};
 
 use ratatui::{
     Frame, Terminal,
@@ -138,18 +137,20 @@ impl App {
         let mut spinner_visible = false;
         self.paint.logo = Rect::default();
         let completed = screen.draw(|frame| {
-            if let Some(Surface::Viewer(viewer, _)) = &self.surface {
+            if let Some(Surface::Viewer { viewer, .. }) = &self.surface {
                 viewer.draw(frame, &self.status, self.animation().tick);
             } else {
                 reviewable = self.draw_frame(frame, running_jobs);
             }
-            spinner_visible = !matches!(self.surface, Some(Surface::Picker(_)))
+            let spinner = SPIN[self.animation().tick % SPIN.len()];
+            spinner_visible = self.live_visible()
                 && (self.turn.is_some() || running_jobs > 0)
                 && frame
                     .buffer_mut()
                     .content
                     .iter()
-                    .any(|cell| SPIN.contains(&cell.symbol()));
+                    .rev()
+                    .any(|cell| cell.symbol() == spinner);
             crate::tui::links::paint(frame.buffer_mut());
         })?;
         let stamp = FrameStamp {
@@ -230,7 +231,16 @@ impl App {
             && answer.answer.pending()
         {
             let area = frame.area();
-            let feedback = feedback.map(|(text, color)| (text.to_owned(), color));
+            let feedback = answer
+                .command
+                .as_ref()
+                .map(|command| {
+                    (
+                        format!("{command}  ·  Enter settings  ·  Esc back"),
+                        t.color(Ink::Accent),
+                    )
+                })
+                .or_else(|| feedback.map(|(text, color)| (text.to_owned(), color)));
             let layout = answer.confirm.layout(area, feedback.is_some());
             if let Some(panel) = layout.panel {
                 self.draw_live(
@@ -284,10 +294,11 @@ impl App {
         let spacer = u16::from(decorated);
         let available =
             height.saturating_sub(draft_rows + borders + spacer + status_rows + hint_rows);
-        let pending_rows =
-            u16::try_from((self.drafts.steers.len() + self.drafts.queued.len()).min(3))
-                .expect("at most three rows")
-                .min(available.saturating_sub(transcript_rows));
+        let count = self.drafts.steers.len() + self.drafts.queued.len();
+        let pending_rows = u16::try_from(count)
+            .unwrap_or(u16::MAX)
+            .min(3)
+            .min(available.saturating_sub(transcript_rows));
         let mut y = frame.area().y + top_rows;
         let [live, _, pending, composer, status, hints] = [
             available - pending_rows,
@@ -338,7 +349,6 @@ impl App {
             composer_mode,
         );
 
-        let count = self.drafts.steers.len() + self.drafts.queued.len();
         let pending = if pending_rows == 0 { count } else { 0 };
         if let Some(note) = find_mode.then(|| self.status_hint(status.width)).flatten() {
             frame.render_widget(Paragraph::new(note), status);
@@ -385,7 +395,6 @@ impl App {
     }
 
     fn logo(&self) -> Line<'static> {
-        let t = theme();
         let interval = if self.turn.is_some() {
             std::time::Duration::from_millis(200)
         } else {
@@ -393,33 +402,23 @@ impl App {
         };
         let phase =
             (self.animation().started.elapsed().as_millis() / interval.as_millis()) as usize;
-        let (logo_from, logo_to) = (t.prism(phase), t.prism(phase + 9));
-        let mut left = vec![Span::raw(" ")];
-        left.extend(gradient_spans(
-            "▚▞",
-            logo_from,
-            logo_to,
-            Style::new().bold(),
-        ));
-        left.push(Span::raw(" "));
-        left.extend(gradient_spans(
-            "bart",
-            logo_from,
-            logo_to,
-            Style::new().bold(),
-        ));
-
-        Line::from(left)
+        theme().wordmark("▚▞", "bart", phase)
     }
 
     pub(in crate::tui) fn glide_logo(
         &self,
         screen: &mut crate::tui::Screen,
     ) -> std::io::Result<()> {
-        use crossterm::{cursor, execute, queue, terminal};
+        use ratatui::crossterm::{cursor, execute, queue, terminal};
         let area = self.paint.logo;
         let mut patch = ratatui::buffer::Buffer::empty(area);
         patch.set_line(area.x, area.y, &self.logo(), area.width);
+        let next_frame = screen.current_buffer_mut();
+        for pos in area.positions() {
+            if patch[pos].symbol() != " " {
+                next_frame[pos].set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+            }
+        }
         let backend = screen.backend_mut();
         queue!(
             backend,
@@ -481,13 +480,6 @@ impl App {
         frame.render_widget(Paragraph::new(left), bar);
         if t.is_truecolor() && logo_area.width > 1 {
             self.paint.logo = logo_area;
-            // Idle ticks write these glyphs directly. Refresh them on the next full draw.
-            for pos in logo_area.positions() {
-                let cell = &mut frame.buffer_mut()[pos];
-                if cell.symbol() != " " {
-                    cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
-                }
-            }
         }
 
         let right_start = (left_w + 1).min(bar.width);
@@ -564,7 +556,7 @@ impl App {
         let lines = art
             .iter()
             .map(|row| {
-                Line::from(gradient_spans(
+                Line::from_iter(gradient_spans(
                     row,
                     t.color(Ink::Brand),
                     t.color(Ink::BrandAlt),
@@ -650,6 +642,10 @@ impl App {
             turn.progress.status(turn.started.elapsed())
         } else if running_jobs > 0 {
             "wait".into()
+        } else if self.work.on_open.is_some() {
+            "queued".into()
+        } else if self.opening() {
+            "opening".into()
         } else {
             "ready".into()
         };
@@ -823,18 +819,24 @@ impl App {
             .drafts
             .steers
             .iter()
-            .map(|pending| (" ↳ steer ", t.color(Ink::BrandAlt), &pending.display))
+            .map(|pending| (" ↳ steer ", t.color(Ink::BrandAlt), &pending.input.text))
             .chain(
                 self.drafts
                     .queued
                     .iter()
-                    .map(|pending| (" ⋯ queue ", t.color(Ink::Accent), &pending.display)),
+                    .map(|pending| (" ⋯ queue ", t.color(Ink::Accent), &pending.input.text)),
             )
             .take(shown)
             .map(|(badge, color, text)| {
                 let badge_w = text_width(badge);
-                let prefix: String = text.chars().take(usize::from(width)).collect();
-                let more = prefix.len() < text.len();
+                let end = text
+                    .char_indices()
+                    .nth(usize::from(width))
+                    .map_or(text.len(), |(at, _)| at);
+                let mut preview = Clean::new(&text[..end]).replace('\n', " ⏎ ");
+                if end < text.len() {
+                    preview.push(' ');
+                }
                 Line::from(vec![
                     Span::styled(
                         badge,
@@ -845,14 +847,7 @@ impl App {
                     ),
                     Span::raw(" "),
                     Span::styled(
-                        clip_end(
-                            &format!(
-                                "{}{}",
-                                prefix.replace('\n', " ⏎ "),
-                                if more { " " } else { "" }
-                            ),
-                            usize::from(width).saturating_sub(badge_w + 1),
-                        ),
+                        clip_end(&preview, usize::from(width).saturating_sub(badge_w + 1)),
                         t.style(Ink::Primary),
                     ),
                 ])
@@ -1001,7 +996,7 @@ impl App {
                     .map(|found| {
                         let style = crate::tui::links::style(
                             t.style(Ink::Primary),
-                            crate::tui::links::file(&self.shared.opener.cwd.join(&found.path)),
+                            crate::tui::links::file(&self.shared.cwd.join(&found.path)),
                         );
                         found
                             .display
@@ -1105,17 +1100,14 @@ impl App {
             .cost
             .filter(|cost| cost.usd().is_finite() && cost.usd() >= 0.0)
             .map(|cost| Span::styled(format_cost(cost), t.style(Ink::Literal)));
-        let confinement_label = self.info.confinement.label();
-        let confinement_style = if confinement_label.starts_with("sandbox on") {
-            t.style(Ink::Success).bold()
-        } else {
-            t.style(Ink::Primary).bold()
-        };
-        [
-            Some(Span::styled(confinement_label, confinement_style)),
-            context,
-            cost,
-        ]
+        let confinement = self.info.confinement.map(|mode| {
+            let ink = match mode {
+                crate::tool::Confinement::Jailed(_) => Ink::Success,
+                crate::tool::Confinement::Unrestricted => Ink::Primary,
+            };
+            Span::styled(mode.label(), t.style(ink).bold())
+        });
+        [confinement, context, cost]
     }
 
     fn usage_details(&self) -> impl Iterator<Item = Span<'static>> + '_ {

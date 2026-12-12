@@ -6,22 +6,23 @@ use std::{
 
 use std::fmt::Write as _;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
 };
 
 use super::{Custom, Provider};
 
 #[cfg(test)]
 pub(crate) fn completed(model: &str, output: &[Value]) -> Value {
-    serde_json::json!({"type":"response.completed", "sequence_number":10, "response":{
+    json!({"type":"response.completed", "sequence_number":10, "response":{
         "id":"resp_fixture", "object":"response", "created_at":1, "model":model,
         "status":"completed", "error":null, "incomplete_details":null, "output":output,
     }})
 }
 
+#[must_use]
 pub struct Reply {
     pub status: u16,
     pub authorization: Option<&'static str>,
@@ -32,29 +33,54 @@ pub struct Reply {
 
 impl Reply {
     pub fn text(text: &str) -> Self {
-        Self::now(vec![
-            serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": text } }] }),
-            serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }),
-        ])
+        Self::chat(json!({"content": text}), "stop")
+    }
+
+    pub fn refusal(reason: &str) -> Self {
+        Self::chat(json!({"refusal": reason}), "stop")
     }
 
     pub fn python(id: &str, arguments: &Value) -> Self {
-        Self::now(vec![
-            serde_json::json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [{
-                    "index": 0, "id": id, "type": "function",
-                    "function": { "name": "python", "arguments": arguments.to_string() },
-                }] } }] }),
-            serde_json::json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }] }),
-        ])
+        Self::python_calls([(id, arguments)])
     }
 
-    #[cfg(test)]
-    pub(crate) fn cut_off(text: &str) -> Self {
-        let mut reply = Self::now(vec![
-            serde_json::json!({ "choices": [{ "index": 0, "delta": { "content": text } }] }),
-        ]);
-        reply.ends = false;
-        reply
+    pub fn python_calls<'a>(
+        calls: impl IntoIterator<Item = (&'a str, impl std::fmt::Display)>,
+    ) -> Self {
+        let tool_calls: Vec<_> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, arguments))| {
+                json!({
+                    "index": index, "id": id, "type": "function",
+                    "function": { "name": "python", "arguments": arguments.to_string() },
+                })
+            })
+            .collect();
+        Self::chat(json!({"tool_calls": tool_calls}), "tool_calls")
+    }
+
+    pub fn error(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            ..Self::now(vec![json!({"error": {"message": message}})])
+        }
+    }
+
+    pub fn cut_off(text: &str) -> Self {
+        Self {
+            ends: false,
+            ..Self::now(vec![
+                json!({"choices": [{"index": 0, "delta": {"content": text}}]}),
+            ])
+        }
+    }
+
+    fn chat(delta: Value, finish: &str) -> Self {
+        Self::now(vec![
+            json!({"choices": [{"index": 0, "delta": delta}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}),
+        ])
     }
 
     fn now(chunks: Vec<Value>) -> Self {
@@ -66,9 +92,7 @@ impl Reply {
             ends: true,
         }
     }
-}
 
-impl Reply {
     fn body(self, status: u16) -> String {
         if status != 200 {
             return self
@@ -103,7 +127,7 @@ where
     let (provider, requests, _, _) = serve_catalog_with(
         config_dir,
         replies,
-        serde_json::json!({"data": [
+        json!({"data": [
             {"id": "m", "input_modalities": ["text", "image"], "context_window": 1_000_000, "max_tokens": 32_000},
             {"id": "fixture", "input_modalities": ["text", "image"]}
         ]}),
@@ -145,6 +169,27 @@ pub(crate) async fn serve_catalog(
     serve_catalog_with(config_dir, replies, catalog, |_| std::future::ready(())).await
 }
 
+async fn read_request(socket: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut reader = BufReader::new(socket);
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        if reader.read_until(b'\n', &mut bytes).await.ok()? == 0 {
+            return None;
+        }
+    }
+    let head = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .unwrap_or("0")
+        .trim()
+        .parse()
+        .ok()?;
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.ok()?;
+    Some((head, body))
+}
+
 async fn serve_catalog_with<F, Fut>(
     config_dir: &Path,
     replies: Vec<Reply>,
@@ -169,57 +214,38 @@ where
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
     tokio::spawn(async move {
-        let mut replies = std::collections::VecDeque::from(replies);
-        let mut post_index = 0usize;
-        while !replies.is_empty() {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let mut request = Vec::new();
-            let mut buffer = vec![0; 65536];
-            let body_start = loop {
-                let read = socket.read(&mut buffer).await.unwrap();
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&request[..body_start]).to_lowercase();
-            heads_seen.lock().unwrap().push(head.clone());
-            if head.contains("upgrade: websocket") {
-                let _ = socket
+        for (post_index, reply) in replies.into_iter().enumerate() {
+            let (mut socket, head, body) = loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some((head, body)) = read_request(&mut socket).await else {
+                    continue;
+                };
+                heads_seen.lock().unwrap().push(head.clone());
+                if head.contains("upgrade: websocket") {
+                    let _ = socket
                     .write_all(b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                     .await;
-                continue;
-            }
-            if head.starts_with("get ") {
-                on_request(None).await;
-                let body = catalog.to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                continue;
-            }
-            let reply = replies.pop_front().unwrap();
-            let length: usize = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |value| value.trim().parse().unwrap());
-            while request.len() < body_start + length {
-                let read = socket.read(&mut buffer).await.unwrap();
-                request.extend_from_slice(&buffer[..read]);
-            }
-            raw_seen
-                .lock()
-                .unwrap()
-                .push(request[body_start..].to_vec());
+                    continue;
+                }
+                if head.starts_with("get ") {
+                    on_request(None).await;
+                    let body = catalog.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    continue;
+                }
+                break (socket, head, body);
+            };
             seen.lock()
                 .unwrap()
-                .push(serde_json::from_slice(&request[body_start..]).unwrap());
+                .push(serde_json::from_slice(&body).unwrap());
+            raw_seen.lock().unwrap().push(body);
             on_request(Some(post_index)).await;
-            post_index += 1;
             tokio::time::sleep(reply.delay).await;
             let status = if reply.authorization.is_some_and(|value| {
                 !head

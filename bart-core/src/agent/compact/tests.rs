@@ -64,7 +64,7 @@ fn step(id: &str, code: &str, reasoning: Option<u64>, prose: Option<&str>) -> Me
 }
 
 fn result(id: &str, cell: Option<u64>, text: &str, saved: Completeness, chars: usize) -> Message {
-    Message::ToolResult(ToolResult {
+    Message::from(ToolResult {
         activities: Default::default(),
         diffs: Vec::new(),
         notes: String::new(),
@@ -367,6 +367,9 @@ async fn recovery_insertions_charge_content_and_never_revalidate_stale_usage() {
                 .iter()
                 .map(estimate)
                 .sum::<u64>();
+            if journal.calls_pending() {
+                journal.dispatch().unwrap();
+            }
             journal.recover(&output).await;
             journal.settle_recording().await;
             assert!(journal.recording_warning().is_none());
@@ -429,6 +432,7 @@ async fn recovery_insertions_charge_content_and_never_revalidate_stale_usage() {
             journal
                 .append(vec![response("latest-orphan", 90_000, true)])
                 .await;
+            journal.dispatch().unwrap();
             journal.recover(&output).await;
             journal.settle_recording().await;
             assert!(journal.recording_warning().is_none());

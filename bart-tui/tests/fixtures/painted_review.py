@@ -24,19 +24,44 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
     cwd.mkdir()
     config.mkdir(parents=True)
     marker = cwd / "approved"
+    request_cell = threading.Event()
+    naming = threading.Event()
+    release_name = threading.Event()
+    requests = []
+    cells = [
+        'n = 40; write("approved", str(n))',
+        'n += 1; write("step", str(n))',
+        'write("final", str(n + 1))',
+    ]
+
+    def approval():
+        settings = json.loads((config / 'settings.json').read_text())
+        return settings.get('permissions', {}).get('approval', {}).get('mode')
 
     class Server(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
-            messages = json.loads(self.rfile.read(int(self.headers["Content-Length"])))['messages']
-            if any(m.get('role') == 'tool' for m in messages):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            messages = request['messages']
+            prompts = [m['content'] for m in messages if m.get('role') == 'user']
+            if request.get('tools'):
+                requests.append(prompts)
+            step = sum(m.get('role') == 'tool' for m in messages)
+            if not request.get('tools'):
+                assert prompts[0] == 'run the tool' and not step
+                naming.set()
+                assert release_name.wait(15)
+                delta, reason = {'content': '{"name":"tool-run"}'}, 'stop'
+            elif prompts[-1] == 'continue':
+                delta, reason = {'content': 'FOLLOW_UP_FINISHED'}, 'stop'
+            elif step >= len(cells):
                 delta, reason = {'content': 'APPROVAL_FINISHED'}, 'stop'
             else:
-                code = 'from pathlib import Path; Path("approved").touch()'
-                delta = {'tool_calls': [{'index': 0, 'id': 'paint', 'type': 'function',
-                         'function': {'name': 'python', 'arguments': json.dumps({'code': code})}}]}
+                assert request_cell.wait(15)
+                delta = {'tool_calls': [{'index': 0, 'id': f'cell-{step}', 'type': 'function',
+                         'function': {'name': 'python', 'arguments': json.dumps({'code': cells[step]})}}]}
                 reason = 'tool_calls'
             body = ''.join('data: ' + json.dumps({'choices': [{'index': 0, 'delta': d, **extra}]}) + '\n\n'
                            for d, extra in [(delta, {}), ({}, {'finish_reason': reason})]) + 'data: [DONE]\n\n'
@@ -65,9 +90,10 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(cwd)
+        os.environ.pop('NO_COLOR', None)
         os.environ.update(HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
-                          XDG_STATE_HOME=str(root / 'state'), TERM='xterm-256color')
-        os.execv(binary, [str(binary), '--provider', 'fixture', '--model', 'fixture', '--approval', 'manual', '--session', old.name])
+                          XDG_STATE_HOME=str(root / 'state'), TERM='xterm-256color', COLORTERM='truecolor')
+        os.execv(binary, [str(binary), '--provider', 'fixture', '--model', 'fixture', '--approval', 'none', '--session', old.name])
     threading.Thread(target=server.serve_forever, daemon=True).start()
     output = b''
 
@@ -79,8 +105,6 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
             except OSError as error:
                 raise AssertionError(output.decode(errors='replace')) from error
             output += part
-            if b'\x1b[6n' in part:
-                os.write(master, b'\x1b[1;1R')
 
     def until(predicate, label):
         deadline = time.monotonic() + 15
@@ -94,7 +118,9 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         until(lambda: re.sub(rb'\s', b'', text.encode()) in re.sub(rb'\s|\x1b\[[0-?]*[ -/]*[@-~]', b'', output), text)
 
     def key(text):
-        os.write(master, text.encode())
+        data = memoryview(text.encode())
+        while data:
+            data = data[os.write(master, data):]
 
     def command(text):
         key(text + '\r')
@@ -147,6 +173,7 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         shown('DELETE_TARGET')
         key('DELETE_TARGET\r')
         shown('permanently deleted')
+        output = b''
         key('\x1b[I')
         shown('Enter delete')
         resize_with_queued_action(80, 29)
@@ -154,28 +181,79 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         assert victim.exists(), 'stale delete acted'
         key('\r')
         until(lambda: not victim.exists(), 'delete after repaint')
-        key('\x1b[D')  # leave the filtered list, which still contains the current session
+        key('\x1b[D')
         shown('ready')
         output = b''
-        command('run the tool')
+        key('run ')
+        key('\x1b[200~' + 'x' * (2 * 1024 * 1024 + 1) + '\x1b[201~')
+        shown('paste refused')
+        key('\x1b]11;rgb:11/')
+        key('11/11\x1b\\')
+        key('\x1b]10;rgb:ab/c')
+        command('the tool')
+        command('/settings')
+        shown('Diffs')
+        until(lambda: b'38;2;' in output, 'truecolor reply')
+        key('\x1b[C')
+        until(lambda: approval() == 'manual', 'enable approvals during a request')
+        output = b''
+        key('\x1b')
+        shown('❯')
+        key('/sett')
+        shown('/sett')
+        request_cell.set()
         shown('approval required')
+        key('ings\r')
+        shown('Diffs')
+        assert not marker.exists()
+        output = b''
+        key('\x1b')
+        shown('approval required')
+        output = b''
         key('\x1b[I')
         shown('a approve')
         resize_with_queued_action(90, 28, 'a')
         shown('a approve')
         assert not marker.exists(), 'stale approval acted'
+        output = b''
         key('a')
         until(marker.exists, 'approval after repaint')
-        assert 'run the tool' in (fresh / 'session.jsonl').read_text()
-        print('Confirm and approval: stale resize action blocked; repainted action accepted')
+        shown('step')
+        assert not (cwd / 'step').exists()
+        output = b''
+        command('\x1b[200~/settings\x1b[201~')
+        shown('Diffs')
+        key('\x1b[D')
+        until(lambda: (cwd / 'final').exists(), 'release pending and subsequent cells')
+        assert approval() == 'none'
+        assert (cwd / 'step').read_text() == '41\n'
+        assert (cwd / 'final').read_text() == '42\n'
+        output = b''
+        key('\x1b')
+        shown('APPROVAL_FINISHED')
+        shown('ready')
+        until(naming.is_set, 'title request')
+        output = b''
+        command('continue')
+        shown('FOLLOW_UP_FINISHED')
+        release_name.set()
+        until(lambda: 'tool-run' in (fresh / 'session.jsonl').read_text(), 'automatic title')
+        command('/rename fixture title')
+        until(lambda: 'fixture title' in (fresh / 'session.jsonl').read_text(), 'saved title')
+        assert requests == [['run the tool']] * (len(cells) + 1) + [['run the tool', 'continue']], requests
+        output = b''
+        key('界\x1b[200~unfinished paste')
+        shown('界')
     finally:
+        release_name.set()
+        request_cell.set()
         os.kill(pid, signal.SIGCONT)
         os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + 15
-        while not os.waitpid(pid, os.WNOHANG)[0]:
+        while not (status := os.waitpid(pid, os.WNOHANG))[0]:
             if time.monotonic() > deadline:
                 os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                status = os.waitpid(pid, 0)
                 break
             if select.select([master], [], [], .02)[0]:
                 try:
@@ -185,3 +263,5 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         os.close(master)
         server.shutdown()
         server.server_close()
+
+    assert os.waitstatus_to_exitcode(status[1]) == 143, 'partial paste blocked shutdown'

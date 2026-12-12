@@ -259,10 +259,6 @@ async fn catalog(
         return chatgpt::catalog::list(client, endpoint, credential).await;
     }
     let mut url = endpoint.url("/models");
-    if super::at(endpoint.url, "openrouter.ai", "/api/v1") {
-        url.query_pairs_mut()
-            .append_pair("output_modalities", "text,image,audio,video,speech");
-    }
     let paging = match endpoint.protocol() {
         super::HttpProtocol::Messages => Some(messages::PAGING),
         super::HttpProtocol::Gemini => Some(gemini::PAGING),
@@ -416,19 +412,15 @@ pub(super) async fn model_page(
     if !response.status().is_success() {
         return Err(http_error(response).await);
     }
-    let body = crate::http_body::read(
-        response,
-        MAX_MODELS_BYTES,
-        crate::http_body::Mode::Complete,
-        deadline,
-    )
-    .await
-    .complete()
-    .map_err(|error| match error {
-        crate::http_body::Error::Transport(error) => Error::Transport(error),
-        crate::http_body::Error::Overflow => Error::Limit("the model list is too large".into()),
-        crate::http_body::Error::Deadline => Error::Interrupted("the model list stalled".into()),
-    })?;
+    let body = crate::http_body::read(response, MAX_MODELS_BYTES, deadline)
+        .await
+        .map_err(|error| match error {
+            crate::http_body::Error::Transport(error) => Error::Transport(error),
+            crate::http_body::Error::Overflow => Error::Limit("the model list is too large".into()),
+            crate::http_body::Error::Deadline => {
+                Error::Interrupted("the model list stalled".into())
+            }
+        })?;
     serde_json::from_slice(&body)
         .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))
 }
@@ -483,7 +475,7 @@ mod tests {
             key: true,
         };
         let provider = Provider::custom("catalog-owner", &custom).unwrap();
-        let client = crate::http_client::new();
+        let client = crate::http_client::new().unwrap();
         let key = |key: &str| Credential::ApiKey {
             key: crate::auth::api_key(key).unwrap(),
         };
@@ -652,7 +644,7 @@ mod tests {
             .await
             .unwrap();
 
-        let client = crate::http_client::new();
+        let client = crate::http_client::new().unwrap();
         let selected = model(&client, &store, &provider, "selected")
             .await
             .unwrap()

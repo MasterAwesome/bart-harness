@@ -935,6 +935,10 @@ impl Transcript {
         self.bound_details();
     }
 
+    pub(super) fn flush_due(&self) -> bool {
+        self.reasoning.preview_expired() || self.text.preview_expired()
+    }
+
     pub(super) fn flush_frame(&mut self) -> Vec<Block> {
         let mut done = Vec::new();
         let lines = self.reasoning.flush();
@@ -1048,40 +1052,34 @@ fn reasoning<'a>(
 }
 
 fn user(text: &str, steer: bool, pastes: &super::paste::Previews) -> RenderText {
-    let parts = super::paste::display(text, pastes);
-    let mut body = vec![Line::default()];
-    for (part, dim) in parts {
-        for (index, line) in part.split('\n').enumerate() {
-            if index > 0 {
-                body.push(Line::default());
-            }
-            if line.is_empty() {
-                continue;
-            }
-            let style = if dim {
-                muted(Style::new())
-            } else {
-                Style::new()
-            };
-            body.last_mut()
-                .expect("the body starts with a line")
-                .spans
-                .push(Span::styled(line.to_owned(), style));
-        }
-    }
     let t = theme();
     let style = t.on(Ink::Primary, Surface::Prompt);
     let accent = if steer { Ink::BrandAlt } else { Ink::Brand };
     let bar = Span::styled("┃ ", t.on(accent, Surface::Prompt).bold());
-    let lines: Vec<_> = body
-        .into_iter()
-        .map(|line| {
-            let mut row = RenderRow::literal(line.style(style));
-            row.prefix(bar.clone());
-            row
-        })
-        .collect();
-    lines.into()
+    let mut rows = Vec::new();
+    let mut push = |line: Line<'static>| {
+        let mut row = RenderRow::literal(line.style(style));
+        row.prefix(bar.clone());
+        rows.push(row);
+    };
+    let mut line = Line::default();
+    super::paste::display(text, pastes, |part, dim| {
+        let span_style = if dim {
+            muted(Style::new())
+        } else {
+            Style::new()
+        };
+        for (index, text) in part.split('\n').enumerate() {
+            if index > 0 {
+                push(std::mem::take(&mut line));
+            }
+            if !text.is_empty() {
+                line.spans.push(Span::styled(text.to_owned(), span_style));
+            }
+        }
+    });
+    push(line);
+    rows.into()
 }
 
 fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {

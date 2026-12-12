@@ -51,8 +51,7 @@ fn refresh_keeps_what_the_server_does_not_reissue() {
             id_token: id,
             expires_in,
         };
-    let id_token =
-        jwt(serde_json::json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct" } }));
+    let id_token = jwt(serde_json::json!({ (AUTH_CLAIMS): { "chatgpt_account_id": "acct" } }));
     let first = tokens_from(
         response(
             jwt(serde_json::json!({ "exp": 1000 })),

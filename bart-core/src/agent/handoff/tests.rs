@@ -64,7 +64,7 @@ fn step(id: &str) -> Message {
     })
 }
 fn result(id: &str, text: &str) -> Message {
-    Message::ToolResult(ToolResult {
+    Message::from(ToolResult {
         activities: Default::default(),
         diffs: Vec::new(),
         call_id: id.into(),

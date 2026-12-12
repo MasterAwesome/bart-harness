@@ -1,9 +1,9 @@
 use crate::tui::tasks::Ticket;
-use crate::tui::widgets::confirm::FrameStamp;
+use crate::tui::widgets::confirm::{Confirm, FrameStamp, Outcome};
 use std::sync::Arc;
 
-use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
+use termina::event::KeyEvent;
 
 use crate::{
     mcp::Registry,
@@ -33,6 +33,23 @@ impl From<crate::tui::widgets::menu::Outcome> for Choice {
             Outcome::Choose(key) => Self::Activate(key),
         }
     }
+}
+
+fn confirmation<T>(
+    pending: &mut Option<(T, Confirm)>,
+    key: KeyEvent,
+    frame: Option<FrameStamp>,
+    accept: fn(T) -> Choice,
+) -> Option<Choice> {
+    let (target, confirm) = pending.take()?;
+    Some(match confirm.key(key, frame) {
+        Outcome::Accept => accept(target),
+        Outcome::Cancel => Choice::Stay,
+        _ => {
+            *pending = Some((target, confirm));
+            Choice::Stay
+        }
+    })
 }
 
 const DEFAULT_EFFORT: &str = "provider default";
@@ -100,8 +117,16 @@ impl Picker {
         Self::Models(Box::new(ModelPicker::efforts(provider, model, current)))
     }
 
-    pub(super) fn settings(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
-        Self::Settings(Box::new(SettingsPicker::new(preferences, mcp_retry)))
+    pub(super) fn settings(
+        preferences: Preferences,
+        mcp_retry: Option<Change>,
+        running: bool,
+    ) -> Self {
+        Self::Settings(Box::new(SettingsPicker::scoped(
+            preferences,
+            mcp_retry,
+            running,
+        )))
     }
 
     pub(super) fn interpreter(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
@@ -225,7 +250,7 @@ impl Picker {
         }
     }
 
-    pub(super) fn confirm(&self) -> Option<&crate::tui::widgets::confirm::Confirm> {
+    pub(super) fn confirm(&self) -> Option<&Confirm> {
         match self {
             Self::Settings(p) => p.confirm(),
             Self::Sessions(p) => p.confirm.as_ref().map(|(_, confirm)| confirm),
@@ -233,7 +258,7 @@ impl Picker {
             _ => None,
         }
     }
-    pub(super) fn confirm_mut(&mut self) -> Option<&mut crate::tui::widgets::confirm::Confirm> {
+    pub(super) fn confirm_mut(&mut self) -> Option<&mut Confirm> {
         match self {
             Self::Settings(p) => p.confirm_mut(),
             Self::Sessions(p) => p.confirm.as_mut().map(|(_, confirm)| confirm),

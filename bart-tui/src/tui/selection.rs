@@ -203,6 +203,13 @@ enum TableScope<'a> {
 }
 
 impl Row {
+    pub(super) fn move_text(&mut self, byte: usize) {
+        if let Content::Text { part, .. } = &mut self.content {
+            self.anchor.1 = byte;
+            part.byte = byte;
+        }
+    }
+
     pub(super) fn line(&self) -> &Line<'static> {
         &self.line
     }
@@ -710,7 +717,7 @@ pub(super) fn fit_prefix<'a>(
 }
 
 pub(super) fn wrap_prefixed(
-    line: &Line<'static>,
+    line: &Line<'_>,
     first: &[Span<'static>],
     rest: &[Span<'static>],
     (block, byte): Point,

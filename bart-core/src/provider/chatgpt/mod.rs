@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
@@ -9,7 +8,7 @@ use reqwest::{
     Client,
     header::{COOKIE, HeaderMap, HeaderName, HeaderValue},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use tokio::{sync::Mutex, time};
 use tokio_tungstenite::tungstenite::{
@@ -19,7 +18,7 @@ use tokio_tungstenite::tungstenite::{
 use super::{
     Cache, Delta, Error, IDLE_TIMEOUT, Limits, Observer, RESPONSE_BYTES, Request, Resolved,
     StatusCode, Trace, Window, deliver,
-    error::from_http,
+    error::Rejection,
     observe, observe_limits,
     prepare::{self, Snapshot},
     responses, validate,
@@ -232,12 +231,6 @@ struct Prepared {
     history: Vec<Item>,
 }
 
-#[derive(Deserialize)]
-struct Head<'a> {
-    #[serde(rename = "type", borrow)]
-    kind: Cow<'a, str>,
-}
-
 enum Outcome {
     Done(Assistant),
     Http(Turn),
@@ -352,7 +345,6 @@ async fn receive(
     let Some(Resolved::Chatgpt(tokens)) = credential else {
         return Err(Error::wrong_credential());
     };
-    let version = catalog::version();
     let mut state = route.0.lock().await;
     state.sync_owner(&tokens.account_id);
     if state.http {
@@ -379,7 +371,6 @@ async fn receive(
             endpoint,
             request,
             tokens,
-            version,
             turn_metadata.as_deref(),
             on_delta,
         )
@@ -435,7 +426,7 @@ async fn receive(
                     } => state.prewarm = Some(prewarm),
                     Slot::Prewarm { save: false, .. } => {}
                 }
-                connection.last = (!response_id.is_empty()).then_some(Last {
+                connection.last = Some(Last {
                     response_id,
                     options: prepared.options,
                     prefix,
@@ -459,27 +450,32 @@ fn frame(
     metadata: Option<BTreeMap<String, String>>,
     generate: bool,
 ) -> Result<Prepared, Error> {
-    let options = options(&snapshot.request(&[]));
+    let request = snapshot.request();
+    let options = options(&request);
     let previous =
-        last.filter(|last| last.options == options && snapshot.history.starts_with(&last.prefix));
+        last.filter(|last| last.options == options && request.history.starts_with(&last.prefix));
     let start = previous.as_ref().map_or(0, |last| last.prefix.len());
-    let input = options
-        .input(&snapshot.request(&snapshot.history), start)
-        .map_err(Error::media_file)?;
     let payload = Create {
         kind: "response.create",
         previous_response_id: previous.as_ref().map(|last| last.response_id.as_str()),
         generate: (!generate).then_some(false),
         request: wire::Body {
-            response: options.payload(input),
+            response: options.payload(&request, start)?,
             client_metadata: metadata,
         },
     };
     let text = serde_json::to_string(&payload).map_err(Error::encode_request)?;
+    let history = match previous {
+        Some(mut last) => {
+            last.prefix.extend_from_slice(&snapshot.history[start..]);
+            last.prefix
+        }
+        None => Arc::unwrap_or_clone(snapshot.history),
+    };
     Ok(Prepared {
         text,
         options,
-        history: snapshot.history,
+        history,
     })
 }
 
@@ -552,12 +548,11 @@ fn routing_hint(request: &Request<'_>) -> String {
 
 pub(super) fn codex_headers(
     request: &Request<'_>,
-    version: &str,
     turn_metadata: Option<&str>,
     turn_state: Option<&str>,
 ) -> Vec<(&'static str, String)> {
     let mut headers = Vec::with_capacity(10);
-    headers.push(("version", version.to_owned()));
+    headers.push(("version", catalog::version().to_owned()));
     headers.push(("x-codex-routing-hint", routing_hint(request)));
     headers.push(("x-codex-exclude", EXCLUDE.to_owned()));
     headers.push((
@@ -616,7 +611,6 @@ async fn connect(
     endpoint: super::HttpEndpoint<'_>,
     request: &Request<'_>,
     tokens: &chatgpt::Tokens,
-    version: &str,
     turn_metadata: Option<&str>,
     on_delta: &mut impl Observer,
 ) -> Result<Option<Connection>, Error> {
@@ -638,7 +632,7 @@ async fn connect(
     if let Some(residency) = &tokens.residency {
         add("x-openai-internal-codex-residency", residency);
     }
-    for (name, value) in codex_headers(request, version, turn_metadata, None) {
+    for (name, value) in codex_headers(request, turn_metadata, None) {
         add(name, &value);
     }
     if let Some(cookies) = crate::http_client::chatgpt_cookie_header(&tokens.account_id, &url) {
@@ -654,14 +648,13 @@ async fn connect(
             status,
             headers,
             body,
-            complete,
         } => {
             crate::http_client::store_chatgpt_cookies(&tokens.account_id, &url, &headers);
             observe_limits(&headers, on_delta).await;
             if status == StatusCode::UPGRADE_REQUIRED {
                 return Ok(None);
             }
-            return Err(from_http(status, &headers, &body, complete));
+            return Err(Rejection::new(status, &headers).body(body.as_deref()));
         }
     };
     crate::http_client::store_chatgpt_cookies(&tokens.account_id, &url, &headers);
@@ -704,7 +697,6 @@ async fn read(
 ) -> Result<Read, Error> {
     let mut stream = Stream::new(request);
     let mut bytes = 0usize;
-    let mut response_id = String::new();
     let mut first = true;
     loop {
         let received = observe(
@@ -759,62 +751,45 @@ async fn read(
                 RESPONSE_BYTES / (1024 * 1024)
             )));
         }
-        let invalid =
-            |error: serde_json::Error| Error::Invalid(format!("invalid websocket event: {error}"));
-        let head: Head = serde_json::from_str(&text).map_err(invalid)?;
-        let kind = Some(head.kind.as_ref());
-        let event: Value = if matches!(
-            head.kind.as_ref(),
-            "error"
-                | "response.failed"
-                | "codex.rate_limits"
-                | "response.metadata"
-                | "codex.response.metadata"
-                | "response.created"
-                | "response.completed"
-                | "response.incomplete"
-        ) {
-            serde_json::from_str(&text).map_err(invalid)?
-        } else {
-            Value::Null
-        };
-        if kind == Some("error")
-            && event["error"]["code"]
-                .as_str()
-                .is_some_and(|code| CONTINUATION_LOST.contains(&code))
-        {
-            return Ok(Read::Lost(format!(
-                "server dropped the continuation: {}",
-                event["error"]["code"].as_str().unwrap_or_default()
-            )));
-        }
-        let error = match kind {
-            Some("error") => &event["error"],
-            Some("response.failed") => &event["response"]["error"],
-            _ => &Value::Null,
-        };
-        let usage_limit = ["type", "code"]
-            .iter()
-            .any(|key| error[*key] == "usage_limit_reached");
-        let status = event["status"]
-            .as_u64()
-            .or_else(|| event["status_code"].as_u64())
-            .and_then(|status| u16::try_from(status).ok())
-            .and_then(|status| StatusCode::from_u16(status).ok())
-            .filter(|status| !status.is_success());
-        if matches!(kind, Some("error" | "response.failed")) {
-            let mut headers = event_headers(&event["headers"]);
-            headers.extend(event_headers(&error["headers"]));
-            observe_limits(&headers, on_delta).await;
-            if kind == Some("error")
-                && let Some(status) = status
-            {
-                let failure = from_http(status, &headers, text.as_bytes(), true);
-                if let Some(trace) = &mut trace {
+        let event = serde_json::from_str(&text)
+            .map_err(|error| Error::Invalid(format!("invalid websocket event: {error}")))?;
+        match &event {
+            responses::Event::Error(fields) | responses::Event::Failed(fields) => {
+                let failed = matches!(event, responses::Event::Failed(_));
+                let body = if failed { &fields["response"] } else { fields };
+                let error = body
+                    .get("error")
+                    .filter(|value| !value.is_null())
+                    .unwrap_or(body);
+                if !failed
+                    && let Some(code) = error["code"]
+                        .as_str()
+                        .filter(|code| CONTINUATION_LOST.contains(code))
+                {
+                    return Ok(Read::Lost(format!(
+                        "server dropped the continuation: {code}"
+                    )));
+                }
+                let mut headers = event_headers(&fields["headers"]);
+                headers.extend(event_headers(&error["headers"]));
+                observe_limits(&headers, on_delta).await;
+                let status = fields["status"]
+                    .as_u64()
+                    .or_else(|| fields["status_code"].as_u64())
+                    .and_then(|status| u16::try_from(status).ok())
+                    .and_then(|status| StatusCode::from_u16(status).ok())
+                    .filter(|status| !status.is_success());
+                let failure = match status {
+                    Some(status) if !failed => Rejection::new(status, &headers).event(fields),
+                    _ => responses::failure(error),
+                };
+                if let Some(trace) = &trace {
                     trace.provider_error(
-                        false,
-                        Some(status.as_u16()),
-                        usage_limit,
+                        failed,
+                        status.map(|status| status.as_u16()),
+                        ["type", "code"]
+                            .iter()
+                            .any(|key| error[*key] == "usage_limit_reached"),
                         error["resets_at"].as_i64().is_some(),
                         headers.contains_key("retry-after"),
                         super::retry_kind(failure.retry()),
@@ -822,11 +797,9 @@ async fn read(
                 }
                 return Err(failure);
             }
-        }
-        match kind {
-            Some("codex.rate_limits") => {
+            responses::Event::RateLimits { rate_limits } => {
                 let window = |which: &str| {
-                    let window = &event["rate_limits"][which];
+                    let window = &rate_limits[which];
                     Some(Window {
                         used_percent: window["used_percent"].as_f64()?,
                         minutes: window["window_minutes"].as_u64(),
@@ -839,8 +812,8 @@ async fn read(
                 on_delta.flush().await;
                 continue;
             }
-            Some("response.metadata" | "codex.response.metadata") => {
-                if let Some(value) = event["headers"]
+            responses::Event::Metadata { headers } => {
+                if let Some(value) = headers
                     .as_object()
                     .and_then(|headers| {
                         headers
@@ -858,32 +831,13 @@ async fn read(
                 }
                 continue;
             }
-            Some("response.created" | "response.completed" | "response.incomplete") => {
-                if let Some(id) = event["response"]["id"].as_str() {
-                    id.clone_into(&mut response_id);
-                }
-            }
             _ => {}
         }
-        let result = stream.event(&text, &mut |delta| {
+        let done = stream.receive(event, &mut |delta| {
             deliver(trace.as_deref_mut(), on_delta, delta);
-        });
-        if let Err(failure) = &result
-            && matches!(kind, Some("error" | "response.failed"))
-            && let Some(trace) = &mut trace
-        {
-            trace.provider_error(
-                kind == Some("response.failed"),
-                status.map(|status| status.as_u16()),
-                usage_limit,
-                error["resets_at"].as_i64().is_some(),
-                event_headers(&error["headers"]).contains_key("retry-after"),
-                super::retry_kind(failure.retry()),
-            );
-        }
-        let done = result?;
+        })?;
         on_delta.flush().await;
-        if let Some(assistant) = done {
+        if let Some((assistant, response_id)) = done {
             validate(request, &assistant)?;
             return Ok(Read::Done(assistant, response_id));
         }

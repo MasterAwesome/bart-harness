@@ -1,11 +1,11 @@
 use super::{
     app::{CatalogUse, Delivery, Preparation, PreparedInput},
     clipboard,
-    composer::Composer,
+    composer::Draft,
     picker::{self, Purpose},
 };
 use crate::{
-    agent::{Input, Session, Settings},
+    agent::{Input, Session, SessionSource, Settings},
     auth::Store,
     history::InlineMedia,
     mcp,
@@ -16,32 +16,97 @@ use crate::{
 };
 use reqwest::Client;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 
-#[derive(Clone)]
-pub(super) struct Shared {
-    pub(super) loader: CatalogLoader,
-    pub(super) opener: crate::agent::Opener,
+async fn blocking<T: Send + 'static, E: std::fmt::Display>(
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || work().map_err(|error| error.to_string()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub(crate) struct Shared {
     pub(super) sessions: Sessions,
+    pub(super) cwd: PathBuf,
+    pub(super) executable: PathBuf,
+    pub(super) store: Store,
+    client: OnceCell<Client>,
     pub(super) state: PathBuf,
     pub(super) directory: Clean,
 }
 
-#[derive(Clone)]
-pub(super) struct CatalogLoader {
-    pub(super) client: Client,
-    pub(super) store: Store,
-    pub(super) config: PathBuf,
-}
+impl Shared {
+    pub(crate) fn new(
+        sessions: Sessions,
+        cwd: PathBuf,
+        executable: PathBuf,
+        store: Store,
+        state: PathBuf,
+    ) -> Arc<Self> {
+        let directory = cwd.file_name().map_or_else(Clean::default, |name| {
+            Clean::new(&crate::terminal_text::safe_text(
+                &name.to_string_lossy(),
+                crate::terminal_text::TextMode::Diagnostic,
+            ))
+        });
+        Arc::new(Self {
+            sessions,
+            cwd,
+            executable,
+            store,
+            client: OnceCell::new(),
+            state,
+            directory,
+        })
+    }
 
-impl CatalogLoader {
-    pub(super) async fn entries(&self) -> Result<Vec<picker::Entry>, String> {
+    pub(super) async fn client(&self) -> Result<&Client, String> {
+        self.client
+            .get_or_try_init(|| async {
+                let (send, receive) = oneshot::channel();
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        let _ = send.send(crate::http_client::new());
+                    })
+                    .map_err(|error| format!("cannot start HTTP setup: {error}"))?;
+                receive.await.map_err(|_| "HTTP setup stopped")?
+            })
+            .await
+    }
+
+    pub(super) async fn opener(&self) -> Result<crate::agent::Opener, String> {
+        Ok(crate::agent::Opener {
+            client: self.client().await?.clone(),
+            store: self.store.clone(),
+            sessions: self.sessions.clone(),
+            cwd: self.cwd.clone(),
+            executable: self.executable.clone(),
+        })
+    }
+
+    async fn finish_login(&self, login: crate::auth::chatgpt::BrowserLogin) -> Result<(), String> {
+        let client = self.client().await?;
+        crate::auth::launch_browser(login.url().as_str());
+        let tokens = login
+            .finish(client)
+            .await
+            .map_err(|error| error.to_string())?;
+        provider::commit_identity(
+            &self.store,
+            "chatgpt",
+            Some(crate::auth::Credential::Chatgpt(tokens)),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn entries(&self) -> Result<Vec<picker::Entry>, String> {
         let stored = self.store.load().map_err(|error| error.to_string())?;
-        let claude_ready = provider::claude_code_available().await;
-        Ok(provider::all(&self.config)?
+        Ok(provider::all(self.store.config_dir())?
             .into_iter()
-            .filter(|provider| provider.auth() != Auth::External || claude_ready)
             .map(|provider| picker::Entry {
                 ready: matches!(provider.auth(), Auth::None | Auth::External)
                     || stored.providers.contains_key(provider.name()),
@@ -50,11 +115,8 @@ impl CatalogLoader {
             .collect())
     }
 
-    pub(super) async fn load(
-        &self,
-        provider: &Provider,
-    ) -> Result<Vec<crate::provider::Model>, String> {
-        provider::models(&self.client, &self.store, provider)
+    async fn load(&self, provider: &Provider) -> Result<Vec<crate::provider::Model>, String> {
+        provider::models(self.client().await?, &self.store, provider)
             .await
             .map_err(|error| error.to_string())
     }
@@ -65,6 +127,7 @@ pub(super) enum Kind {
     Catalog,
     Providers,
     Sessions,
+    Validate,
     Open,
     Image,
     Files,
@@ -84,6 +147,7 @@ impl Kind {
             Self::Catalog
             | Self::Providers
             | Self::Sessions
+            | Self::Validate
             | Self::Image
             | Self::Files
             | Self::Skills
@@ -111,6 +175,7 @@ pub(super) enum TaskResult {
     LoginStarted(crate::auth::chatgpt::BrowserLogin),
     SignedIn(Result<(), String>),
     Remembered(Result<(), String>),
+    Preferred(super::session::PreferenceResult),
     Closed,
     Copied(String),
     CopyToTerminal {
@@ -123,6 +188,7 @@ pub(super) enum TaskResult {
         name: String,
         result: Result<Vec<crate::provider::Model>, String>,
     },
+    Validated(Box<Opening>),
     Opened(Result<Box<Opened>, String>),
     InputPrepared(Box<Preparation>),
     Resumed(Result<Box<Resumed>, String>),
@@ -134,15 +200,10 @@ pub(super) enum TaskResult {
     McpToggled(String, Result<(bool, Option<String>), String>),
     Deleted(String, Result<(), String>),
 }
-pub(super) struct Pastes {
-    pub(super) artifacts: crate::tool::Artifacts,
-    pub(super) next: usize,
-    pub(super) previews: super::paste::Previews,
-}
 pub(super) struct Opened {
     pub(super) session: Session,
     pub(super) id: String,
-    pub(super) pastes: Result<Pastes, String>,
+    pub(super) next_paste: Result<usize, String>,
     pub(super) transcript: super::transcript::Transcript,
     pub(super) recent_inputs: Vec<String>,
     pub(super) delete_previous: Option<String>,
@@ -151,33 +212,15 @@ pub(super) struct Resumed {
     pub(super) settings: Settings,
     pub(super) record: crate::record::Resumed,
 }
-pub(super) async fn opened((session, id): (Session, String)) -> Box<Opened> {
-    let artifacts = session.tool_context().artifacts();
-    let pastes = tokio::task::spawn_blocking(move || {
-        let previews =
-            super::paste::previews(artifacts.dir()).map_err(|error| error.to_string())?;
-        let next = previews
-            .keys()
-            .max()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or("paste numbering exhausted")?;
-        Ok(Pastes {
-            artifacts,
-            next,
-            previews,
-        })
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.to_string()));
+pub(super) async fn opened((session, id): (Session, String)) -> Result<Box<Opened>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut transcript = super::transcript::Transcript::with_pastes(
-            pastes
-                .as_ref()
-                .map(|pastes| pastes.previews.clone())
-                .unwrap_or_default(),
-        );
+        let previews = super::paste::previews(session.tool_context().artifacts().dir());
+        let next_paste = previews
+            .as_ref()
+            .map(|items| items.keys().max().copied().unwrap_or(0).saturating_add(1))
+            .map_err(ToString::to_string);
+        let mut transcript =
+            super::transcript::Transcript::with_pastes(previews.unwrap_or_default());
         transcript.configure(session.live(), &session.preferences().effective);
         super::transcript::project(&mut transcript, &session, 120);
         transcript.resumed(session.journal());
@@ -198,12 +241,12 @@ pub(super) async fn opened((session, id): (Session, String)) -> Box<Opened> {
             delete_previous: None,
             session,
             id,
-            pastes,
+            next_paste,
             transcript,
         })
     })
     .await
-    .expect("transcript projection")
+    .map_err(|error| format!("cannot load transcript: {error}"))
 }
 pub(super) enum OpenFrom {
     New,
@@ -213,19 +256,47 @@ pub(super) enum OpenFrom {
 }
 
 pub(super) struct Opening {
-    pub(super) opener: crate::agent::Opener,
-    pub(super) settings: Settings,
-    pub(super) preferences: Current,
-    pub(super) from: OpenFrom,
+    plan: crate::agent::SessionPlan,
+    from: OpenFrom,
 }
+
+impl Opening {
+    async fn prepare(
+        shared: &Shared,
+        settings: Settings,
+        preferences: Current,
+        from: OpenFrom,
+    ) -> Result<Box<Self>, String> {
+        let plan = shared
+            .opener()
+            .await?
+            .prepare(settings, preferences)
+            .await?;
+        Ok(Box::new(Self { plan, from }))
+    }
+
+    async fn open(self) -> Result<Box<Opened>, String> {
+        let (source, delete_previous) = match self.from {
+            OpenFrom::New => (SessionSource::New, None),
+            OpenFrom::Resume(record) => (SessionSource::Resume(record), None),
+            OpenFrom::Fork(source) => (SessionSource::Fork(source), None),
+            OpenFrom::DeleteCurrent(id) => (SessionSource::New, Some(id)),
+        };
+        let mut session = opened(self.plan.open(source).await?).await?;
+        session.delete_previous = delete_previous;
+        Ok(session)
+    }
+}
+
 pub(super) enum Task {
     SignIn,
-    FinishLogin(CatalogLoader, crate::auth::chatgpt::BrowserLogin),
+    FinishLogin(Arc<Shared>, crate::auth::chatgpt::BrowserLogin),
     Copy {
         text: String,
         what: String,
     },
     Remember(PathBuf, Settings),
+    Prefer(crate::agent::LiveSettings, crate::preferences::Change),
     Close {
         ticket: Ticket,
         driver: super::session::Driver,
@@ -234,18 +305,19 @@ pub(super) enum Task {
         id: String,
     },
     Catalog {
-        loader: CatalogLoader,
+        shared: Arc<Shared>,
         provider: Provider,
         purpose: CatalogUse,
     },
-    Providers(CatalogLoader, Option<picker::Route>),
+    Providers(Arc<Shared>, Option<picker::Route>),
     Sessions(Sessions, Purpose),
-    Resume {
-        sessions: Sessions,
-        id: String,
-        config: PathBuf,
+    Resume(Arc<Shared>, String),
+    Validate {
+        shared: Arc<Shared>,
+        settings: Settings,
+        preferences: Box<Current>,
+        from: OpenFrom,
     },
-
     Open(Box<Opening>),
     Image,
     Attach(PathBuf),
@@ -257,7 +329,7 @@ pub(super) enum Task {
         registry: std::sync::Arc<mcp::Registry>,
     },
     Prepare {
-        composer: Composer,
+        draft: Draft,
         artifacts: crate::tool::Artifacts,
         delivery: Delivery,
     },
@@ -266,10 +338,8 @@ pub(super) enum Task {
 
 pub(super) async fn delete_if_empty(sessions: Sessions, id: &str) -> Result<bool, String> {
     let owned = id.to_owned();
-    tokio::task::spawn_blocking(move || sessions.delete_if_empty(&owned))
+    blocking(move || sessions.delete_if_empty(&owned))
         .await
-        .map_err(std::io::Error::other)
-        .and_then(|result| result)
         .map_err(|error| format!("cannot clean up session {id}: {error}"))
 }
 
@@ -291,10 +361,12 @@ impl Task {
         match self {
             Self::Copy { .. } => Kind::Copy,
             Self::Remember(..) => Kind::Remember,
+            Self::Prefer(..) => Kind::Preferences,
             Self::Close { ticket, .. } => ticket.kind,
             Self::Catalog { .. } | Self::SignIn | Self::FinishLogin(..) => Kind::Catalog,
             Self::Providers(..) => Kind::Providers,
-            Self::Sessions(..) | Self::Resume { .. } => Kind::Sessions,
+            Self::Sessions(..) | Self::Resume(..) => Kind::Sessions,
+            Self::Validate { .. } => Kind::Validate,
             Self::Open(..) => Kind::Open,
             Self::Image | Self::Attach(_) => Kind::Image,
             Self::Files(..) => Kind::Files,
@@ -310,20 +382,8 @@ impl Task {
                 Ok(login) => TaskResult::LoginStarted(login),
                 Err(error) => TaskResult::SignedIn(Err(error.to_string())),
             },
-            Self::FinishLogin(loader, login) => {
-                crate::auth::launch_browser(login.url().as_str());
-                let result = match login.finish(&loader.client).await {
-                    Ok(tokens) => provider::commit_identity(
-                        &loader.store,
-                        "chatgpt",
-                        Some(crate::auth::Credential::Chatgpt(tokens)),
-                        None,
-                    )
-                    .await
-                    .map(|_| ()),
-                    Err(error) => Err(error.to_string()),
-                };
-                TaskResult::SignedIn(result)
+            Self::FinishLogin(shared, login) => {
+                TaskResult::SignedIn(shared.finish_login(login).await)
             }
             Self::Copy { text, what } => {
                 if clipboard::copy_native(&text).await {
@@ -332,6 +392,7 @@ impl Task {
                     TaskResult::CopyToTerminal { text, what }
                 }
             }
+            Self::Prefer(settings, change) => TaskResult::Preferred(settings.prefer(&change).await),
             Self::Remember(state, settings) => {
                 TaskResult::Remembered(super::remember(&state, &settings).await)
             }
@@ -347,11 +408,7 @@ impl Task {
                 }
                 if delete {
                     let target = id.clone();
-                    return match tokio::task::spawn_blocking(move || sessions.delete(&target))
-                        .await
-                        .map_err(std::io::Error::other)
-                        .and_then(|result| result)
-                    {
+                    return match blocking(move || sessions.delete(&target)).await {
                         Ok(()) => TaskResult::Closed,
                         Err(error) => {
                             TaskResult::Failed(format!("cannot delete session {id}: {error}"))
@@ -364,90 +421,50 @@ impl Task {
                 }
             }
             Self::Catalog {
-                loader,
+                shared,
                 provider,
                 purpose,
             } => TaskResult::Catalog {
                 purpose,
                 name: provider.name().to_owned(),
-                result: loader.load(&provider).await,
+                result: shared.load(&provider).await,
             },
-            Self::Providers(loader, route) => TaskResult::Providers(route, loader.entries().await),
-            Self::Sessions(sessions, purpose) => TaskResult::Sessions(
-                purpose,
-                tokio::task::spawn_blocking(move || sessions.list_all().map_err(|e| e.to_string()))
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string())),
-            ),
-            Self::Resume {
-                sessions,
-                id,
-                config,
-            } => TaskResult::Resumed(
-                tokio::task::spawn_blocking(move || {
-                    sessions
+            Self::Providers(shared, route) => {
+                let mut entries = blocking(move || shared.entries()).await;
+                if let Ok(entries) = &mut entries
+                    && !provider::claude_code_available().await
+                {
+                    entries.retain(|entry| entry.provider.auth() != Auth::External);
+                }
+                TaskResult::Providers(route, entries)
+            }
+            Self::Sessions(sessions, purpose) => {
+                TaskResult::Sessions(purpose, blocking(move || sessions.list_all()).await)
+            }
+            Self::Resume(shared, id) => TaskResult::Resumed(
+                blocking(move || {
+                    let record = shared
+                        .sessions
                         .locate(&id)
                         .and_then(|located| located.resume(&id))
-                        .map_err(|e| format!("cannot resume: {e}"))
-                        .and_then(|record| resumed_session(record, &config))
+                        .map_err(|e| format!("cannot resume: {e}"))?;
+                    resumed_session(record, shared.store.config_dir())
                 })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string())),
+                .await,
             ),
-            Self::Open(opening) => {
-                let Opening {
-                    opener,
-                    settings,
-                    preferences,
-                    from,
-                } = *opening;
-                let mut fork_id = None;
-                let (resumed, delete_previous) = match from {
-                    OpenFrom::Fork(source) => {
-                        let sessions = opener.sessions.clone();
-                        match tokio::task::spawn_blocking(move || sessions.fork(&source)).await {
-                            Ok(Ok(record)) => {
-                                fork_id = Some(record.id.clone());
-                                (Some(record), None)
-                            }
-                            Ok(Err(error)) => {
-                                return TaskResult::Opened(Err(format!("cannot fork: {error}")));
-                            }
-                            Err(error) => return TaskResult::Opened(Err(error.to_string())),
-                        }
-                    }
-                    OpenFrom::New => (None, None),
-                    OpenFrom::Resume(record) => (Some(*record), None),
-                    OpenFrom::DeleteCurrent(id) => (None, Some(id)),
-                };
-                TaskResult::Opened(match opener.open(settings, preferences, resumed).await {
-                    Ok(next) => {
-                        let mut next = opened(next).await;
-                        next.delete_previous = delete_previous;
-                        Ok(next)
-                    }
-                    Err(error) => {
-                        if let Some(id) = fork_id
-                            && let Err(cleanup) =
-                                tokio::task::spawn_blocking(move || opener.sessions.delete(&id))
-                                    .await
-                                    .map_err(std::io::Error::other)
-                                    .and_then(|result| result)
-                        {
-                            return TaskResult::Opened(Err(format!(
-                                "{error}; cannot clean up fork: {cleanup}"
-                            )));
-                        }
-                        Err(error)
-                    }
-                })
+            Self::Validate {
+                shared,
+                settings,
+                preferences,
+                from,
+            } => match Opening::prepare(&shared, settings, *preferences, from).await {
+                Ok(plan) => TaskResult::Validated(plan),
+                Err(reason) => TaskResult::Failed(reason),
+            },
+            Self::Open(opening) => TaskResult::Opened(opening.open().await),
+            Self::Attach(path) => {
+                TaskResult::ImageRead(blocking(move || InlineMedia::read(&path)).await.map(Some))
             }
-            Self::Attach(path) => TaskResult::ImageRead(
-                tokio::task::spawn_blocking(move || InlineMedia::read(&path))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|file| file.map(Some)),
-            ),
             Self::Image => TaskResult::ImageRead(clipboard::image().await),
             Self::Files(root) => TaskResult::FilesIndexed(
                 tokio::task::spawn_blocking(move || super::mention::index(&root))
@@ -468,15 +485,13 @@ impl Task {
                 TaskResult::McpToggled(name, result)
             }
             Self::Prepare {
-                mut composer,
+                mut draft,
                 artifacts,
                 delivery,
             } => {
                 match tokio::task::spawn_blocking(move || {
-                    let draft = composer.text().to_owned();
-                    let result = composer
-                        .save_pastes(&artifacts)
-                        .map(|()| composer.text_with_references())
+                    let result = draft
+                        .save(&artifacts)
                         .map_err(|e| format!("cannot save paste: {e}"))
                         .and_then(|text| {
                             let mut input = Input::from(text);
@@ -486,7 +501,7 @@ impl Task {
                                 skills: input.skills,
                             })
                         });
-                    let mut previews = composer.paste_previews();
+                    let mut previews = draft.paste_previews();
                     if let Ok(prepared) = &result {
                         for (_, reference) in super::paste::references(&prepared.text) {
                             previews.entry(reference.id).or_insert_with(|| {
@@ -498,7 +513,6 @@ impl Task {
                         previews,
                         draft,
                         delivery,
-                        composer,
                         result,
                     }
                 })
@@ -510,14 +524,7 @@ impl Task {
             }
             Self::Delete(sessions, id) => {
                 let deleted = id.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    sessions
-                        .locate(&id)
-                        .and_then(|located| located.delete(&id))
-                        .map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                let result = blocking(move || sessions.locate(&id)?.delete(&id)).await;
                 TaskResult::Deleted(deleted, result)
             }
         }
@@ -630,6 +637,7 @@ impl Tasks {
                     result:
                         TaskResult::Opened(Err(error))
                         | TaskResult::Remembered(Err(error))
+                        | TaskResult::Preferred(Err(error))
                         | TaskResult::Failed(error),
                     ..
                 }) => failures.push(error),
@@ -757,7 +765,8 @@ mod tests {
         .await;
         let (opener, settings, prefs) = open_fixture(dir.path(), provider);
         let (mut session, id) = opener
-            .open(settings.clone(), prefs.clone(), None)
+            .clone()
+            .open(settings.clone(), prefs.clone(), SessionSource::New)
             .await
             .unwrap();
         let ignore = |_: Event<'_>| {};
@@ -770,7 +779,14 @@ mod tests {
         drop(session);
 
         let record = opener.sessions.resume(&id).unwrap();
-        let mut resumed = opened(opener.open(settings, prefs, Some(record)).await.unwrap()).await;
+        let mut resumed = opened(
+            opener
+                .open(settings, prefs, SessionSource::Resume(Box::new(record)))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(resumed.transcript.answer(0), Ok(second));
         assert_eq!(resumed.transcript.answer(1), Ok(first));
         assert!(resumed.transcript.answer(2).is_err());
@@ -789,7 +805,10 @@ mod tests {
         let (opener, settings, preferences) =
             open_fixture(dir.path(), Provider::named("chatgpt", dir.path()).unwrap());
         let sessions = opener.sessions.clone();
-        let (mut active, id) = opener.open(settings, preferences, None).await.unwrap();
+        let (mut active, id) = opener
+            .open(settings, preferences, SessionSource::New)
+            .await
+            .unwrap();
         let close = || Task::Close {
             ticket: Ticket {
                 kind: Kind::Close(1),
@@ -814,9 +833,12 @@ mod tests {
         let (opener, settings, preferences) =
             open_fixture(dir.path(), Provider::named("chatgpt", dir.path()).unwrap());
         let sessions = opener.sessions.clone();
-        let (mut active, id) = opener.open(settings, preferences, None).await.unwrap();
+        let (mut active, id) = opener
+            .open(settings, preferences, SessionSource::New)
+            .await
+            .unwrap();
         active
-            .rename(Some("retain this session"), |_: Event<'_>| {})
+            .rename("retain this session", |_: Event<'_>| {})
             .await
             .unwrap();
         let output_file = sessions.dir(&id).join("output/retained.txt");
@@ -863,7 +885,11 @@ mod tests {
         let dir = crate::tool::test_support::TempDir::new("quit-unconfirmed");
         let (opener, settings, preferences) =
             open_fixture(dir.path(), Provider::named("chatgpt", dir.path()).unwrap());
-        let (session, id) = opener.open(settings, preferences, None).await.unwrap();
+        let (session, id) = opener
+            .clone()
+            .open(settings, preferences, SessionSource::New)
+            .await
+            .unwrap();
         let output = opener.sessions.dir(&id).join("output/retained.txt");
         std::fs::write(&output, "still in use").unwrap();
         let _hold = session.jobs().hold_for_test();
@@ -873,7 +899,7 @@ mod tests {
                 kind: Kind::Open,
                 seq: 1,
             },
-            async move { TaskResult::Opened(Ok(opened((session, id)).await)) },
+            async move { TaskResult::Opened(opened((session, id)).await) },
         );
         let errors = tasks.finish(opener.sessions).await;
         assert!(
@@ -891,7 +917,8 @@ mod tests {
         let (opener, settings, preferences) = open_fixture(dir.path(), provider);
         let sessions = opener.sessions.clone();
         let (mut prior, id) = opener
-            .open(settings.clone(), preferences.clone(), None)
+            .clone()
+            .open(settings.clone(), preferences.clone(), SessionSource::New)
             .await
             .unwrap();
         prior
@@ -908,9 +935,11 @@ mod tests {
             for stage in 0..3 {
                 let mut tasks = Tasks::default();
                 let task = Task::Open(Box::new(Opening {
-                    opener: opener.clone(),
-                    settings: settings.clone(),
-                    preferences: preferences.clone(),
+                    plan: opener
+                        .clone()
+                        .prepare(settings.clone(), preferences.clone())
+                        .await
+                        .unwrap(),
                     from: if existing {
                         OpenFrom::Resume(Box::new(sessions.resume(&id).unwrap()))
                     } else if stage < 2 {
@@ -982,10 +1011,11 @@ mod tests {
                 assert_eq!(sessions.list_all().unwrap().len(), 1);
                 assert_eq!(sessions.latest().unwrap().as_ref(), Some(&id));
                 let (mut reopened, _) = opener
+                    .clone()
                     .open(
                         settings.clone(),
                         preferences.clone(),
-                        Some(sessions.resume(&id).unwrap()),
+                        SessionSource::Resume(Box::new(sessions.resume(&id).unwrap())),
                     )
                     .await
                     .unwrap();
@@ -997,10 +1027,13 @@ mod tests {
             }
         }
 
-        let next = opener.open(settings, preferences, None).await.unwrap();
+        let next = opener
+            .open(settings, preferences, SessionSource::New)
+            .await
+            .unwrap();
         let empty_id = next.1.clone();
         let mut tasks = Tasks::default();
-        let opened = opened(next).await;
+        let opened = opened(next).await.unwrap();
         tasks.spawn(open_ticket, async move { TaskResult::Opened(Ok(opened)) });
         let record_dir = sessions.dir(&empty_id);
         let unavailable = dir.path().join("temporarily-unavailable");

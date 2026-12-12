@@ -37,6 +37,7 @@ http = "1.6.0"
 httpdate = "1.0.3"
 httparse = "1.10.1"
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
+memchr = "2.8.4"
 oauth2 = { version = "5.0", default-features = false }
 percent-encoding = "2.3.2"
 regex = "1.13.2"
@@ -46,6 +47,7 @@ rusqlite = { version = "0.43", default-features = false, features = ["backup", "
 rustix = { version = "1.1.6", features = ["event", "fs", "process", "net", "stdio"] }
 rustls = { version = "0.23.48", default-features = false }
 rustls-platform-verifier = "0.7.1"
+scopeguard = { version = "1.2.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha1 = { version = "0.11.0", default-features = false }

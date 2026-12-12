@@ -5,6 +5,7 @@ use crate::tool::{
     Confinement, Status,
     test_support::{TempDir, context, wait_until_dead},
 };
+use tokio::time;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -201,6 +202,46 @@ async fn cells_keep_state_and_show_output_values_and_failures() {
         "a cell has no input"
     );
     assert_eq!(cell(&context, "pass").await.status, Status::Succeeded);
+}
+
+#[tokio::test]
+async fn a_cancelled_cell_that_ignores_interrupts_is_collected_once_before_the_next_cell() {
+    let dir = TempDir::new("python-cancel-resume");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let code = r#"
+import pathlib, signal, time
+previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+print("before-cancel", flush=True)
+pathlib.Path("ready").touch()
+while not pathlib.Path("release").exists():
+    time.sleep(0.01)
+signal.signal(signal.SIGINT, previous)
+answer = 41
+print("after-cancel")
+"#;
+    let ready = dir.path().join("ready");
+    tokio::select! {
+        output = cell(&context, code) => panic!("cell ended too early: {}", output.text),
+        result = time::timeout(Duration::from_secs(10), async {
+            while !ready.exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(context.python_inventory().contains("unavailable"));
+        }) => result.unwrap(),
+    }
+    time::pause();
+    time::sleep(Duration::from_secs(10)).await;
+    time::resume();
+    assert!(context.python_inventory().contains("still running"));
+    fs::write(dir.path().join("release"), "").unwrap();
+    let next = cell(&context, "print(answer + 1)").await;
+    assert_eq!(next.cell, Some(2), "{}", next.text);
+    let output = &next.text[..next.prefix_len.unwrap()];
+    assert_eq!(output.matches("before-cancel").count(), 1, "{output}");
+    assert_eq!(output.matches("after-cancel").count(), 1, "{output}");
+    assert!(output.ends_with("42"), "{output}");
+    assert!(next.notes.contains("cancelled"), "{}", next.notes);
+    text(&context, "print(answer)", "41").await;
 }
 
 #[tokio::test]
@@ -1670,18 +1711,16 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         },
                     })
                     .description;
-                    let case = format!("escape={escape} web_search={web_search} display={display}");
-                    assert_eq!(text.contains("sandbox: bool"), escape, "{case}");
-                    assert_eq!(text.contains("build.wait() instead"), one_turn, "{case}");
-                    assert_eq!(text.contains("def wait(self"), one_turn, "{case}");
-                    assert_eq!(
-                        text.contains("the message resumes you"),
-                        !one_turn,
-                        "{case}"
+                    let case = format!(
+                        "escape={escape} web_search={web_search} display={display} mcp={mcp}"
                     );
+                    assert_eq!(text.contains("sandbox: bool"), escape, "{case}");
+                    assert_eq!(text.contains(".wait("), one_turn, "{case}");
+                    assert_eq!(text.contains("def wait(self"), one_turn, "{case}");
                     assert!(!text.contains("def display("), "{case}");
                     assert_eq!(text.contains("returned media"), display && mcp, "{case}");
                     assert_eq!(text.contains("web_search"), web_search, "{case}");
+                    assert_eq!(text.contains("mcp."), mcp, "{case}");
                     assert_eq!(text.contains("def find("), mcp, "{case}");
                     assert_eq!(text.contains("def batch("), mcp, "{case}");
                     assert_eq!(text.contains("mcp.batch("), mcp, "{case}");
@@ -1904,7 +1943,7 @@ async fn cancelling_an_unobserved_foreground_result_stops_its_adopted_descendant
     .unwrap();
     let mut pending = super::helpers::start_program(
         &request,
-        crate::tool::output::Name::Process { cell: 1, call: 1 },
+        crate::tool::output::CommandName::Process { cell: 1, call: 1 },
         &context,
         live.progress(),
     )
@@ -2088,7 +2127,7 @@ async fn an_adopted_foreground_job_is_reachable_and_numbered_as_a_job() {
         "True",
     )
     .await;
-    let reopened = crate::tool::output::Storage::open(context.artifacts.dir()).unwrap();
+    let reopened = crate::tool::output::Storage::open(context.artifacts.dir(), None).unwrap();
     assert_eq!(
         reopened.highest_job(),
         id,
@@ -2971,10 +3010,6 @@ async fn compaction_inventory_tracks_settled_bindings_without_running_repr() {
     let inventory = context.python_inventory();
     assert!(!inventory.contains("\"name\":\"helper\""), "{inventory}");
     assert!(inventory.contains("\"kind\":\"str\""), "{inventory}");
-    {
-        let _busy = context.interpreter.slot.lock().await;
-        assert!(context.python_inventory().contains("a cell is running"));
-    }
     context.reset_python();
     assert!(context.python_inventory().contains("unavailable"));
 }
@@ -3466,7 +3501,6 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
             text.contains("survive successful completion"),
             jobs == BackgroundJobs::Keep
         );
-        assert!(text.contains("build.wait() instead"));
         assert!(text.contains("def wait(self"));
     }
 }

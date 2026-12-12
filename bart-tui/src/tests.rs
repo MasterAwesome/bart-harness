@@ -13,9 +13,7 @@ async fn headless_runs_refuse_manual_approval_before_starting() {
             panic!("chat options");
         };
         let store = Store::new(dir.path().join("auth.json"));
-        let error = chat(dir.path(), store, Client::new(), options, None)
-            .await
-            .unwrap_err();
+        let error = chat(store, options, None).await.unwrap_err();
         assert!(error.contains("manual approval"), "{error}");
     };
     refuse(&["--prompt", "go", "--approval", "manual"]).await;

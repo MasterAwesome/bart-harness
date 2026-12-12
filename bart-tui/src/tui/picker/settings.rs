@@ -9,7 +9,7 @@ use crate::tui::widgets::{
 };
 use controls::Toggle;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use termina::event::{KeyCode, KeyEvent};
 
 use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
@@ -35,6 +35,16 @@ struct Target {
     provider: String,
     model: String,
     catalog: Option<Model>,
+}
+
+impl Target {
+    fn context_change(&self, tokens: Option<ContextWindow>) -> Choice {
+        Choice::Prefer(Change::ContextWindow {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            tokens,
+        })
+    }
 }
 
 enum Interaction {
@@ -80,12 +90,21 @@ pub(in crate::tui) struct SettingsPicker {
     context: Option<Target>,
     setup: Option<Setup>,
     prompting: bool,
+    running: bool,
     pub(super) first_run: bool,
 }
 
 impl SettingsPicker {
     pub(super) fn new(preferences: Preferences, mcp_retry: Option<Change>) -> Self {
-        let select_retry = mcp_retry.is_some();
+        Self::scoped(preferences, mcp_retry, false)
+    }
+
+    pub(super) fn scoped(
+        preferences: Preferences,
+        mcp_retry: Option<Change>,
+        running: bool,
+    ) -> Self {
+        let select_retry = !running && mcp_retry.is_some();
         let mut picker = Self {
             preferences,
             mcp_retry,
@@ -94,6 +113,7 @@ impl SettingsPicker {
             context: None,
             setup: None,
             prompting: false,
+            running,
             first_run: false,
         };
         picker.refresh();
@@ -137,8 +157,21 @@ impl SettingsPicker {
         }
     }
 
+    pub(in crate::tui) fn set_running(&mut self, running: bool) {
+        if self.running == running {
+            return;
+        }
+        self.running = running;
+        if running && !matches!(self.mode, Interaction::Routing(Route::Reviewer, _)) {
+            self.mode = Interaction::Browsing;
+            self.setup = None;
+            self.menu = Menu::default();
+        }
+        self.refresh();
+    }
+
     pub(super) fn needs_context(&self) -> bool {
-        !matches!(self.mode, Interaction::Routing(..)) && self.context.is_none()
+        !self.running && !matches!(self.mode, Interaction::Routing(..)) && self.context.is_none()
     }
 
     pub(super) fn context_loaded(
@@ -256,6 +289,23 @@ impl SettingsPicker {
             title: Clean::literal(title),
             rows,
         };
+        if self.running {
+            let mut approval = approval_row(p, self.setup);
+            let hint = if p.permissions.sandbox.enabled {
+                "none runs a waiting cell · sandbox stays on"
+            } else {
+                "none skips cell approval, including a waiting cell"
+            };
+            approval.detail = if approval.detail.is_empty() {
+                Clean::literal(hint)
+            } else {
+                Clean::new(&format!("{} · {hint}", approval.detail))
+            };
+            return vec![
+                section("Permissions", vec![approval]),
+                section("UI", vec![Toggle::diffs(p).row()]),
+            ];
+        }
         vec![
             section("UI", ui_rows(p)),
             section(
@@ -440,7 +490,7 @@ impl SettingsPicker {
                 return Choice::Stay;
             }
             match key.code {
-                KeyCode::Esc => self.mode = Interaction::Browsing,
+                KeyCode::Escape => self.mode = Interaction::Browsing,
                 KeyCode::Enter => {
                     return Choice::Prefer(Change::Python(Python::Custom(input.as_str().into())));
                 }
@@ -584,7 +634,7 @@ impl SettingsPicker {
                 },
             }),
             TIER => return self.cycle_tier(backwards),
-            CONTEXT if self.context.is_some() => {
+            CONTEXT => {
                 return self.next_context_choice(backwards, setup == Some(Setup::Window));
             }
             SEARCH if self.preferences.search.is_some() => Some(Change::Search(None)),
@@ -635,6 +685,9 @@ impl SettingsPicker {
     }
 
     fn propose(&mut self, change: Change) -> Choice {
+        if change.live() {
+            return Choice::Prefer(change);
+        }
         let mut next = self.preferences.clone();
         if change.apply(&mut next).is_ok()
             && next.permissions.confinement() != self.preferences.permissions.confinement()
@@ -658,17 +711,14 @@ impl SettingsPicker {
 
     fn next_context_choice(&mut self, backwards: bool, configuring: bool) -> Choice {
         use WindowChoice::{Configure, Default, Max};
-        let Target {
-            provider,
-            model,
-            catalog,
-            ..
-        } = self.context.as_ref().expect("catalog loaded");
+        let Some(target) = &self.context else {
+            return Choice::Stay;
+        };
         let current = self
             .preferences
-            .context_override(provider, model)
+            .context_override(&target.provider, &target.model)
             .map(ContextWindow::get);
-        let maximum = maximum(catalog.as_ref());
+        let maximum = maximum(target.catalog.as_ref());
         let current = match current {
             _ if configuring => Configure,
             None => Default,
@@ -684,9 +734,9 @@ impl SettingsPicker {
         self.setup = (next == Configure).then_some(Setup::Window);
         match next {
             Configure => Choice::Stay,
-            Default => self.context_change(None),
+            Default => target.context_change(None),
             Max(value) => match ContextWindow::try_from(value) {
-                Ok(value) => self.context_change(Some(value)),
+                Ok(value) => target.context_change(Some(value)),
                 Err(error) => Choice::Refused(error),
             },
         }
@@ -698,17 +748,6 @@ impl SettingsPicker {
             .context_override(&target.provider, &target.model)
             .map(ContextWindow::get)
             .filter(|v| Some(*v) != maximum(target.catalog.as_ref()))
-    }
-
-    fn context_change(&self, tokens: Option<ContextWindow>) -> Choice {
-        let Target {
-            provider, model, ..
-        } = self.context.as_ref().expect("catalog loaded");
-        Choice::Prefer(Change::ContextWindow {
-            provider: provider.clone(),
-            model: model.clone(),
-            tokens,
-        })
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
@@ -737,7 +776,7 @@ impl SettingsPicker {
         }
     }
     fn edit_context(&mut self, key: KeyEvent) -> Choice {
-        let Interaction::Editing(editor) = &mut self.mode else {
+        let (Interaction::Editing(editor), Some(target)) = (&mut self.mode, &self.context) else {
             return Choice::Stay;
         };
         match editor.field.key(key) {
@@ -749,7 +788,7 @@ impl SettingsPicker {
                 self.mode = Interaction::Browsing;
                 Choice::Stay
             }
-            FieldOutcome::Save(tokens) => self.context_change(Some(tokens)),
+            FieldOutcome::Save(tokens) => target.context_change(Some(tokens)),
             FieldOutcome::Invalid(error) => Choice::Refused(error),
             FieldOutcome::Stay => Choice::Stay,
         }
@@ -778,7 +817,9 @@ impl SettingsPicker {
         self.setup = self
             .setup
             .filter(|setup| selected.as_deref() == Some(setup.row()));
-        self.menu.title = if self.first_run {
+        self.menu.title = if self.running {
+            "settings · live"
+        } else if self.first_run {
             "first run: check these settings"
         } else {
             "settings"
@@ -888,7 +929,7 @@ fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.into()
 }
 
-fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row> {
+fn approval_row(preferences: &Preferences, setup: Option<Setup>) -> Row {
     let permissions = &preferences.permissions;
     let mut approval = row("Approval", "", true);
     approval.options = [Mode::None, Mode::Manual, Mode::Auto]
@@ -910,14 +951,14 @@ fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row>
             )
         })
         .collect();
-    if let Some(reviewer) = permissions
-        .approval
-        .reviewer()
-        .filter(|_| permissions.approval.mode() == Mode::Auto)
-    {
+    if let Some(reviewer) = permissions.approval.reviewer() {
         approval.detail = Clean::new(&model_label(reviewer));
     }
-    let mut permissions_rows = vec![approval];
+    approval
+}
+
+fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row> {
+    let mut permissions_rows = vec![approval_row(preferences, setup)];
     permissions_rows.extend(Toggle::permissions(preferences).map(|t| t.row()));
     permissions_rows
 }
@@ -999,8 +1040,6 @@ fn target_label(change: &Change) -> Option<String> {
     Some(match change {
         Change::Sandbox(enabled) => format!("Sandbox: {}", on_off(*enabled)),
         Change::Network(network) => format!("Network: {}", on_off(*network == Network::On)),
-        Change::Approval(mode) => format!("Approval: {}", mode.name()),
-        Change::Reviewer(choice) => format!("Reviewer: {}", model_label(choice)),
         _ => return None,
     })
 }
@@ -1015,10 +1054,10 @@ fn review_text(change: &Change) -> Option<Clean> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
+    use termina::event::Modifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+        KeyEvent::new(code, Modifiers::NONE)
     }
 
     #[test]
@@ -1037,7 +1076,7 @@ mod tests {
         assert_eq!(picker.key(key(KeyCode::Enter), None), choice);
         picker.preference_failed();
         assert_eq!(picker.key(key(KeyCode::Enter), None), choice);
-        assert_eq!(picker.key(key(KeyCode::Esc), None), Choice::Stay);
+        assert_eq!(picker.key(key(KeyCode::Escape), None), Choice::Stay);
         assert_eq!(picker.preferences.python, Python::System);
     }
 
@@ -1079,7 +1118,7 @@ mod tests {
                         Route::Search => "Configure web search › choose a provider",
                     }
                 );
-                assert_eq!(picker.key(key(KeyCode::Esc), None), Choice::Back);
+                assert_eq!(picker.key(key(KeyCode::Escape), None), Choice::Back);
                 assert_eq!(picker.preferences, preferences);
                 assert_eq!(picker.menu.selected_key(), Some(name));
             }
@@ -1349,7 +1388,7 @@ mod tests {
         assert!(
             matches!(picker.key(key(KeyCode::Enter), None), Choice::Prefer(Change::ContextWindow { tokens: Some(value), .. }) if value.get() == 64000)
         );
-        picker.key(key(KeyCode::Esc), None);
+        picker.key(key(KeyCode::Escape), None);
         assert!(picker.context_row().options[0].1);
     }
 

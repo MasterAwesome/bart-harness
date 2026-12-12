@@ -5,7 +5,7 @@ use crate::tool::test_support::TempDir;
 async fn a_huge_unicode_line_shows_an_exact_prefix_and_saves_the_whole_capture() {
     let dir = TempDir::new("output-clip");
     let budget = 16 * 1024 + 3;
-    let storage = Storage::open(dir.path()).unwrap();
+    let storage = Storage::open(dir.path(), None).unwrap();
     let mut collector =
         Collector::new(budget, &storage, crate::tool::output::Name::Output(2)).unwrap();
     let line = "😀".repeat(16 * 1024);
@@ -69,7 +69,7 @@ fn one_file_stops_at_its_limit_and_says_so() {
     let dir = TempDir::new("output-file-cap");
     let mut collector = Collector::new(
         100,
-        &Storage::open(dir.path()).unwrap(),
+        &Storage::open(dir.path(), None).unwrap(),
         crate::tool::output::Name::Output(3),
     )
     .unwrap();
@@ -96,7 +96,7 @@ fn one_file_stops_at_its_limit_and_says_so() {
 #[test]
 fn numbers_continue_after_the_highest_saved_file_of_each_kind() {
     let dir = TempDir::new("output-numbers");
-    let storage = Storage::open(dir.path()).unwrap();
+    let storage = Storage::open(dir.path(), None).unwrap();
     let cell = storage.next_cell().unwrap();
     save(&storage, Name::Code(cell), b"x").unwrap();
     save(&storage, Name::Output(storage.next_cell().unwrap()), b"y").unwrap();
@@ -109,12 +109,12 @@ fn numbers_continue_after_the_highest_saved_file_of_each_kind() {
         b"z",
     )
     .unwrap();
-    save(&storage, Name::Job(7), b"w").unwrap();
+    save(&storage, Name::Command(CommandName::Job(7)), b"w").unwrap();
     assert!(
         save(&storage, Name::Code(cell), b"again").is_err(),
         "a saved file is never replaced"
     );
-    let reopened = Storage::open(dir.path()).unwrap();
+    let reopened = Storage::open(dir.path(), None).unwrap();
     assert_eq!(
         (
             reopened.next_cell().unwrap(),
@@ -130,7 +130,7 @@ fn exhausted_numbers_refuse_instead_of_wrapping() {
     let dir = TempDir::new("output-exhausted");
     fs::write(dir.path().join(format!("code-{}.py", u64::MAX)), "x").unwrap();
     fs::write(dir.path().join(format!("media-{}.png", u64::MAX)), "x").unwrap();
-    let storage = Storage::open(dir.path()).unwrap();
+    let storage = Storage::open(dir.path(), None).unwrap();
     assert!(storage.next_cell().is_err());
     assert!(storage.next_cell().is_err(), "the counter stays exhausted");
     assert!(storage.next_media().is_err());
@@ -141,7 +141,7 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
     let dir = TempDir::new("output-reopen");
     let filler = fs::File::create(dir.path().join("filler")).unwrap();
     filler.set_len(MAX_SESSION_BYTES - 2000).unwrap();
-    let storage = Storage::open(dir.path()).unwrap();
+    let storage = Storage::open(dir.path(), None).unwrap();
     let mut first = Collector::new(100, &storage, Name::Output(1)).unwrap();
     first.line("EARLY");
     first.line(&"m".repeat(3500));
@@ -149,9 +149,10 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
     assert!(!earlier.is_complete());
     let (_, _, finished) = first.finish();
     assert_eq!(finished.chars, earlier.chars);
-    let mut more = Collector::reopen(100, &storage, Name::Output(1), earlier.clone())
+    let mut more = CellFiles::reopen(100, &storage, 1, earlier.clone())
         .await
-        .unwrap();
+        .unwrap()
+        .collector;
     more.line(&"z".repeat(800));
     let (text, notes, saved) = more.finish();
     assert!(
@@ -170,20 +171,22 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
         "nothing is saved after the hole"
     );
     let dir = TempDir::new("output-resume-sequence");
-    let storage = Storage::open(dir.path()).unwrap();
+    let storage = Storage::open(dir.path(), None).unwrap();
     let mut first = Collector::new(128, &storage, Name::Output(1)).unwrap();
     first.line(&"x".repeat(500));
     let (mut combined, _, saved) = first.finish();
-    let mut short = Collector::reopen(128, &storage, Name::Output(1), saved)
+    let mut short = CellFiles::reopen(128, &storage, 1, saved)
         .await
-        .unwrap();
+        .unwrap()
+        .collector;
     short.line("middle");
     let (_, notes, saved) = short.finish();
     assert!(notes.is_empty());
     assert_eq!(saved.bytes, 508);
-    let mut last = Collector::reopen(128, &storage, Name::Output(1), saved)
+    let mut last = CellFiles::reopen(128, &storage, 1, saved)
         .await
-        .unwrap();
+        .unwrap()
+        .collector;
     last.line(&"y".repeat(700));
     last.line("SENTINEL");
     let (_, _, saved) = last.finish();
@@ -202,13 +205,13 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
 async fn raw_stream_artifacts_obey_quotas_and_report_capture_and_save_failures() {
     for failure in ["file", "session", "create", "capture"] {
         let dir = TempDir::new("raw-output-bounds");
-        let storage = Storage::open(dir.path()).unwrap();
-        let mut collector =
-            Collector::new(100, &storage, Name::Process { cell: 1, call: 1 }).unwrap();
+        let storage = Storage::open(dir.path(), None).unwrap();
         if failure == "create" {
             fs::write(dir.path().join("run-1-1.stdout"), b"existing").unwrap();
         }
-        collector.start_streams().await;
+        let mut collector =
+            CommandOutput::create(100, &storage, CommandName::Process { cell: 1, call: 1 })
+                .unwrap();
         match failure {
             "file" => {
                 let bytes = vec![b'x'; 64 * 1024];
@@ -228,7 +231,7 @@ async fn raw_stream_artifacts_obey_quotas_and_report_capture_and_save_failures()
             }
             _ => unreachable!(),
         }
-        let [stdout, _, combined] = collector.finish_streams([true; 2]).unwrap();
+        let [stdout, _, combined] = collector.finish_streams([true; 2]);
         assert!(stdout.incomplete.is_some(), "{failure}: {stdout:?}");
         assert_eq!(combined.incomplete.is_none(), failure == "create");
         let saved = fs::read(stdout.path).unwrap();
@@ -245,8 +248,12 @@ async fn raw_stream_artifacts_obey_quotas_and_report_capture_and_save_failures()
 #[test]
 fn multiline_prefix_never_resumes_after_an_omitted_unicode_character() {
     let dir = TempDir::new("output-prefix-unicode");
-    let mut collector =
-        Collector::new(5, &Storage::open(dir.path()).unwrap(), Name::Output(1)).unwrap();
+    let mut collector = Collector::new(
+        5,
+        &Storage::open(dir.path(), None).unwrap(),
+        Name::Output(1),
+    )
+    .unwrap();
     collector.line("abc");
     collector.line("😀rest");
     collector.line("TAIL");
@@ -267,8 +274,12 @@ fn display_omission_and_incomplete_capture_are_distinct_and_not_saved_as_source(
         CaptureFailure::Read(io::Error::other("lost pipe")),
     ] {
         let dir = TempDir::new("output-capture-prefix");
-        let mut collector =
-            Collector::new(4, &Storage::open(dir.path()).unwrap(), Name::Output(1)).unwrap();
+        let mut collector = Collector::new(
+            4,
+            &Storage::open(dir.path(), None).unwrap(),
+            Name::Output(1),
+        )
+        .unwrap();
         collector.line("captured");
         collector.capture_failed(failure);
         let (text, notes, saved) = collector.finish();
@@ -285,8 +296,12 @@ fn display_omission_and_incomplete_capture_are_distinct_and_not_saved_as_source(
 fn short_and_exact_budget_output_need_no_delivery_notice() {
     for budget in [6, 20] {
         let dir = TempDir::new("output-prefix-short");
-        let mut collector =
-            Collector::new(budget, &Storage::open(dir.path()).unwrap(), Name::Output(1)).unwrap();
+        let mut collector = Collector::new(
+            budget,
+            &Storage::open(dir.path(), None).unwrap(),
+            Name::Output(1),
+        )
+        .unwrap();
         collector.line("hello");
         let (text, notes, saved) = collector.finish();
         assert_eq!(text, "hello\n");

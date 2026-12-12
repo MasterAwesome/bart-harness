@@ -45,7 +45,9 @@ async fn provider_and_mcp_logout_never_cross_namespaces() {
 async fn authorized(store: &Store, endpoint: &str) -> super::Authorized {
     use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata};
     let mut manager = AuthorizationManager::new(endpoint).await.unwrap();
-    manager.with_client(crate::http_client::oauth()).unwrap();
+    manager
+        .with_client(crate::http_client::oauth().unwrap())
+        .unwrap();
     let mut metadata = AuthorizationMetadata::default();
     metadata.authorization_endpoint = endpoint.into();
     metadata.token_endpoint = endpoint.into();

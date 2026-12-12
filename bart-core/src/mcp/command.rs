@@ -179,7 +179,7 @@ pub async fn command(command: Command, config_dir: &Path, store: &Store) -> Resu
                     cwd,
                     confinement: crate::confinement::Confinement::Unrestricted,
                 },
-                &crate::http_client::new(),
+                &crate::http_client::new()?,
                 store,
             );
             let tools = get_tools(&registry, &name).await?;

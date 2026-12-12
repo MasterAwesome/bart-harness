@@ -79,7 +79,7 @@ pub struct Context {
     cell_timeout: std::time::Duration,
     modalities: std::sync::Mutex<crate::provider::Modalities>,
     python_runtime: std::sync::Mutex<crate::preferences::Python>,
-    pub diffs: std::sync::atomic::AtomicBool,
+    pub(crate) preferences: crate::preferences::State,
     turn_mode: std::sync::Mutex<TurnMode>,
     environment: std::sync::Mutex<Environment>,
     pub jobs: Arc<Jobs>,
@@ -120,6 +120,7 @@ impl Context {
         });
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(
         cwd: PathBuf,
         executable: PathBuf,
@@ -136,6 +137,7 @@ impl Context {
                 confinement,
             },
             output_budget,
+            None,
             |_| mcp,
         )
     }
@@ -143,6 +145,7 @@ impl Context {
     pub(crate) fn open_at(
         place: Place,
         output_budget: usize,
+        writer: Option<crate::record::WeakWriterHandle>,
         start: impl FnOnce(&Place) -> Arc<crate::mcp::Registry>,
     ) -> std::io::Result<Self> {
         let spill_dir = &place.spill_dir;
@@ -150,10 +153,10 @@ impl Context {
         std::fs::File::open(
             spill_dir
                 .parent()
-                .expect("the spill directory has a parent"),
+                .ok_or_else(|| std::io::Error::other("output directory has no parent"))?,
         )?
         .sync_all()?;
-        let artifacts = output::Storage::open(spill_dir)?;
+        let artifacts = output::Storage::open(spill_dir, writer)?;
         let highest_job = artifacts.highest_job();
         let mcp = start(&place);
         let Place {
@@ -171,7 +174,7 @@ impl Context {
             cell_timeout: python::CELL_TIMEOUT,
             modalities: std::sync::Mutex::new(crate::provider::Modalities::vision()),
             python_runtime: std::sync::Mutex::default(),
-            diffs: std::sync::atomic::AtomicBool::new(true),
+            preferences: crate::preferences::Current::default().into(),
             turn_mode: std::sync::Mutex::default(),
             environment: std::sync::Mutex::new(Environment {
                 confinement,
@@ -198,10 +201,6 @@ impl Context {
 
     pub fn artifacts(&self) -> Artifacts {
         Artifacts(Arc::clone(&self.artifacts))
-    }
-
-    pub(crate) fn bind_artifacts(&self, writer: crate::record::WeakWriterHandle) {
-        self.artifacts.bind(writer);
     }
 
     fn artifact_lease(&self) -> std::io::Result<Option<crate::record::WriterLease>> {
@@ -254,6 +253,17 @@ impl Context {
         self.mcp().stop();
         self.jobs.stop_all();
         self.interpreter.stop();
+    }
+
+    pub(crate) fn escape(&self) -> Escape {
+        self.confinement().escape(
+            self.preferences
+                .snapshot()
+                .effective
+                .permissions
+                .approval
+                .mode(),
+        )
     }
 
     pub fn confinement(&self) -> Confinement {
@@ -350,7 +360,10 @@ impl Context {
     }
 
     pub fn searches(&self) -> bool {
-        self.web_route().is_some()
+        self.web
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     fn web_route(&self) -> Option<WebRoute> {
@@ -361,7 +374,7 @@ impl Context {
 #[must_use]
 pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
     vec![python::definition(&python::Surface {
-        escape: context.confinement().escape() == Escape::Offered,
+        escape: context.escape() == Escape::Offered,
         mcp: context.mcp().has_enabled(),
         web_search: context.searches(),
         modalities: context.modalities(),

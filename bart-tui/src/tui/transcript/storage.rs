@@ -14,8 +14,9 @@ impl Transcript {
             let index = self.blocks.iter().position(|entry| {
                 protected.is_none_or(|(start, end)| entry.id < start || entry.id > end)
             });
-            let Some(index) = index else { break };
-            let entry = self.blocks.remove(index).expect("retained index");
+            let Some(entry) = index.and_then(|i| self.blocks.remove(i)) else {
+                break;
+            };
             self.bytes -= entry.block.bytes();
             self.rows -= entry.block.rows.len();
             removed.push(entry.id);

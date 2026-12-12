@@ -37,7 +37,7 @@ async fn redirects_keep_all_credentials_at_the_original_origin() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    let client = new();
+    let client = new().unwrap();
     for method in [reqwest::Method::GET, reqwest::Method::POST] {
         for path in ["local", "foreign"] {
             let result = client
@@ -101,7 +101,7 @@ async fn oauth_token_request_has_a_total_deadline() {
         drop(socket);
     });
     let request = tokio::spawn(async move {
-        let response = super::oauth().post(url).send().await?;
+        let response = super::oauth().unwrap().post(url).send().await?;
         let _ = send.send(());
         response.bytes().await
     });

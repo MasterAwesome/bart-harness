@@ -2,9 +2,11 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
+use super::{MAX_FRAME_BYTES, protocol::PythonMessage};
+
 pub(super) struct Reader<R> {
     inner: R,
-    pub(super) frame: Vec<u8>,
+    frame: Vec<u8>,
 }
 
 impl<R: AsyncBufRead + Unpin> Reader<R> {
@@ -15,21 +17,19 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
         }
     }
 
-    pub(super) async fn read(&mut self, limit: usize) -> io::Result<usize> {
-        loop {
-            if self.frame.len() > limit {
-                return Err(overflow(limit));
-            }
-            if self.frame.last() == Some(&b'\n') {
-                return Ok(self.frame.len());
-            }
-            if self.frame.len() == limit {
-                return Err(overflow(limit));
+    pub(super) async fn peek(&mut self) -> io::Result<Option<PythonMessage>> {
+        while self.frame.last() != Some(&b'\n') {
+            let room = MAX_FRAME_BYTES - self.frame.len();
+            if room == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("interpreter frame exceeds {MAX_FRAME_BYTES} bytes (including LF)"),
+                ));
             }
             let available = self.inner.fill_buf().await?;
             if available.is_empty() {
                 return if self.frame.is_empty() {
-                    Ok(0)
+                    Ok(None)
                 } else {
                     Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -37,20 +37,17 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
                     ))
                 };
             }
-            let length = available
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |at| at + 1);
-            let take = length.min(limit - self.frame.len());
+            let available = &available[..available.len().min(room)];
+            let take = memchr::memchr(b'\n', available).map_or(available.len(), |at| at + 1);
             self.frame.extend_from_slice(&available[..take]);
             self.inner.consume(take);
         }
+        serde_json::from_slice(&self.frame)
+            .map(Some)
+            .map_err(io::Error::other)
     }
-}
 
-fn overflow(limit: usize) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("interpreter frame exceeds {limit} bytes (including LF)"),
-    )
+    pub(super) fn consume(&mut self) {
+        self.frame.clear();
+    }
 }

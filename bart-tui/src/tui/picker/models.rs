@@ -1,7 +1,7 @@
 use crate::tui::text::Clean;
 use crate::tui::widgets::menu::{Hint, Menu, Row, Section, row};
-use crossterm::event::KeyEvent;
 use ratatui::style::Style;
+use termina::event::KeyEvent;
 
 use super::{Choice, DEFAULT_EFFORT, Entry};
 use crate::provider::{Model, Provider, Visibility};
@@ -196,12 +196,12 @@ impl ModelPicker {
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Choice {
         if let Stage::SigningIn(_, Some(url)) = &self.stage
-            && key.code == crossterm::event::KeyCode::Char('c')
+            && key.code == termina::event::KeyCode::Char('c')
             && key.modifiers.is_empty()
         {
             return Choice::CopyLoginLink(url.to_string());
         }
-        if matches!(self.stage, Stage::SigningIn(..)) && key.code != crossterm::event::KeyCode::Esc
+        if matches!(self.stage, Stage::SigningIn(..)) && key.code != termina::event::KeyCode::Escape
         {
             return Choice::Stay;
         }
@@ -394,7 +394,7 @@ fn default_effort(model: &Model) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use termina::event::{KeyCode, Modifiers};
 
     #[test]
     fn advancing_from_filtered_models_to_efforts_clears_filter() {
@@ -415,7 +415,7 @@ mod tests {
             true,
             false,
         );
-        picker.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        picker.key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
         picker.models_loaded(
             "p",
             Ok(vec![Model {
@@ -434,7 +434,7 @@ mod tests {
             }]),
         );
         picker.paste("gpt-5").unwrap();
-        picker.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        picker.key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
         assert!(
             picker.menu.selected_key().is_some(),
             "model filter must be cleared when entering efforts stage"

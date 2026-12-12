@@ -61,15 +61,47 @@ impl Transport {
         on_delta: impl Observer,
         attempts: Option<&mut Attempts<'_>>,
     ) -> Result<Assistant, Error> {
-        let transport = Self {
-            claude: self.claude.isolated(),
-            ..Self::default()
-        };
+        let transport = self.detached();
         let result = transport
             .send(client, store, request, on_delta, attempts, Scope::Isolated)
             .await;
         transport.close().await;
         result
+    }
+
+    fn detached(&self) -> Self {
+        Self {
+            claude: self.claude.isolated(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn background(
+        &self,
+        client: &Client,
+        store: &Store,
+        request: &Request<'_>,
+        log: Option<std::sync::Arc<crate::diagnostics::Log>>,
+    ) -> impl Future<Output = Result<Assistant, Error>> + use<> {
+        let transport = self.detached();
+        let client = client.clone();
+        let store = store.clone();
+        let snapshot = super::prepare::Snapshot::new(request);
+        async move {
+            let mut attempts = log.as_ref().map(|log| Attempts::new(log, 1));
+            let result = transport
+                .send(
+                    &client,
+                    &store,
+                    &snapshot.request(),
+                    |_: super::Delta<'_>| {},
+                    attempts.as_mut(),
+                    Scope::Isolated,
+                )
+                .await;
+            transport.close().await;
+            result
+        }
     }
 
     async fn send(
@@ -83,20 +115,16 @@ impl Transport {
     ) -> Result<Assistant, Error> {
         let projected = super::media::project(request);
         let request = &Request {
-            history: &projected,
+            history: super::History::Shared(&projected),
             ..*request
         };
         let mut resolved = credential(client, store, request.provider).await?;
         let mut replay = true;
         loop {
             let credential = resolved.as_ref();
-            let mut trace = attempts.as_deref_mut().map(|attempts| {
-                attempts.start(
-                    request.provider.name(),
-                    request.model,
-                    matches!(request.tools, Tools::WebSearch),
-                )
-            });
+            let mut trace = attempts
+                .as_deref_mut()
+                .map(|attempts| attempts.start(request));
             let result = match request.provider.http() {
                 None => {
                     self.claude
@@ -163,7 +191,7 @@ impl Transport {
     ) -> Result<(), Error> {
         let projected = super::media::project(request);
         let request = &Request {
-            history: &projected,
+            history: super::History::Shared(&projected),
             ..*request
         };
         match request.provider.http() {

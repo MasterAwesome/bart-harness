@@ -87,8 +87,10 @@ impl Answers {
         if let Some(answer) = std::mem::take(&mut self.current).finish() {
             self.bytes += answer.len();
             self.history.push_back(answer);
-            while self.history.len() > MAX_ANSWERS || self.bytes > MAX_BYTES {
-                self.bytes -= self.history.pop_front().expect("answer over budget").len();
+            while (self.history.len() > MAX_ANSWERS || self.bytes > MAX_BYTES)
+                && let Some(oldest) = self.history.pop_front()
+            {
+                self.bytes -= oldest.len();
             }
         }
     }
@@ -100,14 +102,12 @@ impl Answers {
     pub(super) fn get(&self, index: usize) -> Result<&str, LookupError> {
         let current = self.current.source();
         let count = (self.history.len() + usize::from(current.is_some())).min(MAX_ANSWERS);
-        if index >= count {
-            return Err(LookupError::OutOfRange(count));
-        }
         current
             .into_iter()
             .chain(self.history.iter().rev().map(Answer::source))
+            .take(MAX_ANSWERS)
             .nth(index)
-            .expect("answer index in range")
+            .unwrap_or(Err(LookupError::OutOfRange(count)))
     }
 }
 

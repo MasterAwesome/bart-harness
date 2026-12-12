@@ -2,16 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{sync::OwnedMutexGuard, time};
+use tokio::sync::OwnedMutexGuard;
 
-use super::{
-    Context, Definition, Output, Run,
-    output::{Collector, Name},
-    parse_arguments,
-};
-use capture::{Capture, Earlier, EarlierNotes, Effects, Participation, denied_prior};
+use super::{Context, Definition, Output, Run, output::CellFiles, parse_arguments};
+use capture::{Capture, Earlier, EarlierNotes, Participation, denied_prior};
 pub(in crate::tool) use host::Interpreter;
-use host::{End, Lease, Slot, start_cell};
+use host::{End, Outcome, Slot};
 
 mod capture;
 mod escape;
@@ -439,7 +435,6 @@ pub(super) fn definition(surface: &Surface) -> Definition {
 
 fn helper_configuration(context: &Context) -> Value {
     json!({
-        "escape": context.confinement().escape() == super::Escape::Offered,
         "one_turn": context.turn_mode().one_turn(),
         "saved_dir": context.spill_dir,
         "request_bytes": MAX_FRAME_BYTES,
@@ -456,16 +451,16 @@ fn helper_configuration(context: &Context) -> Value {
     })
 }
 
-pub(super) async fn call(
+pub(super) fn call(
     arguments: &Value,
     id: &str,
     context: &Arc<Context>,
     live: &Run,
     gate: Option<&mut crate::approval::Gate<'_>>,
-) -> Output {
-    run(arguments, id, context, live, gate)
-        .await
-        .unwrap_or_else(Output::error)
+) -> impl Future<Output = Output> + Send {
+    use futures_util::TryFutureExt as _;
+
+    run(arguments, id, context, live, gate).unwrap_or_else(Output::error)
 }
 
 enum Refusal {
@@ -486,19 +481,15 @@ async fn run(
     let arguments = Arguments::parse(arguments)?;
     let cell_timeout = context.cell_timeout;
     let mut review = CellReview { id, context, gate };
-    let (mut slot, prior) =
-        match prepared_slot(&arguments, id, context, live, review.gate.as_deref_mut()).await {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Ok(denied_prior(refusal)),
-        };
-    let collector =
-        Collector::open_cell(context.output_budget, &context.artifacts, &arguments.code)
-            .await
-            .map_err(|error| format!("cannot create the output file: {error}"))?;
-    let path = collector.path().to_path_buf();
-    live.progress().file(&path);
-    let effects = Effects::new(&collector);
-    let mut capture = Capture::new(collector, effects, live);
+    let (slot, prior) = match prepared_slot(&arguments, live, &mut review).await {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(denied_prior(refusal)),
+    };
+    let files = CellFiles::open(context.output_budget, &context.artifacts, &arguments.code)
+        .await
+        .map_err(|error| format!("cannot create the output file: {error}"))?;
+    let mut capture = Capture::new(files, live);
+    live.progress().file(capture.collector.path());
     if let Some(earlier) = &prior {
         capture
             .collector
@@ -518,41 +509,11 @@ async fn run(
             notes: output.notes,
         }
     });
-    let (running, note) = match start_cell(
-        &mut slot,
-        arguments.restart,
-        context,
-        live.progress(),
-        review.gate.as_deref_mut(),
-    )
-    .await
-    {
-        Ok(started) => started,
-        Err(error) => {
-            capture.collector.discard();
-            return Err(bart!(Cell, "cell[{}] not started; {error}", capture.cell));
-        }
-    };
-    let mut lease = Lease {
-        stopped: Arc::clone(&context.interpreter.stopped),
-        slot: Some(slot),
-        running: Some(running),
-        capture: Some(capture),
-    };
-    let started = time::Instant::now();
-    let deadline = started + cell_timeout;
-    let end = lease
-        .running
-        .as_mut()
-        .expect("leased until finished")
-        .cell(
-            Some(&arguments.code),
-            deadline,
-            lease.capture.as_mut().expect("leased capture"),
-            &mut review,
-        )
-        .await;
-    let capture = lease.finish(&end);
+    let cell = capture.cell;
+    let (Outcome { capture, end }, note) =
+        host::start_cell(slot, capture, &arguments, live, &mut review)
+            .await
+            .map_err(|error| bart!(Cell, "cell[{cell}] not started; {error}"))?;
     Ok(capture
         .finish(
             end,
@@ -566,27 +527,25 @@ async fn run(
 
 async fn prepared_slot(
     arguments: &Arguments,
-    id: &str,
-    context: &Arc<Context>,
     live: &Run,
-    mut gate: Option<&mut crate::approval::Gate<'_>>,
+    review: &mut CellReview<'_, '_>,
 ) -> Result<(OwnedMutexGuard<Slot>, Option<Earlier>), Refusal> {
+    let context = review.context;
     let mut prior = None;
-    let mut slot = Arc::clone(&context.interpreter.slot).lock_owned().await;
-    context.interpreter.apply_reset(&mut slot);
-    let reviewed = gate
+    let slot = context.interpreter.acquire().await;
+    let reviewed = review
+        .gate
         .as_ref()
-        .is_some_and(|gate| gate.approval.mode() != crate::approval::Mode::None);
-    if !reviewed
-        && arguments.restart
-        && let Some((capture, end)) = slot.cancelled.take()
-    {
-        let end = if matches!(end, End::TimedOut) {
-            End::Discarded
-        } else {
-            end
-        };
-        prior = Some(Earlier {
+        .is_some_and(|gate| gate.mode() != crate::approval::Mode::None);
+    let (mut slot, earlier) = host::collect(slot, arguments.restart && !reviewed, live, review)
+        .await
+        .map_err(|reason| Refusal::Denied {
+            earlier: None,
+            reason,
+        })?;
+    if let Some(Outcome { capture, end }) = earlier {
+        let settled = matches!(end, End::Done { .. } | End::Cancelled);
+        let earlier = Earlier {
             cell: capture.cell,
             continued: capture.continued,
             output: Box::new(
@@ -594,38 +553,26 @@ async fn prepared_slot(
                     .finish(end, context.cell_timeout, Participation::Waited, None, None)
                     .await,
             ),
-        });
-    }
-    if (reviewed || !arguments.restart)
-        && (slot.cancelled.is_some() || slot.running.as_ref().is_some_and(|r| r.busy.is_some()))
-    {
-        let (collected_slot, earlier, settled) =
-            collect_earlier(slot, id, context, live, gate.as_deref_mut())
-                .await
-                .map_err(|reason| Refusal::Denied {
-                    earlier: None,
-                    reason,
-                })?;
-        slot = collected_slot;
+        };
         if !settled && !arguments.restart {
-            if let Some(gate) = gate.as_mut() {
+            if let Some(gate) = review.gate.as_mut() {
                 gate.stopped = true;
             }
             return Err(Refusal::Unsettled(earlier));
         }
         prior = Some(earlier);
     }
-    if context
-        .interpreter
-        .stopped
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    if context.interpreter.is_stopped() {
         return Err(Refusal::Denied {
             earlier: prior,
             reason: bart!(const NotRun, "session stopped").into(),
         });
     }
-    if let Some(gate) = gate.filter(|g| g.approval.mode() != crate::approval::Mode::None) {
+    if let Some(gate) = review
+        .gate
+        .as_deref_mut()
+        .filter(|g| g.mode() != crate::approval::Mode::None)
+    {
         drop(slot);
         let prompt = format!(
             "Python cell{}:\n{}\n",
@@ -636,7 +583,7 @@ async fn prepared_slot(
             },
             arguments.code
         );
-        if let Err(reason) = gate.check(id, json!({
+        if let Err(reason) = gate.check(review.id, json!({
             "code": arguments.code, "restart": arguments.restart,
             "cwd": context.cwd, "confinement": format!("{:?}", context.confinement()),
             "active_jobs": context.live.jobs().iter().filter(|job| job.state == super::LiveState::Running).map(|job| json!({"id": job.job, "command": job.title})).collect::<Vec<_>>(),
@@ -644,94 +591,15 @@ async fn prepared_slot(
         }), &prompt).await {
             return Err(Refusal::Denied { earlier: prior, reason });
         }
-        slot = Arc::clone(&context.interpreter.slot).lock_owned().await;
-    }
-    if context
-        .interpreter
-        .stopped
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        return Err(Refusal::Denied {
-            earlier: prior,
-            reason: bart!(const NotRun, "session stopped").into(),
-        });
+        slot = context.interpreter.acquire().await;
+        if context.interpreter.is_stopped() {
+            return Err(Refusal::Denied {
+                earlier: prior,
+                reason: bart!(const NotRun, "session stopped").into(),
+            });
+        }
     }
     Ok((slot, prior))
-}
-
-async fn collect_earlier(
-    mut slot: OwnedMutexGuard<Slot>,
-    id: &str,
-    context: &Arc<Context>,
-    live: &Run,
-    gate: Option<&mut crate::approval::Gate<'_>>,
-) -> Result<(OwnedMutexGuard<Slot>, Earlier, bool), String> {
-    let cancelled = slot.cancelled.take();
-    let (capture, settled) = if let Some((mut capture, end)) = cancelled {
-        capture.stream.redirect(live.progress());
-        (capture, Some(end))
-    } else {
-        let busy = slot
-            .running
-            .as_ref()
-            .and_then(|running| running.busy.clone())
-            .ok_or_else(|| "cannot collect earlier cell: it is not running".to_owned())?;
-        let collector = Collector::reopen(
-            context.output_budget,
-            &context.artifacts,
-            Name::Output(busy.cell),
-            busy.saved,
-        )
-        .await
-        .map_err(|e| format!("cannot collect cell[{}]: {e}", busy.cell))?;
-        let effects = Effects {
-            processes: busy.processes,
-            ..Effects::new(&collector)
-        };
-        (Capture::continuation(collector, effects, live), None)
-    };
-    let cell = capture.cell;
-    let continued = capture.continued;
-    let running = slot.running.take();
-    let mut lease = Lease {
-        stopped: Arc::clone(&context.interpreter.stopped),
-        slot: Some(slot),
-        running,
-        capture: Some(capture),
-    };
-    let cell_timeout = context.cell_timeout;
-    let end = match settled {
-        Some(end) if !matches!(end, End::TimedOut) => end,
-        _ => {
-            lease
-                .running
-                .as_mut()
-                .expect("busy interpreter")
-                .cell(
-                    None,
-                    time::Instant::now() + cell_timeout,
-                    lease.capture.as_mut().expect("leased capture"),
-                    &mut CellReview { id, context, gate },
-                )
-                .await
-        }
-    };
-    let settled = matches!(end, End::Done { .. } | End::Cancelled);
-    let earlier = Earlier {
-        cell,
-        continued,
-        output: Box::new(
-            lease
-                .finish(&end)
-                .finish(end, cell_timeout, Participation::Waited, None, None)
-                .await,
-        ),
-    };
-    Ok((
-        Arc::clone(&context.interpreter.slot).lock_owned().await,
-        earlier,
-        settled,
-    ))
 }
 
 #[cfg(test)]

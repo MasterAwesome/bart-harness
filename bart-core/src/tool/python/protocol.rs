@@ -11,6 +11,7 @@ pub(super) enum HostMessage<'a> {
         code: &'a str,
         web_search: bool,
         diffs: bool,
+        escape: bool,
     },
     Result(Value),
     Error(&'a str),

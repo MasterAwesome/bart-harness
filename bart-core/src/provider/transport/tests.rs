@@ -35,7 +35,7 @@ impl Fixture {
             provider,
             transport: Transport::default(),
             store,
-            client: crate::http_client::new(),
+            client: crate::http_client::new().unwrap(),
             headers,
         }
     }
@@ -98,7 +98,7 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
     Request {
         provider,
         model: "m",
-        history,
+        history: crate::provider::History::Slice(history),
         instructions: "",
         tools: Tools::Functions(&[]),
         reasoning_effort: None,
@@ -237,7 +237,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
         crate::provider::commit_identity(&store, original.name(), Some(command), None)
             .await
             .unwrap();
-        let client = crate::http_client::new();
+        let client = crate::http_client::new().unwrap();
         let send = async |provider: &Provider| {
             let history = [Message::User("hi".into())];
             stream(

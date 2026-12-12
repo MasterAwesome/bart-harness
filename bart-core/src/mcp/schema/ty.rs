@@ -136,12 +136,13 @@ impl<'a> Ty<'a> {
         {
             return out.swap_remove(i);
         }
-        match out.len() {
-            0 if union => Self::Never,
-            0 => Self::Any,
-            1 => out.pop().unwrap(),
-            _ if union => Self::Union(out),
-            _ => Self::Intersection(out),
+        if out.len() < 2 {
+            out.pop()
+                .unwrap_or(if union { Self::Never } else { Self::Any })
+        } else if union {
+            Self::Union(out)
+        } else {
+            Self::Intersection(out)
         }
     }
 

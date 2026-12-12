@@ -51,7 +51,7 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
         provider,
         model: "m",
         instructions: "instructions",
-        history,
+        history: crate::provider::History::Slice(history),
         tools: Tools::Functions(&[]),
         reasoning_effort: None,
         summaries: false,
@@ -71,8 +71,8 @@ fn service_tier_on_the_wire() {
     for tier in [None, Some("priority"), Some("turbo")] {
         request.service_tier = tier;
         let snapshot = super::super::prepare::Snapshot::new(&request);
-        let options = responses::options(&snapshot.request(&[]));
-        let payload = options.payload(Vec::new());
+        let options = responses::options(&snapshot.request());
+        let payload = options.payload(&request, 0).unwrap();
         let body = serde_json::to_value(&payload).unwrap();
         assert_eq!(body.get("service_tier"), tier.map(|t| json!(t)).as_ref());
     }
@@ -243,7 +243,7 @@ async fn serve() -> (String, Frames) {
 async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let (origin, frames) = serve().await;
     let provider = provider(&origin);
-    let client = crate::http_client::new();
+    let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("auth.json"));
@@ -280,7 +280,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
         let mut request = request(&provider, history);
         request.reasoning_effort = effort;
         let options = super::options(&request);
-        Value::Array(options.input(&request, 0).unwrap())
+        serde_json::to_value(options.payload(&request, 0).unwrap()).unwrap()["input"].take()
     };
 
     transport.begin_turn().await.unwrap();
@@ -292,7 +292,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let called = stream(&history, None).await;
     history.extend([
         Message::Assistant(called),
-        Message::ToolResult(ToolResult {
+        Message::from(ToolResult {
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -457,7 +457,7 @@ async fn proxy_child() {
     let store = Store::new(dir.path().join("auth.json"));
     save_account(&store, "account").await;
     let transport = Transport::default();
-    let client = crate::http_client::new();
+    let client = crate::http_client::new().unwrap();
     let _ = transport.prewarm(&client, &store, &request).await;
     let _ = transport
         .stream(&client, &store, &request, |_: super::Delta<'_>| {}, None)
@@ -512,7 +512,7 @@ async fn websocket_error_event_with_context_overflow_classifies_as_overflow() {
     let transport = Transport::default();
     let error = transport
         .stream(
-            &crate::http_client::new(),
+            &crate::http_client::new().unwrap(),
             &store,
             &request,
             |_: super::Delta<'_>| {},
@@ -566,7 +566,7 @@ async fn websocket_upgrade_refusal_without_content_length_and_many_headers_prese
     let transport = Transport::default();
     let error = transport
         .stream(
-            &crate::http_client::new(),
+            &crate::http_client::new().unwrap(),
             &store,
             &request,
             |_: super::Delta<'_>| {},
@@ -626,7 +626,7 @@ async fn truncated_websocket_upgrade_refusal_does_not_trigger_context_overflow()
     let transport = Transport::default();
     let error = transport
         .stream(
-            &crate::http_client::new(),
+            &crate::http_client::new().unwrap(),
             &store,
             &request,
             |_: super::Delta<'_>| {},
@@ -703,7 +703,7 @@ async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode()
     let transport = Transport::default();
     let error = transport
         .stream(
-            &crate::http_client::new(),
+            &crate::http_client::new().unwrap(),
             &store,
             &request,
             |_: super::Delta<'_>| {},
@@ -841,7 +841,7 @@ async fn ping_only_websocket_still_hits_idle_timeout() {
 async fn startup_prewarm_turn_state_survives_first_turn_and_resets_next_turn() {
     let (origin, frames) = serve().await;
     let provider = provider(&origin);
-    let client = crate::http_client::new();
+    let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("auth.json"));
@@ -949,7 +949,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
             let token = format!("http-route-{post_count}");
             let msg = json!({"type":"message","id":format!("msg_{post_count}"),"role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]});
             let done_item = json!({"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":msg});
-            let mut comp = completed("gpt-6.1-terra", &[msg]);
+            let mut comp = completed("fixture-model", &[msg]);
             comp["response"]["id"] = format!("resp_http_{post_count}").into();
             let sse = format!("data: {done_item}\n\ndata: {comp}\n\n");
             let resp = format!(
@@ -961,7 +961,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
     });
 
     let provider = provider(&origin);
-    let client = crate::http_client::new();
+    let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("auth.json"));
@@ -969,7 +969,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
 
     let history = [Message::User("hello".into())];
     let mut req = request(&provider, &history);
-    req.model = "gpt-6.1-terra";
+    req.model = "fixture-model";
     req.service_tier = Some("priority");
 
     transport.begin_turn().await.unwrap();
@@ -1001,7 +1001,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
     assert!(has(&posts[0].0, "user-agent: bart"));
     assert!(has(
         &posts[0].0,
-        "x-codex-routing-hint: model=gpt-6.1-terra;tier=priority"
+        "x-codex-routing-hint: model=fixture-model;tier=priority"
     ));
     assert!(
         !posts[0]
@@ -1018,7 +1018,7 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
     );
 
     let raw = &posts[0].1;
-    let p_model = raw.find(r#""model":"gpt-6.1-terra""#).unwrap();
+    let p_model = raw.find(r#""model":"fixture-model""#).unwrap();
     let p_tier = raw.find(r#""service_tier":"priority""#).unwrap();
     let p_input = raw.find(r#""input":["#).unwrap();
     assert!(p_model < p_tier && p_tier < p_input, "{raw}");
@@ -1088,7 +1088,7 @@ fn responses_custom_python_gating_stream_and_replay() {
             req.tools = Tools::Functions(&tools);
             req.tool_input = mode;
             let options = responses::options(&req);
-            let body = serde_json::to_value(options.payload(vec![])).unwrap();
+            let body = serde_json::to_value(options.payload(&req, 0).unwrap()).unwrap();
             assert_eq!(body["tools"][0]["type"], "function");
             assert_eq!(body["tools"][1]["type"], expected);
         }
@@ -1130,7 +1130,7 @@ fn responses_custom_python_gating_stream_and_replay() {
     assert_eq!(tool_bytes, "%restart\nprint(1)".len());
     let history = vec![
         Message::Assistant(assistant),
-        Message::ToolResult(ToolResult {
+        Message::from(ToolResult {
             activities: crate::tool::Activities::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -1147,13 +1147,14 @@ fn responses_custom_python_gating_stream_and_replay() {
     let mut suffix_req = request(&other, &history);
     suffix_req.tool_input = InputMode::Custom;
     let options = responses::options(&suffix_req);
-    let suffix_items = options.input(&suffix_req, 1).unwrap();
-    assert_eq!(suffix_items[0]["type"], "custom_tool_call_output");
+    let suffix = serde_json::to_value(options.payload(&suffix_req, 1).unwrap()).unwrap();
+    assert_eq!(suffix["input"][0]["type"], "custom_tool_call_output");
 
     let mut req = request(&other, &history);
     req.tool_input = InputMode::Function;
     let options = responses::options(&req);
-    let items = options.input(&req, 0).unwrap();
+    let body = serde_json::to_value(options.payload(&req, 0).unwrap()).unwrap();
+    let items = &body["input"];
     assert_eq!(items[0]["type"], "function_call");
     assert_eq!(
         serde_json::from_str::<Value>(items[0]["arguments"].as_str().unwrap()).unwrap(),

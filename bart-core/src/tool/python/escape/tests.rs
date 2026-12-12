@@ -45,7 +45,7 @@ async fn ask(
 ) -> Result<(), String> {
     let context = Arc::new(context(
         project.path(),
-        Confinement::Jailed(Network::On, Escape::Offered),
+        Confinement::Jailed(Network::On),
         1000,
     ));
     let client = reqwest::Client::new();
@@ -53,7 +53,9 @@ async fn ask(
     let mut reviewer = Reviewer::new("test");
     let mut journal =
         crate::agent::Journal::of(vec![Message::User("commit the fix".to_owned().into())]);
-    let approval = approval(mode);
+    context
+        .preferences
+        .modify(|p| p.effective.permissions.approval = approval(mode));
     let mut gate = Gate {
         client: &client,
         store: &store,
@@ -62,7 +64,7 @@ async fn ask(
         interactive,
         report,
         stopped: false,
-        approval: &approval,
+        preferences: &context.preferences,
     };
     let mut review = CellReview {
         id: "test",
@@ -83,10 +85,10 @@ async fn ask(
 #[test]
 fn escape_is_offered_exactly_in_a_jail_whose_approval_someone_gives() {
     for (enabled, mode, escape) in [
-        (false, Mode::Manual, None),
-        (true, Mode::None, Some(Escape::Withheld)),
-        (true, Mode::Manual, Some(Escape::Offered)),
-        (true, Mode::Auto, Some(Escape::Offered)),
+        (false, Mode::Manual, Escape::Withheld),
+        (true, Mode::None, Escape::Withheld),
+        (true, Mode::Manual, Escape::Offered),
+        (true, Mode::Auto, Escape::Offered),
     ] {
         let permissions = crate::preferences::Permissions {
             approval: approval(mode),
@@ -96,13 +98,8 @@ fn escape_is_offered_exactly_in_a_jail_whose_approval_someone_gives() {
             },
         };
         let confinement = permissions.confinement().unwrap();
-        assert_eq!(
-            confinement,
-            escape.map_or(Confinement::Unrestricted, |escape| {
-                Confinement::Jailed(Network::Off, escape)
-            }),
-            "{enabled} {mode:?}"
-        );
+        assert_eq!(confinement.jailed(), enabled);
+        assert_eq!(confinement.escape(mode), escape, "{enabled} {mode:?}");
     }
 }
 

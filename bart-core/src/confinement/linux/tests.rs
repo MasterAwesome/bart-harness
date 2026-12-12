@@ -7,7 +7,7 @@ async fn launch_child(root: &Path) {
     let project = root.join("project");
     let context = crate::tool::test_support::context(
         &project,
-        crate::tool::Confinement::Jailed(Network::On, crate::tool::Escape::Withheld),
+        crate::tool::Confinement::Jailed(Network::On),
         1000,
     );
     let accepted = tools(&project).unwrap();
