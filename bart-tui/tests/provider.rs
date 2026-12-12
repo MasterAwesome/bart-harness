@@ -1,22 +1,9 @@
-use std::process::Command;
+mod fixtures;
 
 #[test]
 fn providers_stream_tool_round_trips_over_their_real_boundaries() {
     for fixture in ["claude.py", "http_protocols.py"] {
-        let output = Command::new("python3")
-            .arg(format!(
-                "{}/tests/fixtures/{fixture}",
-                env!("CARGO_MANIFEST_DIR")
-            ))
-            .arg(env!("CARGO_BIN_EXE_bart"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{fixture}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        fixtures::run(fixture, &[]);
     }
 }
 
@@ -31,7 +18,7 @@ fn key_command_login_verifies_before_writing_and_stores_the_binding_not_the_key(
     std::fs::write(&secret_path, secret).unwrap();
     let key_file = secret_path.to_str().unwrap();
     let bart = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_bart"))
+        let output = std::process::Command::new(fixtures::BART)
             .args(args)
             .env("XDG_CONFIG_HOME", dir.path().join("config"))
             .env("XDG_STATE_HOME", dir.path().join("state"))
