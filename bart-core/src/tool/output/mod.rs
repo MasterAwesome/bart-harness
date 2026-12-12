@@ -13,6 +13,8 @@ pub(in crate::tool) const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CONTINUATIONS: usize = 16_384;
+const LARGE_CELL_PREVIEW: usize = 12 * 1024;
+const PARTIAL_LINE_PREVIEW: usize = 8 * 1024;
 
 pub(crate) mod runs;
 
@@ -525,6 +527,7 @@ pub(in crate::tool) struct Collector {
     bytes: usize,
     chars: usize,
     overflowed: bool,
+    preview: bool,
     previous_bytes: usize,
     resumed: bool,
     name: Name,
@@ -551,6 +554,7 @@ impl Collector {
             bytes: 0,
             chars: 0,
             overflowed: false,
+            preview: false,
             previous_bytes: 0,
             resumed: false,
             name,
@@ -621,7 +625,9 @@ impl Collector {
             let _lease = lease;
             let cell = storage.next_cell()?;
             save(&storage, Name::Code(cell), code.as_bytes())?;
-            Self::new(budget, &storage, Name::Output(cell))
+            let mut collector = Self::new(budget, &storage, Name::Output(cell))?;
+            collector.preview = true;
+            Ok(collector)
         })
         .await
         .map_err(io::Error::other)?
@@ -815,7 +821,8 @@ impl Collector {
         self.budget
     }
 
-    pub(in crate::tool) fn room(&self) -> usize {
+    pub(in crate::tool) fn reserve_page(&mut self) -> usize {
+        self.preview = false;
         self.budget.saturating_sub(self.bytes - self.previous_bytes)
     }
 
@@ -914,6 +921,17 @@ impl Collector {
         let saved = self.saved();
         let mut notes = String::new();
         if self.overflowed {
+            if self.preview && saved.is_complete() {
+                if self.bytes > self.budget.saturating_mul(2) {
+                    truncate_prefix(&mut self.head, LARGE_CELL_PREVIEW);
+                } else {
+                    let line_start = self.head.rfind('\n').map_or(0, |i| i + 1);
+                    let end = self
+                        .head
+                        .floor_char_boundary(line_start + PARTIAL_LINE_PREVIEW);
+                    self.head.truncate(end);
+                }
+            }
             let shown = self.previous_bytes + self.head.len();
             let cell = self.cell();
             let (shown, recovery) = cell.map_or((shown, Recovery::Unsaved(cell)), |cell| {

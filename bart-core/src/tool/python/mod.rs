@@ -166,6 +166,7 @@ def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -
         read("server.log", offset=-40)             # last 40 lines (negative offset counts from end)
         config = json.loads(read("config.json"))   # silent, for processing
 
+    Very long lines are shortened in the view only. Assign the result to get the full text.
     If the file does not exist, prints [Bart read: <path>: file or symlink target not found]
     (with nearby entries) and returns None without stopping the cell. Raises BartError for NUL bytes, invalid UTF-8,
     non-regular files, or more than {data_mib} MiB requested; it never returns partial text."""
@@ -232,14 +233,15 @@ def run(argv: Sequence[str | PathLike[str]], *, check: bool, timeout: float = {d
         run(["make"], check=True, tail=20)                       # labeled exit code + last 20 lines of combined output
         data = json.loads(run(["cargo", "metadata", "--format-version=1"], check=True).stdout)   # assigned: silent
 
-    The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr (sliced by
-    head=/tail= when set; full output stays on .output/.stdout/.stderr and cell[N].run[M]).
+    The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr.
+    head=/tail= select lines, shortening very long ones. By default large logs show the beginning and end.
+    For failures, a matching diagnostic from the omitted region may also appear.
+    An assigned Result has .output, .stdout and .stderr. Saved logs are Paths.
+    To filter a previous log, use lines = cell[N].run[M].read_text().splitlines().
     check is required on every call: pass check=True to raise RunError and stop the cell on a
     nonzero exit or signal (its .result holds the outcome and captured output; the error message
-    is its view; long failures show head + [Bart run: cell[N].run[M] N bytes omitted] + tail;
-    read(cell[N].run[M]) inspects the rest), or check=False for probes to inspect an expected
-    nonzero result. Like a shell, a
-    program that cannot start exits 127 (not found) or 126 (cannot execute). Timeouts and
+    is its view), or check=False for probes to inspect an expected
+    nonzero result. A program that cannot start exits 127 (not found) or 126 (cannot execute). Timeouts and
     unknown outcomes always raise.
     bool(r) is true for exit 0.
     A failing run whose view is not shown is reported after the cell's output.
@@ -247,25 +249,27 @@ def run(argv: Sequence[str | PathLike[str]], *, check: bool, timeout: float = {d
     os.chdir and os.environ do not change that. cwd= selects a directory (relative paths
     resolve from the session directory); env= overrides variables. Neither changes the
     defaults for later commands or expands sandbox access.
-    Anything that may take over ~60s goes in bg_run; timeout ({min}-{max}s) is a safety limit,
-    not a way to wait. Processes the program leaves running become a background job, named by
-    r.retained_job.{run_doc}"""
+    The timeout ({min}-{max}s) is a safety limit. Processes the program leaves running become
+    a background job, named by r.retained_job.{run_doc}"""
 
 def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
            cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{bg_escape}) -> Job:
-    """Start a long-running program without waiting; prints [Bart job: job[ID] started].
+    """Start a command without waiting; prints [Bart job: job[ID] started].
     build or print(build) shows [Bart job: job[ID] running] (or exit E), then its output so far.
     Completion shows [Bart job: job[ID] exit 0 after 0.3s; make test].
-    Use it, not subprocess or run(timeout=...), for servers, watchers, delegated processes, and
-    builds or tests over ~60s. Do not redirect bg_run output to files.
+    Use it for long-running commands such as builds, tests, and servers, or for commands
+    that can run alongside other work.
 
         build = bg_run(["cargo", "test", "--locked"])
         server = bg_run(["npm", "run", "dev"], notify=r"listening on")
 
-    A message arrives when the job ends, and once when a line of its output first matches
-    notify (a Rust regex: no look-around or backreferences). Meanwhile do independent work.
+    A message arrives when the job ends, and once when a captured stdout or stderr line
+    first matches notify (a Rust regex: no look-around or backreferences). Do independent
+    work while the job runs. Logs written directly to a file are not captured and cannot
+    trigger notify.
     {ending}
-    Do not poll with sleep, wait scripts, or repeated read() / status checks.
+    Do not poll a background job with sleep loops, wait scripts, or repeated status checks.
+    Large job views show the beginning and end. Use read(job[ID], offset=-50) for more.
     build.output/stdout/stderr raise until it ends.
     build.kill() stops it. job[ID] is the same Job, also after an interpreter restart.
     No shell and no time limit; cwd and env as in run.{bg_doc}"""

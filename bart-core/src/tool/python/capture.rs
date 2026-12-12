@@ -264,7 +264,7 @@ pub(super) fn conclude(
                     "{}",
                     bart!(
                         Cell,
-                        "{earlier} timed out after {}s and is still running; the next call waits for it, or pass restart: true",
+                        "{earlier} timed out after {}s and is still running; the next call waits for it, or restart the interpreter to discard it",
                         timeout.as_secs()
                     )
                 )
@@ -274,7 +274,7 @@ pub(super) fn conclude(
                     "{}",
                     bart!(
                         NotRun,
-                        "{earlier} is still running after {}s more; call again to keep waiting, or pass restart: true",
+                        "{earlier} is still running after {}s more; call again to keep waiting, or restart the interpreter to discard it",
                         timeout.as_secs()
                     )
                 )

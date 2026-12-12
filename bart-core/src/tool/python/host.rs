@@ -371,7 +371,7 @@ impl Running {
                                 },
                             }
                         }
-                        capture.collector.room().saturating_sub(capture.stream.pending_bytes())
+                        capture.collector.reserve_page().saturating_sub(capture.stream.pending_bytes())
                     } else { 0 };
                     if let Some(early) = early {
                         early

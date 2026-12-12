@@ -526,6 +526,31 @@ async fn json_stdout_survives_long_lines_in_tool_results_and_saved_output() {
 }
 
 #[tokio::test]
+async fn oversized_prints_keep_a_contiguous_cursor_and_honor_requested_pages() {
+    let dir = TempDir::new("preview-pages");
+    let budget = crate::tool::OUTPUT_BUDGET_BYTES;
+    let context = session(dir.path(), Confinement::Unrestricted, budget);
+    for (number, source) in [
+        (1, "print('界' * 22000)"),
+        (3, "for n in range(30000): print(n)"),
+    ] {
+        let first = Box::pin(cell(&context, source)).await;
+        let prefix = &first.text[..first.prefix_len.unwrap()];
+        let full = fs::read_to_string(&first.saved.as_ref().unwrap().path).unwrap();
+        assert!(full.starts_with(prefix));
+        assert!(!prefix.is_empty() && prefix.len() < budget / 2);
+        let next = Box::pin(cell(
+            &context,
+            &format!("part = cell[{number}].remaining()\npart\nprint('x' * 150000)"),
+        ))
+        .await;
+        let page = next.text.split_once("[Bart output:").unwrap().0;
+        assert!(page.len() > budget / 2);
+        assert!(full[prefix.len()..].starts_with(page.trim_end_matches('\n')));
+    }
+}
+
+#[tokio::test]
 async fn long_output_is_bounded_and_saved() {
     let dir = TempDir::new("python-shape");
     let context = session(dir.path(), Confinement::Unrestricted, 2000);
@@ -1980,7 +2005,7 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
     let waited = call(&json!({"code": "print('never')"}), &context).await;
     assert_eq!(
         waited.text,
-        "[Bart cell: cell[1] output continues]\n[Bart not run: cell[1] is still running after 1s more; call again to keep waiting, or pass restart: true]"
+        "[Bart cell: cell[1] output continues]\n[Bart not run: cell[1] is still running after 1s more; call again to keep waiting, or restart the interpreter to discard it]"
     );
     assert_eq!(
         waited.cell, None,
@@ -3406,8 +3431,9 @@ print(j)
         &finished.text[..finished.text.len().min(300)]
     );
     assert!(finished.text.len() < 12_400);
-    assert!(finished.text.bytes().filter(|&byte| byte == b'x').count() > 6000);
-    assert!(finished.notes.contains("cell[2].remaining()"));
+    assert!(finished.text.contains("diagnostic"));
+    assert!(finished.text.contains("bytes omitted"));
+    assert!(finished.text.contains("xxxxx"));
     let stopped = cell(
         &context,
         "k=bg_run(['sleep', '30'])\nk.kill()\nassert k.outcome == 'killed' and not k",
@@ -3442,6 +3468,54 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
 }
 
 #[tokio::test]
+async fn large_command_views_keep_later_checks_visible_and_complete_logs_accessible() {
+    let dir = TempDir::new("large-views");
+    let context = session(
+        dir.path(),
+        Confinement::Unrestricted,
+        crate::tool::OUTPUT_BUDGET_BYTES,
+    );
+    let result = Box::pin(cell(&context, r#"
+for i in range(3):
+    r = run([sys.executable, "-c", f"print('start{i}');print('€'*20000);print('end{i}')"], check=True)
+    r
+    assert r.stdout.splitlines()[1] == "€"*20000
+    assert cell[1].run[i+1].read_text() == r.stdout
+print("verified subsequent work")
+"#)).await;
+    assert!(!result.is_error(), "{}", result.text);
+    for i in 0..3 {
+        assert!(result.text.contains(&format!("start{i}")));
+        assert!(result.text.contains(&format!("end{i}")));
+    }
+    assert!(!result.text.contains('�'));
+    assert!(result.text.contains("verified subsequent work"));
+}
+
+#[tokio::test]
+async fn waiting_on_a_large_job_preserves_later_output_and_the_full_log() {
+    let dir = TempDir::new("large-job");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    context.set_turn_mode(crate::tool::TurnMode::Prompt(
+        crate::tool::BackgroundJobs::Stop,
+    ));
+    let result = Box::pin(cell(
+        &context,
+        r#"
+j = bg_run([sys.executable, "-c", "print('begin'); print('work'*20000); print('finished')"])
+j.wait()
+assert read(j).splitlines() == ["begin", "work"*20000, "finished"]
+print("verified saved job")
+"#,
+    ))
+    .await;
+    assert!(!result.is_error(), "{}", result.text);
+    assert!(result.text.contains("begin"));
+    assert!(result.text.contains("finished"));
+    assert!(result.text.contains("verified saved job"));
+}
+
+#[tokio::test]
 async fn missing_module_identifies_the_interpreter_and_allows_a_dependency_probe() {
     let dir = TempDir::new("missing-module");
     let context = files(dir.path());
@@ -3451,6 +3525,49 @@ async fn missing_module_identifies_the_interpreter_and_allows_a_dependency_probe
     assert!(failure.text.contains(&python.text));
     assert!(failure.text.contains("bart_missing_fixture"));
     Box::pin(text(&context, "print(importlib.util.find_spec('bart_missing_fixture'), shutil.which('bart_missing_fixture'))", "None None")).await;
+}
+
+#[tokio::test]
+async fn wide_line_views_keep_adjacent_rows_and_full_values_accessible() {
+    let dir = TempDir::new("wide-lines");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let result = Box::pin(cell(
+        &context,
+        r#"
+data = "first\nleft" + "界"*20000 + "middle" + "x"*20000 + "right\nlast\n"
+write("data", data)
+read("data", limit=3)
+assert read("data") == data
+r = run(["cat", "data"], check=True, tail=2)
+r
+assert r.stdout == data == cell[1].run[1].read_text()
+print("checked full values")
+"#,
+    ))
+    .await;
+    assert!(!result.is_error(), "{}", result.text);
+    assert!(result.text.contains("1|first"));
+    for end in ["left界", "right", "last", "characters omitted"] {
+        assert_eq!(result.text.matches(end).count(), 2, "{}", result.text);
+    }
+    assert!(result.text.contains("checked full values"));
+}
+
+#[tokio::test]
+async fn failed_build_shows_a_diagnostic_buried_between_progress_lines() {
+    let dir = TempDir::new("build-diagnostic");
+    let context = files(dir.path());
+    let result = Box::pin(cell(&context, r#"
+run([sys.executable, "-c", "print('start');print('a'*30000);print('lib.rs:5: error[E0308]: mismatched types');print('b'*30000);print('done');raise SystemExit(1)"], check=True)
+"#)).await;
+    assert!(result.is_error());
+    assert!(
+        result
+            .text
+            .contains("lib.rs:5: error[E0308]: mismatched types")
+    );
+    assert!(result.text.contains("done"));
+    assert!(result.text.contains("bytes omitted"));
 }
 
 #[tokio::test]

@@ -429,7 +429,7 @@ impl Jobs {
             && self.state().running.contains_key(&id)
         {
             return Err(format!(
-                "job[{id}] is still running after {}s",
+                "job[{id}] is still running after {}s; call job[{id}].wait() again to continue waiting",
                 timeout.as_secs_f64()
             ));
         }

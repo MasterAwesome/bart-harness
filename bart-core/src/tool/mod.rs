@@ -49,7 +49,7 @@ impl InputMode {
 
 pub(crate) const EMPTY_CELL_REFUSAL: &str = "No code was sent; nothing ran.";
 
-pub(crate) const OUTPUT_BUDGET_BYTES: usize = 24 * 1024;
+pub(crate) const OUTPUT_BUDGET_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundJobs {

@@ -303,13 +303,23 @@ class SavedStream:
         return f"SavedStream(path={self._reference}, incomplete={self.incomplete!r})"
 
 
-_RUN_ERROR_HEAD_BYTES = 2 * 1024
-_RUN_ERROR_TAIL_BYTES = 2 * 1024
+_ERROR_EDGE = 2 * 1024
+_JOB_PREVIEW = (8 * 1024, 2 * 1024)
+_RUN_PREVIEW = (24 * 1024, 6 * 1024)
+_DIAGNOSTIC = re.compile(rb"(?im)\berror(?:\[[A-Z]\d+\])?:|^FAILED |^Traceback \(most recent call last\):")
 
 
 def _bart(kind, fields):
     fields = str(fields).replace("\n", " ").replace("\r", " ")
     return f"[Bart {kind}: {fields}]"
+
+
+def _line_preview(line, kind, access):
+    if len(line) <= 8192:
+        return line
+    edge = 768
+    marker = _bart(kind, f"{len(line) - 2 * edge} characters omitted, {access}")
+    return f"{line[:edge]} …{marker}… {line[-edge:]}"
 
 
 class Result:
@@ -375,6 +385,11 @@ class Result:
     def _kind(self):
         return "job" if self._reference.startswith("job[") else "run"
 
+    def _log_access(self):
+        if self._kind() == "job":
+            return f"read({self._reference})"
+        return f"{self._reference}.read_text()"
+
     def _heading(self, flags=()):
         if (self._output["completeness"] != "complete"
                 or self.stdout_file.incomplete is not None or self.stderr_file.incomplete is not None):
@@ -403,6 +418,10 @@ class Result:
                 return
             remaining = (os.fstat(file.fileno()).st_size if result._display_size is None
                          else result._display_size)
+            limit, edge = _JOB_PREVIEW if result._kind() == "job" else _RUN_PREVIEW
+            if remaining > limit:
+                yield "\n" + result._excerpt(file, remaining, edge)
+                return
             decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
             if remaining:
                 yield "\n"
@@ -429,7 +448,10 @@ class Result:
             return None
 
         def decode(rows):
-            text = b"".join(rows).decode("utf-8", errors="backslashreplace")
+            kind = result._kind()
+            access = f"filter {result._log_access()}"
+            text = "".join(_line_preview(raw.decode("utf-8", errors="backslashreplace"), kind, access)
+                           for raw in rows)
             if text.endswith("\r\n"):
                 return text[:-2]
             if text.endswith("\n"):
@@ -464,6 +486,53 @@ class Result:
             sys.stdout.write(part)
         sys.stdout.write("\n")
 
+    def _excerpt(self, file, size, edge):
+        head_raw = file.read(edge)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
+        head_txt = decoder.decode(head_raw)
+        head_end = len(head_raw) - len(decoder.getstate()[0])
+        if (nl := head_raw.rfind(b"\n", 0, head_end)) != -1 and nl + 1 >= (len(head_raw) + 1) // 2:
+            head_end = nl + 1
+            head_txt = head_txt[:head_txt.rfind("\n") + 1]
+
+        tail_start = size - edge
+        file.seek(tail_start)
+        tail_raw = file.read(edge)
+        while tail_raw and tail_raw[0] & 0xC0 == 0x80:
+            tail_raw = tail_raw[1:]
+            tail_start += 1
+        if (nl := tail_raw.find(b"\n")) != -1 and nl + 1 <= len(tail_raw) // 2:
+            tail_raw = tail_raw[nl + 1:]
+            tail_start += nl + 1
+
+        head_txt = head_txt.rstrip("\r\n")
+        tail_txt = tail_raw.decode("utf-8", errors="backslashreplace").strip("\n")
+        parts = [head_txt]
+
+        def omit(count):
+            if count:
+                parts.append(_bart(self._kind(), f"{self._log_access()} for full log, {count} bytes omitted"))
+
+        if self.return_code not in (None, 0):
+            file.seek(head_end)
+            middle = file.read(min(tail_start - head_end, 512 * 1024))
+            if match := _DIAGNOSTIC.search(middle):
+                start = middle.rfind(b"\n", 0, match.start()) + 1
+                start = max(start, match.start() - 256)
+                end = middle.find(b"\n", match.end())
+                if end == -1:
+                    end = len(middle)
+                end = min(end, match.end() + 768)
+                while middle[start] & 0xC0 == 0x80:
+                    start += 1
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
+                omit(start)
+                parts.append(decoder.decode(middle[start:end]).rstrip("\r"))
+                head_end += end - len(decoder.getstate()[0])
+        omit(tail_start - head_end)
+        parts.append(tail_txt)
+        return "\n".join(filter(None, parts))
+
     def _view(self):
         result = self._snapshot()
         flags = []
@@ -471,31 +540,10 @@ class Result:
             with result._open_display() as file:
                 size = (os.fstat(file.fileno()).st_size if result._display_size is None
                         else result._display_size)
-                if size <= _RUN_ERROR_HEAD_BYTES + _RUN_ERROR_TAIL_BYTES:
+                if size <= 2 * _ERROR_EDGE:
                     text = file.read(size).decode("utf-8", errors="backslashreplace").rstrip("\n")
                 else:
-                    head_raw = file.read(_RUN_ERROR_HEAD_BYTES)
-                    decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
-                    head_txt = decoder.decode(head_raw)
-                    head_end = len(head_raw) - len(decoder.getstate()[0])
-                    if (nl := head_raw.rfind(b"\n", 0, head_end)) != -1 and nl + 1 >= (len(head_raw) + 1) // 2:
-                        head_end = nl + 1
-                        head_txt = head_txt[:head_txt.rfind("\n") + 1]
-
-                    tail_start = size - _RUN_ERROR_TAIL_BYTES
-                    file.seek(tail_start)
-                    tail_raw = file.read(_RUN_ERROR_TAIL_BYTES)
-                    while tail_raw and tail_raw[0] & 0xC0 == 0x80:
-                        tail_raw = tail_raw[1:]
-                        tail_start += 1
-                    if (nl := tail_raw.find(b"\n")) != -1 and nl + 1 <= len(tail_raw) // 2:
-                        tail_raw = tail_raw[nl + 1:]
-                        tail_start += nl + 1
-
-                    head_txt = head_txt.rstrip("\r\n")
-                    tail_txt = tail_raw.decode("utf-8", errors="backslashreplace").strip("\n")
-                    marker = _bart(result._kind(), f"{result._reference} {tail_start - head_end} bytes omitted")
-                    text = "\n".join(part for part in (head_txt, marker, tail_txt) if part)
+                    text = result._excerpt(file, size, _ERROR_EDGE)
         except OSError as error:
             flags.append("output unavailable")
             text = _reason(error)
@@ -850,7 +898,7 @@ class _ReadText(Text):
     def __getnewargs__(self):
         return (str(self), *self._view)
 
-    def _view_parts(self):
+    def _view_parts(self, *, preview=False):
         name, first, total, counted_all = self._view
         if not self:
             status = "empty file (exists, 0 bytes)" if counted_all and total == 0 else "no lines in requested range"
@@ -868,6 +916,8 @@ class _ReadText(Text):
             if end < 0:
                 end = len(self)
             row = self[start:end].removesuffix("\r")
+            if preview:
+                row = _line_preview(row, "read", "assign the read result for full text")
             if index is None:
                 yield f"\n{row}"
             else:
@@ -879,7 +929,7 @@ class _ReadText(Text):
         return "".join(self._view_parts())
 
     def _display(self):
-        for part in self._view_parts():
+        for part in self._view_parts(preview=True):
             sys.stdout.write(part)
         sys.stdout.write("\n")
 
