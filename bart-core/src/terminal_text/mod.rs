@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     fmt,
     io::{self, IsTerminal as _, Write as _},
@@ -43,55 +44,45 @@ pub fn safe_text(text: &str, mode: TextMode) -> String {
     output
 }
 
-pub fn redact(text: &str, secrets: &[&str]) -> String {
-    let mut secrets: Vec<&str> = secrets
+pub(crate) fn redact<'a>(text: &'a str, secrets: &[impl AsRef<str>]) -> Cow<'a, str> {
+    redact_tail(text, secrets, text.len())
+}
+
+pub(crate) fn redact_tail<'a>(
+    text: &'a str,
+    secrets: &[impl AsRef<str>],
+    limit: usize,
+) -> Cow<'a, str> {
+    let from = text.ceil_char_boundary(text.len().saturating_sub(limit));
+    let matches: Vec<_> = secrets
         .iter()
-        .copied()
-        .filter(|secret| !secret.is_empty())
+        .map(AsRef::as_ref)
+        .filter(|s| !s.is_empty() && text.contains(*s))
         .collect();
-    if secrets.is_empty() {
-        return text.to_owned();
+    if matches.is_empty() {
+        return Cow::Borrowed(&text[from..]);
     }
-    secrets.sort_unstable();
-    secrets.dedup();
-    // Track only the active covered interval so overlapping matches mask their
-    // union in O(1) extra space without searching inserted markers.
     let mut out = String::new();
-    let mut cursor = 0;
-    let mut covered: Option<(usize, usize)> = None;
+    let mut cursor = from;
     for (pos, _) in text.char_indices() {
-        if let Some((start, end)) = covered
-            && pos >= end
-        {
+        let Some(end) = matches
+            .iter()
+            .filter(|s| text[pos..].starts_with(**s))
+            .map(|s| pos + s.len())
+            .max()
+            .filter(|&end| end > cursor)
+        else {
+            continue;
+        };
+        let start = pos.max(from);
+        if start >= cursor {
             out.push_str(&text[cursor..start]);
             out.push_str("[redacted]");
-            cursor = end;
-            covered = None;
         }
-        let rest = &text[pos..];
-        if let Some(longest) = secrets
-            .iter()
-            .filter(|secret| rest.starts_with(**secret))
-            .map(|secret| secret.len())
-            .max()
-        {
-            let match_end = pos + longest;
-            covered = match covered {
-                Some((start, end)) => Some((start, end.max(match_end))),
-                None => Some((pos, match_end)),
-            };
-        }
-    }
-    if let Some((start, end)) = covered {
-        out.push_str(&text[cursor..start]);
-        out.push_str("[redacted]");
         cursor = end;
     }
-    if cursor == 0 {
-        return text.to_owned();
-    }
     out.push_str(&text[cursor..]);
-    out
+    Cow::Owned(out)
 }
 
 pub fn printable(text: &str, secrets: &[&str]) -> String {

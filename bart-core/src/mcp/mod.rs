@@ -360,9 +360,7 @@ impl Starter {
                             connection.secrets = secrets;
                             Status::Ready(Arc::new(connection))
                         }
-                        Err(error) => {
-                            Status::Failed(clean(&with_tail(&error, &tail, &secrets), &secrets))
-                        }
+                        Err(error) => Status::Failed(with_tail(&error, &tail, &secrets)),
                     };
                     drop(worker);
                     if report.send_if_modified(|current| {
@@ -439,10 +437,7 @@ fn lost(status: &mut Status) -> bool {
     };
     connection.stop();
     let lost = "the connection closed (the server exited or dropped it); disable and re-enable it in /mcps to reconnect";
-    *status = Status::Failed(clean(
-        &with_tail(lost, &connection.tail, &connection.secrets),
-        &connection.secrets,
-    ));
+    *status = Status::Failed(with_tail(lost, &connection.tail, &connection.secrets));
     true
 }
 
@@ -1111,8 +1106,10 @@ fn percent_decode(text: &str) -> String {
 }
 
 fn clean(error: &str, secrets: &[String]) -> String {
-    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let redacted = crate::terminal_text::redact(error, &secrets);
+    diagnostic(&crate::terminal_text::redact(error, secrets))
+}
+
+fn diagnostic(redacted: &str) -> String {
     let safe = redacted
         .lines()
         .take(64)
@@ -1131,35 +1128,19 @@ fn clean(error: &str, secrets: &[String]) -> String {
 }
 
 fn with_tail(error: &str, tail: &Mutex<VecDeque<u8>>, secrets: &[String]) -> String {
-    let mut bytes: Vec<u8> = tail
-        .lock()
-        .expect(crate::NOT_POISONED)
-        .iter()
-        .copied()
-        .collect();
-    let mut covered = vec![false; bytes.len()];
-    for secret in secrets
-        .iter()
-        .map(String::as_bytes)
-        .filter(|secret| !secret.is_empty())
-    {
-        for (at, window) in bytes.windows(secret.len()).enumerate() {
-            if window == secret {
-                covered[at..at + secret.len()].fill(true);
-            }
-        }
-    }
-    for (byte, covered) in bytes.iter_mut().zip(covered) {
-        if covered {
-            *byte = b'*';
-        }
-    }
-    let shown = &bytes[bytes.len().saturating_sub(STDERR_TAIL_BYTES)..];
-    let text = String::from_utf8_lossy(shown).trim().to_owned();
+    let bytes = Vec::from(
+        tail.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    );
+    let stderr = String::from_utf8_lossy(&bytes);
+    let shown = crate::terminal_text::redact_tail(&stderr, secrets, STDERR_TAIL_BYTES);
+    let text = shown.trim();
     if text.is_empty() {
-        error.to_owned()
+        clean(error, secrets)
     } else {
-        format!("{error}; its stderr ends:\n{text}")
+        let message = crate::terminal_text::redact(error, secrets);
+        diagnostic(&format!("{message}; its stderr ends:\n{text}"))
     }
 }
 
