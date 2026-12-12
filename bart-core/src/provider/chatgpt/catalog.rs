@@ -4,48 +4,84 @@ use crate::provider::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{LazyLock, Once, OnceLock},
+    time::Duration,
+};
 
-#[cfg(not(test))]
-const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/latest";
-const CODEX_FALLBACK_VERSION: &str = "0.200.0";
-#[cfg(not(test))]
-static CODEX_VERSION: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-#[cfg(test)]
-pub(in crate::provider) async fn version() -> &'static str {
-    CODEX_FALLBACK_VERSION
+const BUNDLED: &str = "0.200.0";
+static LATEST: OnceLock<String> = OnceLock::new();
+static CACHED: LazyLock<Option<String>> = LazyLock::new(|| {
+    let bytes = crate::persist::read(&cache_path()?, 64).ok()??;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|v| is_newer(v, BUNDLED))
+});
+
+fn cache_path() -> Option<PathBuf> {
+    Some(
+        crate::auth::xdg_base("XDG_CACHE_HOME", ".cache")
+            .ok()?
+            .join("bart/codex-version"),
+    )
 }
 
-#[cfg(not(test))]
-pub(in crate::provider) async fn version() -> &'static str {
-    CODEX_VERSION
-        .get_or_init(|| async {
-            let latest = async {
-                let response = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .ok()?
-                    .get(CODEX_RELEASES)
-                    .send()
-                    .await
-                    .ok()?;
-                let location = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)?
-                    .to_str()
-                    .ok()?;
-                let version = location
-                    .rsplit_once("/tag/")?
-                    .1
-                    .trim_start_matches(|c: char| !c.is_ascii_digit());
-                (!version.is_empty() && version.split('.').all(|part| part.parse::<u64>().is_ok()))
-                    .then(|| version.to_owned())
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut fields = version.split('.');
+    let mut part = || {
+        let s = fields.next()?;
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    let parsed = (part()?, part()?, part()?);
+    fields.next().is_none().then_some(parsed)
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    matches!(
+        (parse_version(candidate), parse_version(current)),
+        (Some(next), Some(known)) if next > known
+    )
+}
+
+pub(in crate::provider) fn version() -> &'static str {
+    if cfg!(test) {
+        return BUNDLED;
+    }
+    LATEST
+        .get()
+        .or_else(|| CACHED.as_ref())
+        .map_or(BUNDLED, String::as_str)
+}
+
+pub(in crate::provider) fn discover(client: &reqwest::Client) {
+    static START: Once = Once::new();
+    if cfg!(test) {
+        return;
+    }
+    START.call_once(|| {
+        let head = client
+            .head("https://github.com/openai/codex/releases/latest")
+            .timeout(Duration::from_secs(5));
+        tokio::spawn(async move {
+            let Ok(response) = head.send().await else {
+                return;
             };
-            latest
-                .await
-                .unwrap_or_else(|| CODEX_FALLBACK_VERSION.to_owned())
-        })
-        .await
+            if response.status().is_success()
+                && let Some((_, tag)) = response.url().path().rsplit_once("/tag/")
+                && let Some(release) = tag.strip_prefix("rust-v")
+                && is_newer(release, version())
+                && LATEST.set(release.to_owned()).is_ok()
+                && let Some(path) = cache_path()
+            {
+                tokio::task::spawn_blocking(move || {
+                    let _ = crate::persist::replace(&path, version().as_bytes());
+                });
+            }
+        });
+    });
 }
 
 pub(in crate::provider) async fn list(
@@ -53,7 +89,7 @@ pub(in crate::provider) async fn list(
     endpoint: HttpEndpoint<'_>,
     credential: Option<&Resolved>,
 ) -> Result<Vec<Model>, Error> {
-    let version = version().await;
+    let version = version();
     let mut url = endpoint.url("/models");
     url.query_pairs_mut().append_pair("client_version", version);
     let builder =

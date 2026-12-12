@@ -153,7 +153,7 @@ pub(super) async fn send(
         credential,
     )?;
     if codex {
-        let version = chatgpt::catalog::version().await;
+        let version = chatgpt::catalog::version();
         let turn_state = turn.and_then(|turn| turn.state.get().map(String::as_str));
         for (name, value) in
             chatgpt::codex_headers(request, version, turn_metadata.as_deref(), turn_state)

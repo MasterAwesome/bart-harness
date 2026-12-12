@@ -352,7 +352,7 @@ async fn receive(
     let Some(Resolved::Chatgpt(tokens)) = credential else {
         return Err(Error::wrong_credential());
     };
-    let version = catalog::version().await;
+    let version = catalog::version();
     let mut state = route.0.lock().await;
     state.sync_owner(&tokens.account_id);
     if state.http {

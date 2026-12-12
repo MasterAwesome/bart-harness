@@ -698,6 +698,9 @@ async fn credential(
         }
         _ => Err(Error::Credential(missing())),
     };
+    if matches!(credential, Ok(Resolved::Chatgpt(_))) {
+        chatgpt::catalog::discover(client);
+    }
     credential.map(Some)
 }
 
