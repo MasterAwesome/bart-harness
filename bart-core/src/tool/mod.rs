@@ -362,7 +362,7 @@ impl Context {
 pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
     vec![python::definition(&python::Surface {
         escape: context.confinement().escape() == Escape::Offered,
-        mcp: !context.mcp().names().is_empty(),
+        mcp: context.mcp().has_enabled(),
         web_search: context.searches(),
         modalities: context.modalities(),
         mode: context.turn_mode(),

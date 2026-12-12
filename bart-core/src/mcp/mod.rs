@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     process::Stdio,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
@@ -62,7 +62,7 @@ const INHERITED: [&str; 10] = [
 
 #[derive(Default)]
 pub struct Registry {
-    servers: Mutex<Vec<Server>>,
+    servers: Mutex<BTreeMap<String, Server>>,
     stopping: Mutex<Vec<Settlement>>,
     starter: Option<Starter>,
     discovery: Option<time::Instant>,
@@ -79,7 +79,6 @@ struct Starter {
 }
 
 struct Server {
-    name: String,
     status: watch::Sender<Status>,
     cancel: tokio_util::sync::CancellationToken,
     settled: Option<Settlement>,
@@ -148,11 +147,10 @@ async fn settlement(mut settled: Settlement) -> Result<(), String> {
     } else {
         result.await
     };
-    outcome
-        .map_err(|_| "MCP cleanup worker ended without confirming settlement".to_owned())?
-        .as_ref()
-        .unwrap()
-        .clone()
+    match outcome.as_deref() {
+        Ok(Some(result)) => result.clone(),
+        _ => Err("MCP cleanup worker ended without confirming settlement".into()),
+    }
 }
 
 struct ServerIo {
@@ -289,6 +287,10 @@ impl Connection {
 }
 
 impl Server {
+    fn enabled(&self) -> bool {
+        !matches!(*self.status.borrow(), Status::Disabled(_))
+    }
+
     fn stop(&self) {
         self.cancel.cancel();
         if let Status::Ready(connection) = self
@@ -312,12 +314,9 @@ impl Starter {
             .settings()
             .is_ok_and(|settings| matches!(settings.transport, config::Server::Http { .. }));
         if entry.disabled() {
-            disabled(name, USER_DISABLED)
+            disabled(USER_DISABLED)
         } else if remote && self.place.confinement.network() == Network::Off {
-            disabled(
-                name,
-                "remote servers are off: this session runs with --no-network",
-            )
+            disabled("remote servers are off: this session runs with --no-network")
         } else {
             self.start(name, entry, remote)
         }
@@ -424,7 +423,6 @@ impl Starter {
             }
         });
         Server {
-            name: name.to_owned(),
             status,
             cancel,
             settled: Some(Settlement {
@@ -448,9 +446,8 @@ fn lost(status: &mut Status) -> bool {
     true
 }
 
-fn disabled(name: &str, reason: &str) -> Server {
+fn disabled(reason: &str) -> Server {
     Server {
-        name: name.to_owned(),
         status: watch::channel(Status::Disabled(reason.to_owned())).0,
         cancel: Default::default(),
         settled: None,
@@ -460,10 +457,16 @@ fn disabled(name: &str, reason: &str) -> Server {
 const USER_DISABLED: &str = "disabled by the user; /mcps enables it";
 
 impl Registry {
+    fn servers(&self) -> MutexGuard<'_, BTreeMap<String, Server>> {
+        self.servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn stop(&self) {
         let mut stopping = self.stopping.lock().expect(crate::NOT_POISONED);
-        let servers = std::mem::take(&mut *self.servers.lock().expect(crate::NOT_POISONED));
-        for server in servers {
+        let servers = std::mem::take(&mut *self.servers());
+        for server in servers.into_values() {
             server.stop();
             stopping.extend(server.settled);
         }
@@ -489,7 +492,7 @@ impl Registry {
         };
         let servers = config
             .entries()
-            .map(|(name, entry)| starter.server(name, entry))
+            .map(|(name, entry)| (name.to_owned(), starter.server(name, entry)))
             .collect();
         Arc::new(Self {
             servers: Mutex::new(servers),
@@ -504,11 +507,15 @@ impl Registry {
         self.changes.subscribe()
     }
 
+    pub(crate) fn has_enabled(&self) -> bool {
+        self.servers().values().any(Server::enabled)
+    }
+
     pub fn names(&self) -> Vec<String> {
-        self.statuses()
-            .into_iter()
-            .filter(|(_, status)| !matches!(*status.borrow(), Status::Disabled(_)))
-            .map(|(name, _)| name)
+        self.servers()
+            .iter()
+            .filter(|(_, server)| server.enabled())
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
@@ -534,12 +541,12 @@ impl Registry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.servers.lock().expect(crate::NOT_POISONED).is_empty()
+        self.servers().is_empty()
     }
 
     pub fn catalog(&self, name: &str) -> Option<Catalog> {
-        let servers = self.servers.lock().expect(crate::NOT_POISONED);
-        let server = servers.iter().find(|server| server.name == name)?;
+        let servers = self.servers();
+        let server = servers.get(name)?;
         match &*server.status.borrow() {
             Status::Ready(connection) => Some(Catalog(Arc::clone(&connection.catalog))),
             _ => None,
@@ -551,8 +558,8 @@ impl Registry {
             return Ok(());
         };
         let (status, settled) = {
-            let servers = self.servers.lock().expect(crate::NOT_POISONED);
-            let Some(server) = servers.iter().find(|s| s.name == name) else {
+            let servers = self.servers();
+            let Some(server) = servers.get(name) else {
                 return Ok(());
             };
             server.stop();
@@ -563,8 +570,8 @@ impl Registry {
             settlement(settled).await?;
         }
         // The permit to replace belongs to the server we actually stopped.
-        let mut servers = self.servers.lock().expect(crate::NOT_POISONED);
-        if let Some(server) = servers.iter_mut().find(|s| s.name == name) {
+        let mut servers = self.servers();
+        if let Some(server) = servers.get_mut(name) {
             if !server.status.same_channel(&status) {
                 return Err(format!("MCP {name} already replaced"));
             }
@@ -575,11 +582,9 @@ impl Registry {
     }
 
     fn statuses(&self) -> Vec<(String, watch::Receiver<Status>)> {
-        self.servers
-            .lock()
-            .expect(crate::NOT_POISONED)
+        self.servers()
             .iter()
-            .map(|server| (server.name.clone(), server.status.subscribe()))
+            .map(|(name, server)| (name.clone(), server.status.subscribe()))
             .collect()
     }
 
@@ -663,25 +668,26 @@ impl Registry {
     }
 
     async fn connection(&self, name: &str) -> Result<Arc<Connection>, String> {
-        let (_, status) = self
-            .statuses()
-            .into_iter()
-            .find(|(server, _)| server == name)
+        let status = self
+            .servers()
+            .get(name)
+            .map(|server| server.status.subscribe())
             .ok_or_else(|| format!("no MCP server named {name}; mcp.find() lists them"))?;
         ready(status).await
     }
 }
 
 async fn ready(mut status: watch::Receiver<Status>) -> Result<Arc<Connection>, String> {
-    let settled = status
-        .wait_for(|status| !matches!(status, Status::Starting))
-        .await
-        .map_err(|_| "stopped while starting".to_owned())?;
-    match &*settled {
-        Status::Ready(connection) => Ok(Arc::clone(connection)),
-        Status::Failed(error) => Err(error.clone()),
-        Status::Disabled(reason) => Err(reason.clone()),
-        Status::Starting => unreachable!("waited for a settled status"),
+    loop {
+        match &*status.borrow_and_update() {
+            Status::Ready(connection) => return Ok(Arc::clone(connection)),
+            Status::Failed(error) | Status::Disabled(error) => return Err(error.clone()),
+            Status::Starting => {}
+        }
+        status
+            .changed()
+            .await
+            .map_err(|_| "stopped while starting")?;
     }
 }
 

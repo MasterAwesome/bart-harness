@@ -71,8 +71,7 @@ fn render(context: &Context, project: &str) -> String {
         tool::TurnMode::Session => INTERACTIVE_GUIDANCE,
         tool::TurnMode::Prompt(_) => AUTONOMOUS_GUIDANCE,
     };
-    let mut servers = context.mcp().names();
-    servers.sort_unstable();
+    let servers = context.mcp().names();
     let manifest = if servers.is_empty() {
         String::new()
     } else {
