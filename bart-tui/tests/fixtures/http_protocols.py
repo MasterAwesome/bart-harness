@@ -173,17 +173,18 @@ def check(binary):
                 assert run.returncode != 0 and b"does not support persistent" in run.stderr, run
                 assert not requests, requests
             base_instructions = None
-            for i, protocol in enumerate([*PROTOCOLS, "responses"]):
-                functions = i == len(PROTOCOLS)
-                if functions:
+            cases = [(protocol, False, False) for protocol in PROTOCOLS]
+            cases.extend([("responses", True, False), ("responses", False, True)])
+            for protocol, persistent, custom in cases:
+                if custom:
                     path = config / "settings.json"
                     settings = json.loads(path.read_text())
-                    settings["tool_input"] = {names[protocol]: "function"}
+                    settings["tool_input"] = {names[protocol]: "custom"}
                     path.write_text(json.dumps(settings))
                 requests.clear()
                 run = subprocess.run([binary, "--temporary", "--approval", "none", "--provider", names[protocol],
                                       "--model", "fixture", "--prompt", "go",
-                                      *(["--effort", "persistent"] if functions else [])],
+                                      *(["--effort", "persistent"] if persistent else [])],
                                      cwd=root, env=env, capture_output=True, timeout=60)
                 assert run.returncode == 0 and run.stdout.split() == [f"{protocol}-done".encode()], (protocol, run)
                 assert [called for _, called, _ in requests] == [False, True], (protocol, requests)
@@ -191,18 +192,18 @@ def check(binary):
                     assert b"cost: ~$0.014000]" in run.stderr, run.stderr
                 elif protocol == "responses":
                     assert b"cost: $0.250000" in run.stderr, run.stderr
-                    kind = "function_call" if functions else "custom_tool_call"
+                    kind = "custom_tool_call" if custom else "function_call"
                     types = [item["type"] for item in requests[-1][2]["input"]]
                     assert kind in types and f"{kind}_output" in types, types
                     for _, _, body in requests:
-                        assert ({"type": "clock"} in body["tools"]) == functions
-                        if functions:
+                        assert ({"type": "clock"} in body["tools"]) == persistent
+                        if persistent:
                             assert body["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}}
                             assert body["store"] is False and "reasoning.encrypted_content" in body["include"]
                             assert body["instructions"] == base_instructions
                         else:
                             base_instructions = body["instructions"]
-                    if functions:
+                    if persistent:
                         replay = requests[-1][2]["input"]
                         assert replay[1:-2] == PERSISTENT_ITEMS, replay
                         assert types[-2:] == ["function_call", "function_call_output"], types

@@ -121,7 +121,7 @@ bart --approval manual --jail --no-network
 | `/compact` | Compact context and continue |
 | `/settings` | Configure approval mode, sandbox and preferences |
 
-For a Responses API provider, `/settings` → **Tool input** defaults to **Freeform** for tools that support it (currently Python). Choose **Function calls** if the endpoint or model rejects custom tools. The choice is saved per provider.
+ChatGPT and other Responses API providers use **Function calls** by default. To send Python source directly to a model that supports custom tools, choose **Freeform** under `/settings` → **Tool input**. The choice is saved per provider.
 
 ### MCP tools, `AGENTS.md` and skills
 

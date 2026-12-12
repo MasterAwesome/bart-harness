@@ -23,8 +23,8 @@ impl ReasoningText {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputMode {
-    Function,
     #[default]
+    Function,
     Custom,
 }
 
@@ -406,14 +406,13 @@ impl Change {
             Self::Reviewer(reviewer) => preferences.permissions.approval.auto(reviewer.clone()),
             Self::Sandbox(enabled) => preferences.permissions.sandbox.enabled = *enabled,
             Self::Network(network) => preferences.permissions.sandbox.network = *network,
-            Self::ToolInput { provider, mode } => match mode {
-                InputMode::Function => {
+            Self::ToolInput { provider, mode } => {
+                if *mode == InputMode::default() {
+                    preferences.tool_input.remove(provider);
+                } else {
                     preferences.tool_input.insert(provider.clone(), *mode);
                 }
-                InputMode::Custom => {
-                    preferences.tool_input.remove(provider);
-                }
-            },
+            }
             Self::ServiceTier(tier) => preferences.service_tier.clone_from(tier),
             Self::CompactionThreshold(threshold) => preferences.compaction_threshold = *threshold,
             Self::WaitForReset(enabled) => preferences.wait_for_reset = *enabled,

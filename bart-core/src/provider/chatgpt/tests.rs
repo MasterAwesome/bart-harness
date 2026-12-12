@@ -1081,8 +1081,8 @@ fn responses_custom_python_gating_stream_and_replay() {
     };
     for provider in [&chatgpt, &other] {
         for (mode, expected) in [
-            (InputMode::default(), "custom"),
-            (InputMode::Function, "function"),
+            (InputMode::default(), "function"),
+            (InputMode::Custom, "custom"),
         ] {
             let mut req = request(provider, &[]);
             req.tools = Tools::Functions(&tools);
@@ -1093,7 +1093,9 @@ fn responses_custom_python_gating_stream_and_replay() {
             assert_eq!(body["tools"][1]["type"], expected);
         }
     }
-    let mut stream = responses::Stream::new(&request(&other, &[]));
+    let mut custom = request(&other, &[]);
+    custom.tool_input = InputMode::Custom;
+    let mut stream = responses::Stream::new(&custom);
     let mut tool_bytes = 0usize;
     let mut collect = |delta: super::Delta<'_>| {
         if let super::Delta::ToolBytes(n) = delta {
@@ -1142,7 +1144,8 @@ fn responses_custom_python_gating_stream_and_replay() {
         }),
     ];
 
-    let suffix_req = request(&other, &history);
+    let mut suffix_req = request(&other, &history);
+    suffix_req.tool_input = InputMode::Custom;
     let options = responses::options(&suffix_req);
     let suffix_items = options.input(&suffix_req, 1).unwrap();
     assert_eq!(suffix_items[0]["type"], "custom_tool_call_output");

@@ -303,8 +303,8 @@ impl SettingsPicker {
             let mode = self.preferences.tool_input(&target.provider);
             let mut input = row(TOOL_INPUT, "For this provider", true);
             input.options = vec![
-                (Clean::new("Freeform"), mode == InputMode::Custom),
                 (Clean::new("Function calls"), mode == InputMode::Function),
+                (Clean::new("Freeform"), mode == InputMode::Custom),
             ];
             rows.push(input);
         }
@@ -1134,15 +1134,15 @@ mod tests {
         change.apply(&mut picker.preferences).unwrap();
         let saved: Preferences =
             serde_json::from_value(serde_json::to_value(&picker.preferences).unwrap()).unwrap();
-        assert_eq!(saved.tool_input(responses.name()), InputMode::Function);
-        assert_eq!(saved.tool_input("chatgpt"), InputMode::Custom);
+        assert_eq!(saved.tool_input(responses.name()), InputMode::Custom);
+        assert_eq!(saved.tool_input("chatgpt"), InputMode::Function);
         let Choice::Prefer(change) = picker.key(key(KeyCode::Left), None) else {
             panic!("expected tool input preference")
         };
         change.apply(&mut picker.preferences).unwrap();
         assert_eq!(
             picker.preferences.tool_input(responses.name()),
-            InputMode::Custom
+            InputMode::Function
         );
         picker.context_loaded(
             &fixture_provider(crate::provider::HttpProtocol::Chat),
