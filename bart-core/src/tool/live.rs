@@ -134,12 +134,18 @@ impl Live {
             .collect()
     }
 
+    pub fn is_running(&self, id: u64) -> bool {
+        self.state()
+            .entries
+            .get(&id)
+            .is_some_and(|entry| entry.summary.state == State::Running)
+    }
+
     pub fn snapshot(&self, id: u64) -> Option<Snapshot> {
-        let state = self.state();
-        let entry = state.entries.get(&id)?;
+        let mut state = self.state();
+        let entry = state.entries.get_mut(&id)?;
         let room = MAX_OUTPUT_BYTES.saturating_sub(entry.partial.len());
-        let bytes: Vec<_> = entry.output.iter().copied().collect();
-        let output = String::from_utf8_lossy(&bytes);
+        let output = String::from_utf8_lossy(entry.output.make_contiguous());
         Some(Snapshot {
             summary: entry.summary.clone(),
             code: entry.code.clone(),
@@ -227,7 +233,10 @@ impl Progress {
         if let Some(entry) = self.live.state().entries.get_mut(&self.id) {
             let partial = terminal.current_line();
             if entry.partial != partial {
-                entry.partial = partial;
+                match partial {
+                    std::borrow::Cow::Borrowed(text) => text.clone_into(&mut entry.partial),
+                    std::borrow::Cow::Owned(text) => entry.partial = text,
+                }
                 self.live.1.notify_one();
             }
         }

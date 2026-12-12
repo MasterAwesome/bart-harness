@@ -12,6 +12,31 @@ pub fn unsafe_character(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+#[must_use]
+pub fn printable_ascii(text: &str) -> bool {
+    text.bytes()
+        .fold(true, |valid, byte| valid & (b' '..=b'~').contains(&byte))
+}
+
+#[must_use]
+pub fn plain_lines(text: &str) -> bool {
+    displayable(text, false)
+}
+
+fn ascii_lines(text: &str, tabs: bool) -> bool {
+    text.bytes().fold(true, |valid, byte| {
+        valid & (matches!(byte, b' '..=b'~' | b'\n') | (tabs && byte == b'\t'))
+    })
+}
+
+fn displayable(text: &str, tabs: bool) -> bool {
+    ascii_lines(text, tabs)
+        || !text.is_ascii()
+            && text
+                .chars()
+                .all(|c| c == '\n' || tabs && c == '\t' || !unsafe_character(c))
+}
+
 #[derive(Clone, Copy)]
 pub enum TextMode {
     Consent,
@@ -20,13 +45,18 @@ pub enum TextMode {
 }
 
 pub fn safe_text(text: &str, mode: TextMode) -> String {
-    let mut output = String::new();
+    if printable_ascii(text) {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
     if matches!(mode, TextMode::Diagnostic) {
-        Display::default().push(text, |part| output.push_str(part));
-        return output
-            .chars()
-            .map(|c| if unsafe_character(c) { ' ' } else { c })
-            .collect();
+        Display::default().push(text, |part| {
+            output.extend(
+                part.chars()
+                    .map(|c| if unsafe_character(c) { ' ' } else { c }),
+            );
+        });
+        return output;
     }
     for c in text.chars() {
         match mode {
@@ -140,11 +170,21 @@ pub struct TerminalText {
 
 impl TerminalText {
     pub fn current_line_bytes(&self) -> usize {
-        self.line.iter().map(|character| character.len_utf8()).sum()
+        self.text.len()
+            + self
+                .line
+                .iter()
+                .map(|character| character.len_utf8())
+                .sum::<usize>()
     }
 
-    pub fn current_line(&self) -> String {
-        self.line.iter().collect()
+    #[must_use]
+    pub fn current_line(&self) -> Cow<'_, str> {
+        if self.line.is_empty() {
+            Cow::Borrowed(&self.text)
+        } else {
+            Cow::Owned(self.line.iter().collect())
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str)) {
@@ -152,7 +192,23 @@ impl TerminalText {
     }
 
     pub(crate) fn push_parts(&mut self, bytes: &[u8], mut emit: impl FnMut(&str, bool)) {
-        self.feed(bytes, &mut emit);
+        if matches!(self.rendering, Rendering::Command)
+            && matches!(self.state, State::Ground)
+            && self.utf8.is_empty()
+            && self.column == 0
+            && self.line.is_empty()
+            && let Ok(text) = str::from_utf8(bytes)
+            && ascii_lines(text, true)
+        {
+            self.append_ascii(text, &mut emit);
+        } else {
+            if !self.text.is_empty() {
+                self.line.extend(self.text.chars());
+                self.column = self.line.len();
+                self.text.clear();
+            }
+            self.feed(bytes, &mut emit);
+        }
     }
 
     fn feed<F: FnMut(&str, bool)>(&mut self, mut bytes: &[u8], emit: &mut F) {
@@ -193,12 +249,37 @@ impl TerminalText {
         }
     }
 
+    fn append_ascii(&mut self, text: &str, emit: &mut impl FnMut(&str, bool)) {
+        for segment in text.split_inclusive('\n') {
+            let terminated = segment.ends_with('\n');
+            let mut tail = segment.strip_suffix('\n').unwrap_or(segment);
+            while self.text.len() + tail.len() > WRAP_COLUMNS {
+                let (part, rest) = tail.split_at(WRAP_COLUMNS - self.text.len());
+                self.text.push_str(part);
+                emit(&self.text, false);
+                self.text.clear();
+                tail = rest;
+            }
+            if terminated && self.text.is_empty() {
+                emit(tail.trim_end(), true);
+            } else {
+                self.text.push_str(tail);
+                if terminated {
+                    emit(self.text.trim_end(), true);
+                    self.text.clear();
+                }
+            }
+        }
+    }
+
     pub fn finish(mut self, mut emit: impl FnMut(&str)) {
         let mut line = |text: &str, _| emit(text);
         if !self.utf8.is_empty() {
             self.input(char::REPLACEMENT_CHARACTER, &mut line);
         }
-        if self.line.iter().any(|c| !c.is_whitespace()) {
+        if !self.text.trim_end().is_empty() {
+            line(self.text.trim_end(), true);
+        } else if self.line.iter().any(|c| !c.is_whitespace()) {
             self.commit(true, &mut line);
         }
     }
@@ -365,18 +446,15 @@ impl TerminalText {
         } else {
             self.line.len()
         };
-        self.text.clear();
         self.text.extend(&self.line[..end]);
         emit(&self.text, terminated);
+        self.text.clear();
         self.line.clear();
         self.column = 0;
     }
 }
 
-pub enum Display {
-    Raw,
-    Terminal(TerminalText),
-}
+pub struct Display(Option<TerminalText>);
 
 impl Default for Display {
     fn default() -> Self {
@@ -386,24 +464,21 @@ impl Default for Display {
 
 impl Display {
     pub fn new(terminal: bool) -> Self {
-        if terminal {
-            Self::Terminal(TerminalText {
-                rendering: Rendering::Display,
-                ..TerminalText::default()
-            })
-        } else {
-            Self::Raw
-        }
+        Self(terminal.then(|| TerminalText {
+            rendering: Rendering::Display,
+            ..TerminalText::default()
+        }))
     }
 
-    pub fn push(&mut self, text: &str, mut emit: impl FnMut(&str)) {
-        match self {
-            Self::Raw => emit(text),
-            Self::Terminal(filter) => {
-                let mut displayed = String::with_capacity(text.len());
-                filter.push(text.as_bytes(), |part| displayed.push_str(part));
-                emit(&displayed);
-            }
+    pub fn push(&mut self, text: &str, emit: impl FnOnce(&str)) {
+        if let Some(filter) = &mut self.0
+            && (!matches!(filter.state, State::Ground) || !displayable(text, true))
+        {
+            let mut displayed = String::with_capacity(text.len());
+            filter.push(text.as_bytes(), |part| displayed.push_str(part));
+            emit(&displayed);
+        } else {
+            emit(text);
         }
     }
 }

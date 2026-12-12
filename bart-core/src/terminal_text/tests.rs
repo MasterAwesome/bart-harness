@@ -43,6 +43,13 @@ fn display_removes_controls_at_every_byte_split() {
             filter.push(&bytes[..split], |text| output.push_str(text));
             filter.push(&bytes[split..], |text| output.push_str(text));
             assert_eq!(output, expected, "{input:?}, split {split}");
+            if let Some((first, second)) = input.split_at_checked(split) {
+                let mut display = Display::default();
+                output.clear();
+                display.push(first, |text| output.push_str(text));
+                display.push(second, |text| output.push_str(text));
+                assert_eq!(output, expected, "{input:?}, display split {split}");
+            }
         }
     }
     let controls: String = ('\u{80}'..='\u{9f}')
