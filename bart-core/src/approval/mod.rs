@@ -661,7 +661,7 @@ impl Gate<'_> {
                 biased;
                 () = limit.notified() => return Err("review response exceeds 8 KiB".into()),
                 response = provider::stream(client, store, &request, |delta: crate::provider::Delta<'_>| {
-                    bytes += match delta { provider::Delta::Text(s) => s.len(), provider::Delta::ToolBytes(n) => n, provider::Delta::Reasoning(_) | provider::Delta::MessageBoundary => 0 };
+                    bytes += match delta { provider::Delta::Text(s) => s.len(), provider::Delta::ToolBytes(n) => n, provider::Delta::Reasoning(_) | provider::Delta::MessageBoundary | provider::Delta::Generating(_) => 0 };
                     if bytes > 8192 { limit.notify_one(); }
                 }, None) => response.map_err(|e| e.to_string())?,
             };

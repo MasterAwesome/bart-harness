@@ -133,7 +133,9 @@ def _exchange(message, *, activity_cell=None):
                 encoded = json.dumps(message, allow_nan=False)
             except (TypeError, ValueError) as error:
                 raise BartError(f"arguments are not JSON-serializable: {error}") from None
-            replies.write(encoded + "\n")
+            encoded += "\n"
+            replies.write(encoded)
+            del encoded
             replies.flush()
             _exchanging = "reading"
             if _interrupted:
@@ -184,6 +186,8 @@ def _call(name, **arguments):
         argv = arguments["argv"]
         command = shlex.join(argv) if all(type(arg) is str for arg in argv) else "invalid argv"
         title = f"{'run' if name == 'run' else 'bg_run'}({command})"
+    elif name == "generate":
+        title = f"{arguments['kind']}_gen()"
     elif name == "mcp_call":
         title = f"mcp({arguments['server']}/{arguments['tool']})"
     elif name == "mcp_find":
@@ -817,6 +821,37 @@ def web_search(*queries):
     if not all(isinstance(query, str) for query in queries):
         raise BartError("web_search queries must be strings")
     return _call("web_search", queries=queries)
+
+
+def _generator(kind):
+    def generate(prompt, *, references=()):
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise BartError("generation requires a prompt")
+        if isinstance(references, (bytes, bytearray)):
+            raise BartError("generation references must be file paths")
+        if isinstance(references, (str, os.PathLike)):
+            references = (references,)
+        encoded = []
+        remaining = MAX_MEDIA_BYTES
+        for path in references:
+            path = _path(path)
+            try:
+                with open(path, "rb") as source:
+                    data = source.read(remaining + 1)
+            except OSError as error:
+                raise BartError(f"cannot read {path}: {_reason(error)}") from None
+            remaining -= len(data)
+            if remaining < 0:
+                raise BartError("generation references exceed 32 MiB")
+            encoded.append(base64.b64encode(data).decode("ascii"))
+            del data
+        result = _call("generate", kind=kind, prompt=prompt, references=encoded)
+        if result["text"]:
+            print(result["text"])
+        return [media[number] for number in result["ids"]]
+
+    generate.__name__ = kind + "_gen"
+    return generate
 
 
 def _web_search_view(*queries):
@@ -1951,7 +1986,7 @@ def restore():
     names = (
         bart_builtins.keys()
         | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK, _PRINT_OR_DISPLAY_HOOK}
-        | ({"web_search"} & helpers.keys())
+        | set(_enabled)
     )
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
@@ -2072,18 +2107,20 @@ def execute_cell(code, diffs, cell_number):
             pass
 
 
+_optional_helpers = {helper.__name__: helper for helper in (web_search, _generator("image"), _generator("audio"), _generator("video"))}
+_enabled = []
+
 while line := _read_line():
     try:
         request = json.loads(line)["run"]
         helpers["run"], helpers["bg_run"] = (run_escaping, bg_run_escaping) if request["escape"] else (run, bg_run)
-        for helper in (web_search,):
-            name = helper.__name__
-            if request[name]:
-                if name not in helpers:
-                    namespace.pop(name, None)
-                helpers[name] = helper
-            else:
+        if _enabled != request["helpers"]:
+            for name in _enabled:
                 helpers.pop(name, None)
+            _enabled = request["helpers"]
+            for name in _enabled:
+                namespace.pop(name, None)
+                helpers[name] = _optional_helpers[name]
         failed = execute_cell(request["code"], request["diffs"], request["cell"])
     except KeyboardInterrupt:
         _diagnostic(_bart("cell", f"cell[{request['cell']}] interrupted"))

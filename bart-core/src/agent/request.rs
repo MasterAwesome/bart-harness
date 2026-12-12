@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::{Error, Event, Reporter, Session, routing::Routing};
 use crate::{
-    diagnostics::{Attempts, Log},
+    diagnostics::Attempts,
     history::{Assistant, Content, Message},
     provider::{self, Delta, Request, Retry},
 };
@@ -12,7 +12,13 @@ const NAME: &str = "Name this session from the user's first prompt. Do not conti
 
 impl Session {
     pub fn suggest_name(&self) -> Option<impl Future<Output = Option<String>> + use<>> {
-        if self.journal.name().is_some() {
+        if self.journal.name().is_some()
+            || self
+                .context
+                .modalities()
+                .get(provider::Capability::TextOutput)
+                == Some(false)
+        {
             return None;
         }
         let first = self
@@ -72,14 +78,18 @@ impl Session {
 
 pub(super) async fn respond(
     routing: &Routing,
-    diagnostics: Option<&std::sync::Arc<Log>>,
+    context: &crate::tool::Context,
     request: &Request<'_>,
     on_event: &mut impl Reporter,
 ) -> Result<Assistant, Error> {
     let mut retries = 0;
-    let mut attempts = diagnostics.map(|log| Attempts::new(log, 1));
+    let mut attempts = context
+        .diagnostics
+        .as_ref()
+        .map(|log| Attempts::new(log, 1));
     loop {
         let mut streamed = false;
+        let mut generating = false;
         let result = routing
             .transport
             .stream(
@@ -87,6 +97,7 @@ pub(super) async fn respond(
                 &routing.store,
                 request,
                 ResponseReporter {
+                    context,
                     reporter: on_event,
                     reasoning: routing
                         .preferences()
@@ -94,12 +105,14 @@ pub(super) async fn respond(
                         .reasoning_summaries
                         .enabled(),
                     streamed: &mut streamed,
+                    generating: &mut generating,
                 },
                 attempts.as_mut(),
             )
             .await;
         let error = match result {
             Ok(assistant) => return Ok(assistant),
+            Err(error) if generating => return Err(Error::Model(error)),
             Err(error @ provider::Error::ContextOverflow(_)) => {
                 return Err(Error::Overflow {
                     error,
@@ -157,17 +170,31 @@ pub(super) async fn respond(
 }
 
 struct ResponseReporter<'a, R> {
+    context: &'a crate::tool::Context,
     reasoning: bool,
     reporter: &'a mut R,
     streamed: &'a mut bool,
+    generating: &'a mut bool,
 }
 
 impl<R: Reporter> provider::Observer for ResponseReporter<'_, R> {
+    async fn store_media(
+        &mut self,
+        reply: provider::Reply,
+        route: [u8; 32],
+    ) -> Result<Assistant, provider::Error> {
+        self.context
+            .save_reply(reply, route)
+            .await
+            .map_err(provider::Error::media_file)
+    }
+
     fn delta(&mut self, delta: Delta<'_>) {
         if !self.reasoning && matches!(delta, Delta::Reasoning(_)) {
             return;
         }
         *self.streamed |= matches!(delta, Delta::Text(_) | Delta::Reasoning(_));
+        *self.generating |= matches!(delta, Delta::Generating(_));
         self.reporter.event(Event::Delta(delta));
     }
 

@@ -65,6 +65,7 @@ fn step(id: &str, code: &str, reasoning: Option<u64>, prose: Option<&str>) -> Me
 
 fn result(id: &str, cell: Option<u64>, text: &str, saved: Completeness, chars: usize) -> Message {
     Message::from(ToolResult {
+        generated: Vec::new(),
         activities: Default::default(),
         diffs: Vec::new(),
         notes: String::new(),

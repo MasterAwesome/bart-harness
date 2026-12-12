@@ -63,6 +63,16 @@ pub(super) struct Entry {
 pub(super) enum Route {
     Reviewer,
     Search,
+    Generator(crate::provider::Generation),
+}
+impl Route {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Reviewer => "Configure auto approval",
+            Self::Search => "Configure web search",
+            Self::Generator(kind) => kind.label(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +116,7 @@ pub(super) fn content_area(area: Rect) -> Rect {
 
 impl Picker {
     pub(super) fn providers(entries: Vec<Entry>, cancellable: bool) -> Self {
-        Self::Models(Box::new(ModelPicker::providers(
-            entries,
-            cancellable,
-            false,
-        )))
+        Self::Models(Box::new(ModelPicker::providers(entries, cancellable, None)))
     }
 
     pub(super) fn efforts(provider: Provider, model: Model, current: Option<&str>) -> Self {
@@ -212,6 +218,17 @@ impl Picker {
     pub(super) fn models_loaded(&mut self, name: &str, result: Result<Vec<Model>, String>) -> bool {
         self.model_picker()
             .is_some_and(|models| models.models_loaded(name, result))
+    }
+
+    pub(super) fn finish_sign_in(&mut self, success: bool) -> Choice {
+        let Some(models) = self.model_picker() else {
+            return Choice::Stay;
+        };
+        let choice = models.finish_sign_in(success);
+        match self {
+            Self::Settings(settings) => settings.routed(choice),
+            _ => choice,
+        }
     }
 
     pub(super) fn model_picker(&mut self) -> Option<&mut ModelPicker> {

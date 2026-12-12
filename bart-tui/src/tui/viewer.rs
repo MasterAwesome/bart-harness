@@ -693,22 +693,7 @@ impl Viewer {
             let heading = if self.size.height < 8 {
                 Line::styled(&self.compact_title, t.style(Ink::Primary).bold())
             } else {
-                let phase = tick / 4;
-                let (from, to) = (t.prism(phase), t.prism(phase + 9));
-                let mut spans = vec![Span::raw(" ")];
-                spans.extend(super::palette::gradient_spans(
-                    "▞▚",
-                    from,
-                    to,
-                    Style::new().bold(),
-                ));
-                spans.push(Span::raw(" "));
-                spans.extend(super::palette::gradient_spans(
-                    "details",
-                    from,
-                    to,
-                    Style::new().bold(),
-                ));
+                let mut spans = t.wordmark("▞▚", "details", tick / 4).spans;
                 spans.push(Span::raw("  "));
                 spans.extend(selection::borrowed(&self.heading).spans);
                 Line::from(spans)
@@ -1407,7 +1392,13 @@ mod tests {
             );
 
             let mut transcript = crate::tui::transcript::Transcript::default();
-            transcript.apply(crate::tui::session::UiEvent::Media(saved.clone()), 80);
+            transcript.apply(
+                crate::tui::session::UiEvent::Media {
+                    path: saved.clone(),
+                    label: "media[1] · image/png".into(),
+                },
+                80,
+            );
             let details = transcript.details();
             let live = Live::default();
             let mut viewer = Viewer::new(details, &live, true);

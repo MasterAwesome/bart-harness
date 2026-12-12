@@ -481,14 +481,18 @@ impl Transcript {
                 self.responded = true;
                 self.answers.finish();
             }
-            UiEvent::Media(path) => {
+            UiEvent::Media { path, label } => {
                 let target = crate::tui::links::file(&path);
                 self.flush_text(&mut done);
                 let path = crate::terminal_text::safe_text(
                     &path.to_string_lossy(),
                     crate::terminal_text::TextMode::Diagnostic,
                 );
-                let title = format!("view · {path}");
+                let label = crate::terminal_text::safe_text(
+                    &label,
+                    crate::terminal_text::TextMode::Diagnostic,
+                );
+                let title = format!("{label} · {path}");
                 let link = crate::tui::links::style(Style::new(), target);
                 self.note(&title, &path);
                 if link != Style::new()
@@ -507,7 +511,7 @@ impl Transcript {
                     },
                     Text::from(Line::from(vec![
                         Span::styled("✓ ", theme().style(Ink::Success)),
-                        Span::styled("view", quiet.bold()),
+                        Span::styled(label, quiet.bold().patch(link)),
                         Span::styled(" · ", quiet),
                         Span::styled(path, quiet.patch(link)),
                     ])),
@@ -589,6 +593,7 @@ impl Transcript {
                 discarded: false, ..
             }
             | UiEvent::ToolBytes(_)
+            | UiEvent::Generating(_)
             | UiEvent::Approval(_)
             | UiEvent::CompactingBytes(_)
             | UiEvent::RegistryReplaced

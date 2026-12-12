@@ -94,7 +94,9 @@ fn service_tier_choices_follow_provider_catalog() {
     };
     let model = data_models(&json!({"data":[{"id":"m", "service_tiers":["flex", "turbo"]}]}))
         .unwrap()
-        .remove(0);
+        .next()
+        .unwrap()
+        .1;
     let responses = custom(HttpProtocol::Responses);
     assert!(responses.service_tiers(None).is_empty());
     assert_eq!(
@@ -293,6 +295,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     history.extend([
         Message::Assistant(called),
         Message::from(ToolResult {
+            generated: Vec::new(),
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -1126,11 +1129,12 @@ fn responses_custom_python_gating_stream_and_replay() {
     for event in events {
         finished = stream.event(&event.to_string(), &mut collect).unwrap();
     }
-    let assistant = finished.unwrap();
+    let assistant = finished.unwrap().without_media().unwrap();
     assert_eq!(tool_bytes, "%restart\nprint(1)".len());
     let history = vec![
         Message::Assistant(assistant),
         Message::from(ToolResult {
+            generated: Vec::new(),
             activities: crate::tool::Activities::default(),
             diffs: Vec::new(),
             notes: String::new(),

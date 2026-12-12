@@ -3,12 +3,93 @@ use crate::tui::widgets::menu::{Hint, Menu, Row, Section, row};
 use ratatui::style::Style;
 use termina::event::KeyEvent;
 
-use super::{Choice, DEFAULT_EFFORT, Entry};
-use crate::provider::{Model, Provider, Visibility};
+use super::{Choice, DEFAULT_EFFORT, Entry, Route};
+use crate::preferences::Change;
+use crate::provider::{
+    Generation, GenerationMethod, GenerationSupport, Generator, Model, Provider, Visibility,
+};
+
+#[derive(Clone)]
+struct Renderer {
+    kind: Generation,
+    provider: Provider,
+    model: String,
+    choices: Vec<GenerationMethod>,
+    voices: Vec<String>,
+}
+
+impl Renderer {
+    fn select(&self, method: GenerationMethod, voice: Option<String>) -> Choice {
+        Choice::Prefer(Change::Generator(
+            self.kind,
+            Some(Generator::Model {
+                provider: self.provider.name().into(),
+                model: self.model.clone(),
+                method,
+                voice,
+            }),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct ModelList {
+    listed: Vec<Model>,
+    unverified: Vec<Model>,
+    manual: bool,
+}
+
+impl ModelList {
+    fn new(models: Vec<Model>, provider: &Provider, route: Option<Route>) -> Self {
+        let include_hidden = matches!(route, Some(Route::Reviewer | Route::Search));
+        let visible = models.into_iter().filter(|model| {
+            !model.id.trim().is_empty()
+                && (include_hidden || model.visibility == Visibility::Listed)
+        });
+        let Some(Route::Generator(kind)) = route else {
+            return Self {
+                listed: visible.collect(),
+                ..Self::default()
+            };
+        };
+        let mut choices = Self::default();
+        for model in visible {
+            match provider.generation_support(&model, kind) {
+                GenerationSupport::Advertised => choices.listed.push(model),
+                GenerationSupport::Unverified => choices.unverified.push(model),
+                GenerationSupport::Unsupported => {}
+            }
+        }
+        choices
+    }
+
+    fn visible(&self) -> &[Model] {
+        if self.manual {
+            &self.unverified
+        } else {
+            &self.listed
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = self
+            .visible()
+            .iter()
+            .map(|model| row(&model.id, model.name.as_deref().unwrap_or_default(), true))
+            .collect::<Vec<_>>();
+        if !self.manual && !self.unverified.is_empty() {
+            rows.push(Row {
+                label: Clean::literal("Choose manually…"),
+                ..row("", "Output support unverified", true)
+            });
+        }
+        rows
+    }
+}
 
 enum Models {
     Loading,
-    Ready(Vec<Model>),
+    Ready(ModelList),
     Failed(Clean),
 }
 
@@ -17,31 +98,31 @@ enum Stage {
     SigningIn(Provider, Option<reqwest::Url>),
     Models { provider: Provider, models: Models },
     Efforts { provider: Provider, model: Model },
+    Methods(Renderer),
+    Voices(Renderer, GenerationMethod),
 }
 
 pub(in crate::tui) struct ModelPicker {
     entries: Vec<Entry>,
     stage: Stage,
     menu: Menu,
-    context: Option<&'static str>,
+    pub(super) route: Option<Route>,
     cancellable: bool,
-    hidden_models: bool,
 }
 
 impl ModelPicker {
     pub(super) fn providers(
         mut entries: Vec<Entry>,
         cancellable: bool,
-        hidden_models: bool,
+        route: Option<Route>,
     ) -> Self {
         entries.sort_by_key(|entry| !entry.ready);
         let mut picker = Self {
             entries,
             stage: Stage::Providers,
             menu: Menu::default(),
-            context: None,
+            route,
             cancellable,
-            hidden_models,
         };
         picker.refresh();
         picker
@@ -55,9 +136,8 @@ impl ModelPicker {
             entries: Vec::new(),
             stage: Stage::Efforts { provider, model },
             menu: Menu::default(),
-            context: None,
+            route: None,
             cancellable: true,
-            hidden_models: false,
         };
         picker.menu.selected = selected;
         picker.refresh();
@@ -77,27 +157,42 @@ impl ModelPicker {
         true
     }
 
-    pub(in crate::tui) fn finish_sign_in(&mut self, success: bool) -> Option<Provider> {
+    pub(in crate::tui) fn finish_sign_in(&mut self, success: bool) -> Choice {
         let Stage::SigningIn(provider, _) = &self.stage else {
-            return None;
+            return Choice::Stay;
         };
         let provider = provider.clone();
-        self.stage = if success {
+        self.stage = Stage::Providers;
+        let next = if success {
             if let Some(entry) = self.entries.iter_mut().find(|e| e.provider == provider) {
                 entry.ready = true;
             }
-            Stage::Models {
-                provider: provider.clone(),
-                models: Models::Loading,
-            }
+            self.select_provider(provider.clone())
         } else {
-            Stage::Providers
+            Choice::Stay
         };
         self.refresh();
         if !success {
             self.menu.select_key(provider.name());
         }
-        success.then_some(provider)
+        next
+    }
+
+    fn select_provider(&mut self, provider: Provider) -> Choice {
+        self.menu.reset();
+        if let Some(Route::Generator(kind)) = self.route
+            && provider.hosted_only(kind)
+        {
+            let generator = Generator::Hosted {
+                provider: provider.name().into(),
+            };
+            return Choice::Prefer(Change::Generator(kind, Some(generator)));
+        }
+        self.stage = Stage::Models {
+            provider: provider.clone(),
+            models: Models::Loading,
+        };
+        Choice::Load(provider)
     }
 
     pub(super) fn models_loaded(&mut self, name: &str, result: Result<Vec<Model>, String>) -> bool {
@@ -106,13 +201,10 @@ impl ModelPicker {
             && matches!(models, Models::Loading)
         {
             *models = match result {
-                Ok(list) => Models::Ready(
-                    list.into_iter()
-                        .filter(|model| {
-                            self.hidden_models || model.visibility == Visibility::Listed
-                        })
-                        .collect(),
-                ),
+                Ok(list) if list.is_empty() && matches!(self.route, Some(Route::Generator(_))) => {
+                    Models::Failed(Clean::literal("No models listed"))
+                }
+                Ok(list) => Models::Ready(ModelList::new(list, provider, self.route)),
                 Err(error) => Models::Failed(Clean::new(&error)),
             };
             self.menu.selected = 0;
@@ -128,15 +220,20 @@ impl ModelPicker {
                 .entries
                 .iter()
                 .map(|entry| {
-                    let note = if entry.ready {
+                    let hosted = matches!(self.route, Some(Route::Generator(kind)) if entry.provider.hosted_only(kind));
+                    let note = if !entry.ready {
+                        if entry.provider.auth() == crate::provider::Auth::Chatgpt {
+                            "· Enter to sign in".into()
+                        } else {
+                            format!("not logged in · {}", entry.provider.login_hint())
+                        }
+                    } else if hosted {
+                        GenerationMethod::Hosted.label().into()
+                    } else {
                         entry
                             .provider
                             .endpoint()
                             .map_or_else(|| "claude -p provider".into(), ToString::to_string)
-                    } else if entry.provider.auth() == crate::provider::Auth::Chatgpt {
-                        "· Enter to sign in".into()
-                    } else {
-                        format!("not logged in · {}", entry.provider.login_hint())
                     };
                     Row {
                         label: Clean::new(
@@ -148,7 +245,7 @@ impl ModelPicker {
                         ),
                         note_style: crate::tui::links::style(
                             Style::new(),
-                            entry.provider.endpoint().filter(|_| entry.ready).cloned(),
+                            entry.provider.endpoint().filter(|_| entry.ready && !hosted).cloned(),
                         ),
                         ..row(
                             entry.provider.name(),
@@ -161,15 +258,39 @@ impl ModelPicker {
             Stage::Models {
                 models: Models::Ready(list),
                 ..
-            } => list
-                .iter()
-                .map(|model| row(&model.id, model.name.as_deref().unwrap_or_default(), true))
-                .collect(),
+            } => list.rows(),
             Stage::Models {
                 models: Models::Failed(_),
                 ..
-            } => vec![row("Retry", "", true)],
+            } => {
+                let id = &self.menu.filter;
+                if matches!(self.route, Some(Route::Generator(_))) && !id.trim().is_empty() {
+                    vec![row(id, "model ID", true)]
+                } else {
+                    vec![row("Retry", "", true)]
+                }
+            }
             Stage::Models { .. } | Stage::SigningIn(..) => Vec::new(),
+            Stage::Voices(renderer, _) if renderer.voices.is_empty() => {
+                let id = self.menu.filter.trim();
+                vec![row(
+                    if id.is_empty() {
+                        "Use provider default"
+                    } else {
+                        id
+                    },
+                    "",
+                    true,
+                )]
+            }
+            Stage::Voices(renderer, _) => {
+                renderer.voices.iter().map(|id| row(id, "", true)).collect()
+            }
+            Stage::Methods(renderer) => renderer
+                .choices
+                .iter()
+                .map(|method| row(method.label(), "", true))
+                .collect(),
             Stage::Efforts { model, .. } => std::iter::once(DEFAULT_EFFORT)
                 .chain(model.efforts().iter().map(String::as_str))
                 .map(|effort| {
@@ -191,7 +312,24 @@ impl ModelPicker {
         if matches!(self.stage, Stage::SigningIn(..)) {
             return Err("Sign-in is already in progress");
         }
-        self.menu.paste(text)
+        self.menu.paste(text)?;
+        self.refresh_entry();
+        Ok(())
+    }
+
+    fn refresh_entry(&mut self) {
+        if matches!(&self.stage, Stage::Voices(renderer, _) if renderer.voices.is_empty())
+            || matches!(self.route, Some(Route::Generator(_)))
+                && matches!(
+                    self.stage,
+                    Stage::Models {
+                        models: Models::Failed(_),
+                        ..
+                    }
+                )
+        {
+            self.refresh();
+        }
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Choice {
@@ -206,6 +344,7 @@ impl ModelPicker {
             return Choice::Stay;
         }
         let outcome = self.menu.key(key).into();
+        self.refresh_entry();
         match outcome {
             Choice::Back => {
                 let choice = self.back();
@@ -215,7 +354,15 @@ impl ModelPicker {
             Choice::Activate(value) => {
                 let choice = self.choose(&value);
                 self.refresh();
-                choice
+                match (self.route, choice) {
+                    (Some(Route::Search), Choice::Chosen(s)) => {
+                        Choice::Prefer(Change::Search(Some(s.choice())))
+                    }
+                    (Some(Route::Reviewer), Choice::Chosen(s)) => {
+                        Choice::Prefer(Change::Reviewer(s.choice()))
+                    }
+                    (_, choice) => choice,
+                }
             }
             other => other,
         }
@@ -223,10 +370,23 @@ impl ModelPicker {
 
     fn back(&mut self) -> Choice {
         self.menu.reset();
-        match &self.stage {
+        match &mut self.stage {
             Stage::SigningIn(..) => self.stage = Stage::Providers,
+            Stage::Models {
+                models: Models::Ready(list),
+                ..
+            } if list.manual => {
+                list.manual = false;
+            }
             Stage::Models { .. } if !self.entries.is_empty() => self.stage = Stage::Providers,
-            Stage::Efforts { provider, .. } if !self.entries.is_empty() => {
+            Stage::Voices(renderer, _) if renderer.choices.len() > 1 => {
+                self.stage = Stage::Methods(renderer.clone());
+            }
+            Stage::Efforts { provider, .. }
+            | Stage::Methods(Renderer { provider, .. })
+            | Stage::Voices(Renderer { provider, .. }, _)
+                if !self.entries.is_empty() =>
+            {
                 let provider = provider.clone();
                 self.stage = Stage::Models {
                     provider: provider.clone(),
@@ -240,8 +400,27 @@ impl ModelPicker {
         Choice::Back
     }
 
+    fn renderer(&mut self, renderer: Renderer) -> Choice {
+        self.menu.reset();
+        if let [method] = renderer.choices.as_slice() {
+            let method = *method;
+            return self.method(renderer, method);
+        }
+        self.stage = Stage::Methods(renderer);
+        Choice::Stay
+    }
+
+    fn method(&mut self, renderer: Renderer, method: GenerationMethod) -> Choice {
+        if renderer.kind != Generation::Audio {
+            return renderer.select(method, None);
+        }
+        self.menu.reset();
+        self.stage = Stage::Voices(renderer, method);
+        Choice::Stay
+    }
+
     fn choose(&mut self, value: &str) -> Choice {
-        match &self.stage {
+        match &mut self.stage {
             Stage::Providers => {
                 let Some(entry) = self
                     .entries
@@ -258,32 +437,44 @@ impl ModelPicker {
                 if !entry.ready {
                     return Choice::NeedsLogin(entry.provider.login_hint());
                 }
-                let provider = entry.provider.clone();
-                self.menu.reset();
-                self.stage = Stage::Models {
-                    provider: provider.clone(),
-                    models: Models::Loading,
-                };
-                Choice::Load(provider)
+                self.select_provider(entry.provider.clone())
             }
             Stage::Models {
                 provider,
                 models: Models::Ready(list),
             } => {
-                let Some(model) = list.iter().find(|model| model.id == value).cloned() else {
+                if value.is_empty() && !list.unverified.is_empty() {
+                    list.manual = true;
+                    self.menu.reset();
+                    return Choice::Stay;
+                }
+                let Some(model) = list.visible().iter().find(|model| model.id == value) else {
                     return Choice::Stay;
                 };
                 let provider = provider.clone();
+                if let Some(Route::Generator(kind)) = self.route {
+                    let renderer = Renderer {
+                        choices: provider.generation_options(model, kind).collect(),
+                        provider,
+                        kind,
+                        model: model.id.clone(),
+                        voices: model.voices.clone(),
+                    };
+                    return self.renderer(renderer);
+                }
                 if model.efforts().is_empty() {
                     return Choice::Chosen(crate::agent::Settings {
                         provider,
-                        model: model.id,
+                        model: model.id.clone(),
                         reasoning_effort: None,
                     });
                 }
                 self.menu.reset();
-                self.menu.selected = default_effort(&model);
-                self.stage = Stage::Efforts { provider, model };
+                self.menu.selected = default_effort(model);
+                self.stage = Stage::Efforts {
+                    provider,
+                    model: model.clone(),
+                };
                 Choice::Stay
             }
             Stage::Models {
@@ -291,6 +482,17 @@ impl ModelPicker {
                 models: Models::Failed(_),
             } => {
                 let provider = provider.clone();
+                if let Some(Route::Generator(kind)) = self.route
+                    && !self.menu.filter.trim().is_empty()
+                {
+                    return self.renderer(Renderer {
+                        choices: provider.generation_methods(kind).to_vec(),
+                        provider,
+                        kind,
+                        model: value.trim().to_owned(),
+                        voices: Vec::new(),
+                    });
+                }
                 self.menu.selected = 0;
                 self.stage = Stage::Models {
                     provider: provider.clone(),
@@ -299,6 +501,21 @@ impl ModelPicker {
                 Choice::Load(provider)
             }
             Stage::Models { .. } | Stage::SigningIn(..) => Choice::Stay,
+            Stage::Methods(renderer) => {
+                let Some(&method) = renderer.choices.iter().find(|m| m.label() == value) else {
+                    return Choice::Stay;
+                };
+                let renderer = renderer.clone();
+                self.method(renderer, method)
+            }
+            Stage::Voices(renderer, method) => {
+                let id = if renderer.voices.is_empty() {
+                    self.menu.filter.trim()
+                } else {
+                    value
+                };
+                renderer.select(*method, (!id.is_empty()).then(|| id.to_owned()))
+            }
             Stage::Efforts { provider, model } => Choice::Chosen(crate::agent::Settings {
                 provider: provider.clone(),
                 model: model.id.clone(),
@@ -307,16 +524,19 @@ impl ModelPicker {
         }
     }
 
-    pub(super) fn set_context(&mut self, context: &'static str) {
-        self.context = Some(context);
-        self.refresh();
-    }
-
     fn title(&self) -> String {
         match &self.stage {
             Stage::SigningIn(..) => "ChatGPT › sign in".into(),
             Stage::Providers => "choose a provider".to_owned(),
+            Stage::Models {
+                provider,
+                models: Models::Ready(list),
+            } if list.manual => {
+                format!("{} › unverified models", provider.label())
+            }
             Stage::Models { provider, .. } => format!("{} › models", provider.label()),
+            Stage::Methods(renderer) => format!("{} › choose an operation", renderer.model),
+            Stage::Voices(renderer, _) => format!("{} › voice", renderer.model),
             Stage::Efforts { provider, model } => format!(
                 "{} › {} › choose a reasoning effort",
                 provider.label(),
@@ -329,8 +549,8 @@ impl ModelPicker {
         &self.menu
     }
     fn refresh(&mut self) {
-        self.menu.title = match self.context {
-            Some(context) => format!("{context} › {}", self.title()),
+        self.menu.title = match self.route {
+            Some(route) => format!("{} › {}", route.title(), self.title()),
             None => self.title(),
         };
         self.menu.body = match &self.stage {
@@ -341,10 +561,36 @@ impl ModelPicker {
         };
         self.menu.feedback = match &self.stage {
             Stage::SigningIn(..) => "Waiting for sign-in in your browser…".into(),
+            Stage::Voices(renderer, _) if renderer.voices.is_empty() => {
+                "Type a voice ID if required, or leave blank for the provider default.".into()
+            }
             Stage::Models {
                 models: Models::Loading,
                 ..
             } => "Loading models…".into(),
+            Stage::Models {
+                models: Models::Ready(models),
+                ..
+            } if models.manual => {
+                "The catalog does not confirm support. Enter selects a model manually.".into()
+            }
+            Stage::Models {
+                models: Models::Ready(models),
+                ..
+            } if models.listed.is_empty() && matches!(self.route, Some(Route::Generator(_))) => {
+                if models.unverified.is_empty() {
+                    "No listed model supports this operation. Esc to choose another provider."
+                        .into()
+                } else {
+                    "The catalog does not advertise this output. Choose manually if you know the model supports it.".into()
+                }
+            }
+            Stage::Models {
+                models: Models::Failed(error),
+                ..
+            } if matches!(self.route, Some(Route::Generator(_))) => {
+                format!("Type a model ID to configure manually. {error}")
+            }
             Stage::Models {
                 models: Models::Failed(error),
                 ..
@@ -356,6 +602,17 @@ impl ModelPicker {
                 &[Hint::Always("c copy link"), Hint::Always("Esc cancel")]
             }
             Stage::SigningIn(_, None) => &[Hint::Always("Esc cancel")],
+            Stage::Voices(renderer, _) if renderer.voices.is_empty() => {
+                &[Hint::Always("Enter save"), Hint::Back("Esc back")]
+            }
+            Stage::Models {
+                models: Models::Failed(_),
+                ..
+            } if !self.menu.filter.is_empty()
+                && matches!(self.route, Some(Route::Generator(_))) =>
+            {
+                &[Hint::Rows("Enter choose"), Hint::Back("Esc back")]
+            }
             Stage::Models {
                 models: Models::Failed(_),
                 ..
@@ -364,6 +621,12 @@ impl ModelPicker {
                 models: Models::Loading,
                 ..
             } => &[Hint::Back("Esc back")],
+            Stage::Models {
+                models: Models::Ready(models),
+                ..
+            } if !models.manual && models.listed.is_empty() => {
+                &[Hint::Rows("Enter choose"), Hint::Back("Esc back")]
+            }
             Stage::Providers if !self.cancellable => &[
                 Hint::Rows("Enter choose"),
                 Hint::Rows("↑↓ move"),
@@ -396,44 +659,124 @@ mod tests {
     use super::*;
     use termina::event::{KeyCode, Modifiers};
 
-    #[test]
-    fn advancing_from_filtered_models_to_efforts_clears_filter() {
+    fn model(id: &str) -> Model {
+        Model {
+            id: id.into(),
+            name: None,
+            context_window: Some(128_000),
+            service_tiers: Vec::new(),
+            max_context_window: None,
+            max_output_tokens: None,
+            media: crate::provider::Modalities::default(),
+            voices: Vec::new(),
+            efforts: None,
+            default_effort: None,
+            summaries: None,
+            verbosity: None,
+            visibility: Visibility::Listed,
+        }
+    }
+
+    fn picker(protocol: crate::provider::HttpProtocol, route: Option<Route>) -> ModelPicker {
         let provider = Provider::custom(
-            "p",
+            "fixture",
             &crate::provider::Custom {
-                protocol: crate::provider::HttpProtocol::Chat,
-                url: "https://example.com/v1/chat/completions".into(),
+                protocol,
+                url: "https://fixture.invalid/v1".into(),
                 key: false,
             },
         )
         .unwrap();
-        let mut picker = ModelPicker::providers(
+        ModelPicker::providers(
             vec![Entry {
-                provider: provider.clone(),
+                provider,
                 ready: true,
             }],
             true,
-            false,
+            route,
+        )
+    }
+
+    #[test]
+    fn hosted_image_setup_finishes_on_provider_selection_or_sign_in() {
+        for ready in [true, false] {
+            let provider = Provider::named("chatgpt", std::path::Path::new("")).unwrap();
+            let mut picker = ModelPicker::providers(
+                vec![Entry { provider, ready }],
+                true,
+                Some(Route::Generator(Generation::Image)),
+            );
+            let choice = picker.key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
+            let saved = if ready {
+                choice
+            } else {
+                assert_eq!(choice, Choice::SignIn);
+                picker.finish_sign_in(true)
+            };
+            assert_eq!(
+                saved,
+                Choice::Prefer(Change::Generator(
+                    Generation::Image,
+                    Some(Generator::Hosted {
+                        provider: "chatgpt".into()
+                    })
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn image_setup_separates_unverified_models_and_excludes_other_outputs() {
+        use crate::provider::{Capability::ImageOutput, HttpProtocol};
+        let mut picker = picker(
+            HttpProtocol::Gemini,
+            Some(Route::Generator(Generation::Image)),
         );
+        let key = |code| KeyEvent::new(code, Modifiers::NONE);
+        picker.key(key(KeyCode::Enter));
+        let mut hidden = model("hidden");
+        hidden.visibility = Visibility::Unlisted;
+        hidden.media.set(ImageOutput, true);
+        let mut audio = model("audio");
+        audio.media.set(ImageOutput, false);
+        let mut image = model("image");
+        image.media.set(ImageOutput, true);
+        picker.models_loaded("fixture", Ok(vec![hidden, audio, model("unknown"), image]));
+        assert_eq!(picker.menu().selected_key(), Some("image"));
+        picker.paste("manual").unwrap();
+        picker.key(key(KeyCode::Enter));
+        assert_eq!(picker.menu().selected_key(), Some("unknown"));
+        picker.key(key(KeyCode::Escape));
+        assert_eq!(picker.menu().selected_key(), Some("image"));
+        picker.paste("manual").unwrap();
+        picker.key(key(KeyCode::Enter));
+        assert_eq!(
+            picker.key(key(KeyCode::Enter)),
+            Choice::Prefer(Change::Generator(
+                Generation::Image,
+                Some(Generator::Model {
+                    provider: "fixture".into(),
+                    model: "unknown".into(),
+                    method: GenerationMethod::Content,
+                    voice: None,
+                })
+            ))
+        );
+    }
+
+    #[test]
+    fn advancing_from_filtered_models_to_efforts_clears_filter() {
+        let mut picker = picker(crate::provider::HttpProtocol::Chat, None);
         picker.key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
         picker.models_loaded(
-            "p",
+            "fixture",
             Ok(vec![Model {
-                id: "gpt-5.4".into(),
-                name: None,
-                context_window: Some(128_000),
-                service_tiers: Vec::new(),
-                max_context_window: None,
-                max_output_tokens: None,
-                media: Default::default(),
                 efforts: Some(vec!["low".into(), "high".into()]),
                 default_effort: Some("high".into()),
-                summaries: None,
-                verbosity: None,
-                visibility: Visibility::Listed,
+                ..model("fixture-5.4")
             }]),
         );
-        picker.paste("gpt-5").unwrap();
+        picker.paste("fixture-5").unwrap();
         picker.key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE));
         assert!(
             picker.menu.selected_key().is_some(),

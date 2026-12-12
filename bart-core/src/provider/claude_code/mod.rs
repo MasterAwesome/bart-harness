@@ -478,6 +478,7 @@ impl Connection {
                             });
                         }
                     }
+                    validate(request, &assistant)?;
                     return Ok(assistant);
                 }
             }
@@ -614,6 +615,7 @@ fn listing(started: wire::Started, selected: Option<&str>) -> Result<Vec<Model>,
                 summaries: Some(true),
                 verbosity: None,
                 media: super::Modalities::vision(),
+                voices: Vec::new(),
                 context_window: None,
                 service_tiers: Vec::new(),
                 max_context_window: None,

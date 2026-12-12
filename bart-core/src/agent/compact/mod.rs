@@ -28,6 +28,9 @@ pub(super) fn estimate(message: &Message) -> u64 {
             let mut reasoning = None;
             let mut total = 0u64;
             for part in &assistant.parts {
+                if part.replay_media().is_some() {
+                    total = total.saturating_add(MEDIA_TOKENS);
+                }
                 let len = crate::history::encoded_len(&part.content)
                     .max(part.replay.as_ref().map_or(0, crate::history::encoded_len));
                 if matches!(part.content, Content::Reasoning(_))

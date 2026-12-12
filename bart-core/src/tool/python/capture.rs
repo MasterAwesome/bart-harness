@@ -101,6 +101,20 @@ impl Capture {
                 separate(&mut notes);
                 notes.push_str(&delivery);
             }
+            for file in &self.effects.generated {
+                separate(&mut notes);
+                let _ = write!(
+                    notes,
+                    "{}",
+                    bart!(
+                        Media,
+                        "saved {} as media[{}] ({} bytes)",
+                        file.media_type,
+                        file.number,
+                        file.byte_len
+                    )
+                );
+            }
             notes.truncate(notes.trim_end_matches('\n').len());
             if let Some(EarlierNotes {
                 cell: earlier,
@@ -130,6 +144,7 @@ impl Capture {
                 jobs: self.effects.jobs,
                 waited_jobs: self.effects.waited_jobs,
                 media: self.effects.media,
+                generated: self.effects.generated,
                 saved: Some(saved),
                 cell: Some(cell),
                 diffs: self.effects.diffs,
@@ -407,6 +422,7 @@ pub(super) struct Effects {
     pub(super) jobs: Vec<u32>,
     pub(super) waited_jobs: Vec<u32>,
     pub(super) media: Vec<InlineMedia>,
+    pub(super) generated: Vec<crate::history::Media>,
     pub(super) changed: Vec<String>,
     pub(super) diffs: Vec<Diff>,
 }
@@ -432,6 +448,7 @@ impl Effects {
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
             media: Vec::new(),
+            generated: Vec::new(),
             changed: Vec::new(),
             diffs: Vec::new(),
         }

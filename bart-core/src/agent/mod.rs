@@ -30,7 +30,7 @@ use reqwest::Client;
 use crate::{
     auth::Store,
     history::{
-        Message, Notification, NotificationKind, Review, ToolCall, ToolResult, Usage,
+        Content, Message, Notification, NotificationKind, Review, ToolCall, ToolResult, Usage,
         checkpoint_summary,
     },
     preferences::{Change, Current},
@@ -349,10 +349,10 @@ impl Session {
                 "bart: diagnostic logging unavailable: {error}"
             ));
         }
-        let routing = Routing::new(client, store, settings, preferences, context.cwd.clone());
+        let mut routing = Routing::new(client, store, settings, preferences, context.cwd.clone());
         context.set_python(&routing.preferences().effective.python);
         context.preferences = routing.preferences.clone();
-        context.route_web(routing.web_route(context.diagnostics.clone()));
+        routing.configure_tools(&context);
         context.identify(
             routing.settings().provider.name(),
             &routing.settings().model,
@@ -428,13 +428,9 @@ impl Session {
             .service_tier
             .as_deref()
             .filter(|_| self.settings().same_model(&settings));
-        let catalog = routing::Catalog::prepare(
-            &self.routing.client,
-            &self.routing.store,
-            &settings,
-            tier,
-        )
-        .await?;
+        let catalog =
+            routing::Catalog::prepare(&self.routing.client, &self.routing.store, &settings, tier)
+                .await?;
         self.journal
             .describe(&settings.meta(&self.context.cwd))
             .await;
@@ -491,14 +487,13 @@ impl Session {
 
     fn apply_switch(&mut self, settings: Settings, catalog: routing::Catalog) {
         self.routing.select(settings, catalog);
+        self.routing.configure_tools(&self.context);
         self.sync_modalities();
         self.context.identify(
             self.routing.settings().provider.name(),
             &self.routing.settings().model,
             self.routing.settings().reasoning_effort.as_deref(),
         );
-        self.context
-            .route_web(self.routing.web_route(self.context.diagnostics.clone()));
         self.instructions.refresh(&self.context);
         self.rebase_context();
     }
@@ -585,11 +580,10 @@ impl Session {
             self.apply_confinement(confinement, &mcp, &mut warning, &mut on_event)
                 .await;
         }
+        self.routing.configure_tools(&self.context);
         self.sync_modalities();
         self.context
             .set_python(&self.routing.preferences().effective.python);
-        self.context
-            .route_web(self.routing.web_route(self.context.diagnostics.clone()));
         self.refresh_instructions();
         on_event.event(Event::Accounting(self.accounting()));
         Ok(warning)
@@ -1024,26 +1018,20 @@ impl Session {
                 .await;
             let request = self.conversation_request(&definitions);
             on_event.flush().await;
-            let assistant = match request::respond(
-                &self.routing,
-                self.context.diagnostics.as_ref(),
-                &request,
-                on_event,
-            )
-            .await
-            {
-                Err(Error::Overflow { error, discarded }) if !recovered && !continuing => {
-                    recovered = true;
-                    on_event.event(Event::Retrying {
-                        error: &error,
-                        delay: Duration::ZERO,
-                        discarded,
-                    });
-                    self.compact_with(on_event, budget.window()).await?;
-                    continue;
-                }
-                result => result?,
-            };
+            let assistant =
+                match request::respond(&self.routing, &self.context, &request, on_event).await {
+                    Err(Error::Overflow { error, discarded }) if !recovered && !continuing => {
+                        recovered = true;
+                        on_event.event(Event::Retrying {
+                            error: &error,
+                            delay: Duration::ZERO,
+                            discarded,
+                        });
+                        self.compact_with(on_event, budget.window()).await?;
+                        continue;
+                    }
+                    result => result?,
+                };
             on_event.event(Event::Responded(assistant.usage));
             let continues = assistant.continues;
             let refused = assistant.refused;
@@ -1125,6 +1113,18 @@ impl Session {
         for message in &self.journal.history()[start..] {
             match message {
                 Message::Media(image) => on_event.event(Event::Media(image)),
+                Message::ToolResult(result) => {
+                    for file in &result.generated {
+                        on_event.event(Event::Media(file));
+                    }
+                }
+                Message::Assistant(assistant) => {
+                    for part in &assistant.parts {
+                        if let Content::Media(file) = &part.content {
+                            on_event.event(Event::Media(file));
+                        }
+                    }
+                }
                 Message::Notification(note) => on_event.event(Event::Notification(note)),
                 _ => {}
             }

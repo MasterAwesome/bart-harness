@@ -88,7 +88,9 @@ Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** /
 
 ## Media
 
-Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`.
+Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`. Check the active model’s supported inputs under `/settings` and configure image, audio or video generation under `/settings` → **Tools**. Unknown capabilities default to off.
+
+Python uses `read(path)` for both text and media. Generated files are available as `media[N]`.
 
 On supported Responses models, `/effort persistent` enables persistent reasoning. The picker shows it only when advertised. Use `/effort default` to reset.
 

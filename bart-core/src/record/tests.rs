@@ -67,6 +67,7 @@ async fn records_privately_and_resumes_the_same_history() {
             served_model: None,
         }),
         Message::from(ToolResult {
+            generated: Vec::new(),
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -590,7 +591,7 @@ fn replays_frozen_v1_session_fixture_with_tool_results_reviews_and_checkpoint() 
         "\n",
         r#"{"event":"compact","data":{"window":[{"role":"user_source","content":{"text":"Fix the bug","archive":1,"index":0}},{"role":"instruction","content":"[Bart summary: replaces earlier context; context: history[1]]\nEdited a.rs cleanly."}],"estimate":{"messages":2,"tokens":42}},"time_ms":1008}"#,
         "\n",
-        r#"{"event":"messages","data":[{"role":"assistant","content":{"protocol":"claude","provider":"claude","model":"sonnet","parts":[{"content":{"text":"All done."},"replay":null}],"usage":{"input_tokens":50,"output_tokens":10},"refused":false}}],"time_ms":1009}"#,
+        r#"{"event":"messages","data":[{"role":"assistant","content":{"protocol":"claude","provider":"claude","model":"fixture-second","parts":[{"content":{"text":"All done."},"replay":null}],"usage":{"input_tokens":50,"output_tokens":10},"refused":false}}],"time_ms":1009}"#,
         "\n",
     );
     fs::write(session_dir.join(RECORD), fixture).unwrap();
@@ -707,6 +708,7 @@ async fn fork_clones_history_and_artifacts_independently() {
         .unwrap();
     recorder
         .append(&Message::from(crate::history::ToolResult {
+            generated: Vec::new(),
             activities: crate::history::Activities::default(),
             diffs: Vec::new(),
             notes: String::new(),

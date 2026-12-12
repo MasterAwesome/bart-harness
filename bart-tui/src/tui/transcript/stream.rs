@@ -84,28 +84,33 @@ impl Transcript {
                             }
                         }
                         Content::Media(media) => {
-                            done.extend(self.apply(UiEvent::Media(media.path.clone()), width));
+                            done.extend(self.apply(UiEvent::media(media), width));
                         }
                         Content::Other => {}
                     }
                 }
                 done.extend(self.apply(UiEvent::Responded, width));
             }
-            Message::ToolResult(result) => done.extend(self.apply(
-                UiEvent::ToolFinished {
-                    id: result.call_id.clone(),
-                    output: result.output.clone(),
-                    status: if result.is_error {
-                        Status::Failed
-                    } else {
-                        Status::Succeeded
+            Message::ToolResult(result) => {
+                done.extend(self.apply(
+                    UiEvent::ToolFinished {
+                        id: result.call_id.clone(),
+                        output: result.output.clone(),
+                        status: if result.is_error {
+                            Status::Failed
+                        } else {
+                            Status::Succeeded
+                        },
+                        jobs: result.jobs.clone(),
+                        diffs: result.diffs.clone(),
+                        elapsed: None,
                     },
-                    jobs: result.jobs.clone(),
-                    diffs: result.diffs.clone(),
-                    elapsed: None,
-                },
-                width,
-            )),
+                    width,
+                ));
+                for file in &result.generated {
+                    done.extend(self.apply(UiEvent::media(file), width));
+                }
+            }
             Message::Notification(note) => {
                 done.extend(self.apply(UiEvent::Notification(note.clone()), width))
             }
@@ -114,7 +119,7 @@ impl Transcript {
                     self.blocks.back().map(|entry| &entry.block.kind),
                     Some(Kind::User)
                 ) {
-                    done.extend(self.apply(UiEvent::Media(image.path.clone()), width));
+                    done.extend(self.apply(UiEvent::media(image), width));
                 }
             }
             Message::Instruction(text) => {

@@ -4,7 +4,6 @@ use std::{
 };
 
 use reqwest::Client;
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::time;
@@ -47,6 +46,7 @@ pub struct Model {
     pub summaries: Option<bool>,
     pub verbosity: Option<String>,
     pub media: super::Modalities,
+    pub voices: Vec<String>,
     pub context_window: Option<u64>,
     pub service_tiers: Vec<ServiceTier>,
     pub max_context_window: Option<u64>,
@@ -54,6 +54,30 @@ pub struct Model {
 }
 
 impl Model {
+    pub(super) fn from_catalog(id: &str, row: &Value) -> Self {
+        Self {
+            id: id.to_owned(),
+            visibility: Visibility::parse(&row["visibility"]),
+            name: row["display_name"].as_str().map(str::to_owned),
+            efforts: None,
+            default_effort: None,
+            summaries: None,
+            verbosity: None,
+            media: super::Modalities::from_catalog(row),
+            voices: row["supported_voices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().or_else(|| value["id"].as_str()))
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .collect(),
+            context_window: row["context_window"].as_u64(),
+            service_tiers: service_tiers(&row["service_tiers"]),
+            max_context_window: row["max_context_window"].as_u64(),
+            max_output_tokens: None,
+        }
+    }
     #[must_use]
     pub fn efforts(&self) -> &[String] {
         self.efforts.as_deref().unwrap_or_default()
@@ -160,6 +184,33 @@ pub async fn model(
     .await
 }
 
+pub(super) async fn hosted_controller(
+    client: &Client,
+    store: &Store,
+    provider: &Provider,
+    kind: super::Generation,
+) -> Result<String, Error> {
+    lookup(client, store, provider, None, async |models| {
+        models
+            .iter()
+            .find(|model| {
+                model.visibility == Visibility::Listed
+                    && !model.id.trim().is_empty()
+                    && provider
+                        .generation_options(model, kind)
+                        .any(|method| method == super::GenerationMethod::Hosted)
+            })
+            .map(|model| model.id.clone())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "no listed model can host {} generation",
+                    kind.name()
+                ))
+            })
+    })
+    .await
+}
+
 async fn lookup<T>(
     client: &Client,
     store: &Store,
@@ -182,7 +233,7 @@ async fn lookup<T>(
                 Ok(mut listed) => {
                     for model in &mut listed {
                         if let Some(efforts) = &mut model.efforts {
-                            if provider.protocol() != Protocol::Responses {
+                            if !provider.capabilities().persistent_reasoning {
                                 efforts.retain(|effort| effort != super::PERSISTENT);
                             }
                             sort_efforts(efforts);
@@ -226,8 +277,8 @@ fn sort_efforts(efforts: &mut [String]) {
     });
 }
 
-pub(super) fn service_tiers(values: &Value) -> Vec<super::ServiceTier> {
-    let mut tiers: Vec<super::ServiceTier> = Vec::new();
+fn service_tiers(values: &Value) -> Vec<ServiceTier> {
+    let mut tiers: Vec<ServiceTier> = Vec::new();
     for value in values.as_array().into_iter().flatten() {
         let Some(id) = value.get("id").unwrap_or(value).as_str() else {
             continue;
@@ -242,7 +293,7 @@ pub(super) fn service_tiers(values: &Value) -> Vec<super::ServiceTier> {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned);
-        tiers.push(super::ServiceTier {
+        tiers.push(ServiceTier {
             id: id.to_owned(),
             description,
         });
@@ -260,18 +311,36 @@ async fn catalog(
     }
     let mut url = endpoint.url("/models");
     let paging = match endpoint.protocol() {
-        super::HttpProtocol::Messages => Some(messages::PAGING),
-        super::HttpProtocol::Gemini => Some(gemini::PAGING),
-        super::HttpProtocol::Responses | super::HttpProtocol::Chat => None,
+        super::HttpProtocol::Messages => messages::PAGING,
+        super::HttpProtocol::Gemini => gemini::PAGING,
+        super::HttpProtocol::Responses | super::HttpProtocol::Chat => {
+            let fetch = |url: reqwest::Url| async move {
+                let request = authorize(client.get(url.clone()), &url, endpoint, credential)?;
+                model_page(request, credential).await
+            };
+            let mut expanded = url.clone();
+            expanded
+                .query_pairs_mut()
+                .append_pair("output_modalities", "text,image,audio,video,speech");
+            let list = match fetch(expanded).await {
+                Err(Error::Http {
+                    status:
+                        reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::NOT_FOUND
+                        | reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                    ..
+                }) => fetch(url).await?,
+                result => result?,
+            };
+            return Ok(data_models(&list)?.map(|(_, model)| model).collect());
+        }
     };
-    if let Some(paging) = paging {
-        url.query_pairs_mut().append_pair(paging.size, "1000");
-    }
+    url.query_pairs_mut().append_pair(paging.size, "1000");
     let mut models = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_MODEL_PAGES {
         let mut page = url.clone();
-        if let (Some(cursor), Some(paging)) = (&cursor, paging) {
+        if let Some(cursor) = &cursor {
             page.query_pairs_mut().append_pair(paging.cursor, cursor);
         }
         let list = model_page(
@@ -282,14 +351,7 @@ async fn catalog(
         let Page {
             models: listed,
             next,
-        } = match endpoint.protocol() {
-            super::HttpProtocol::Responses | super::HttpProtocol::Chat => Page {
-                models: data_models(&list)?,
-                next: None,
-            },
-            super::HttpProtocol::Messages => messages::models(&list)?,
-            super::HttpProtocol::Gemini => gemini::models(&list)?,
-        };
+        } = (paging.parse)(&list)?;
         models.extend(listed);
         match next.filter(|next| !next.is_empty()) {
             Some(next) if cursor.as_deref() == Some(&next) => {
@@ -308,6 +370,7 @@ async fn catalog(
 pub(super) struct Paging {
     pub(super) size: &'static str,
     pub(super) cursor: &'static str,
+    pub(super) parse: fn(&Value) -> Result<Page, Error>,
 }
 
 pub(super) struct Page {
@@ -315,88 +378,32 @@ pub(super) struct Page {
     pub(super) next: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Listed {
-    data: Vec<Value>,
-}
-
-#[derive(Default, Deserialize)]
-struct ListedModel {
-    id: String,
-    name: Option<String>,
-    display_name: Option<String>,
-    context_length: Option<u64>,
-    context_window: Option<u64>,
-    service_tiers: Option<Value>,
-    max_input_tokens: Option<u64>,
-    max_context_window: Option<u64>,
-    input_modalities: Option<Value>,
-    output_modalities: Option<Value>,
-    architecture: Option<Value>,
-    meta: Option<Value>,
-    reasoning: Option<Value>,
-    #[serde(default)]
-    visibility: Value,
-}
-
-pub(super) fn data_models(list: &Value) -> Result<Vec<Model>, Error> {
-    let list = Listed::deserialize(list)
-        .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))?;
-    Ok(list
-        .data
-        .iter()
-        .filter_map(|model| {
-            ListedModel::deserialize(model).ok().or_else(|| {
-                Some(ListedModel {
-                    id: model.get("id")?.as_str()?.to_owned(),
-                    ..ListedModel::default()
-                })
-            })
-        })
-        .map(|model| Model {
-            id: model.id,
-            visibility: Visibility::parse(&model.visibility),
-            name: model.name.or(model.display_name),
-            efforts: model
-                .reasoning
-                .as_ref()
-                .and_then(|reasoning| reasoning["supported_efforts"].as_array())
-                .and_then(|levels| {
-                    levels
-                        .iter()
-                        .map(|level| level.as_str().map(str::to_owned))
-                        .collect()
-                }),
-            default_effort: model
-                .reasoning
-                .as_ref()
-                .and_then(|reasoning| reasoning["default_effort"].as_str())
-                .map(str::to_owned),
-            summaries: None,
-            verbosity: None,
-            media: super::Modalities::parse(
-                model
-                    .input_modalities
-                    .as_ref()
-                    .or_else(|| model.architecture.as_ref()?.get("input_modalities")),
-                model
-                    .output_modalities
-                    .as_ref()
-                    .or_else(|| model.architecture.as_ref()?.get("output_modalities")),
-            ),
-            context_window: model
-                .context_length
-                .or(model.context_window)
-                .or(model.max_input_tokens)
-                .or_else(|| model.meta.as_ref()?.get("n_ctx")?.as_u64()),
-            service_tiers: model
-                .service_tiers
-                .as_ref()
-                .map_or_else(Vec::new, service_tiers),
-            max_context_window: model.max_context_window,
-            max_output_tokens: None,
-        })
-        .collect())
+pub(super) fn data_models(list: &Value) -> Result<impl Iterator<Item = (&Value, Model)>, Error> {
+    let rows = list["data"]
+        .as_array()
+        .ok_or_else(|| Error::Invalid("invalid model list: expected a data array".into()))?;
+    Ok(rows.iter().filter_map(|row| {
+        let reasoning = &row["reasoning"];
+        let mut model = Model::from_catalog(row["id"].as_str()?, row);
+        if let Some(name) = row["name"].as_str() {
+            model.name = Some(name.to_owned());
+        }
+        model.efforts = reasoning["supported_efforts"]
+            .as_array()
+            .and_then(|levels| {
+                levels
+                    .iter()
+                    .map(|level| level.as_str().map(str::to_owned))
+                    .collect()
+            });
+        model.default_effort = reasoning["default_effort"].as_str().map(str::to_owned);
+        model.context_window = row["context_length"]
+            .as_u64()
+            .or(model.context_window)
+            .or_else(|| row["max_input_tokens"].as_u64())
+            .or_else(|| row["meta"]["n_ctx"].as_u64());
+        Some((row, model))
+    }))
 }
 
 pub(super) async fn model_page(
@@ -659,7 +666,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_parsers_extract_image_input_and_preserve_unknown() {
+    fn catalogs_preserve_advertised_inputs_outputs_and_unknown_modes() {
+        use super::super::Capability::*;
         let data = serde_json::json!({
             "data": [
                 { "id": "plain" },
@@ -669,7 +677,10 @@ mod tests {
                 { "id": "str-arch", "architecture": "transformer", "context_length": 16_000 }
             ]
         });
-        let parsed = data_models(&data).unwrap();
+        let parsed: Vec<_> = data_models(&data)
+            .unwrap()
+            .map(|(_, model)| model)
+            .collect();
         let images = |models: &[Model], id: &str| {
             models
                 .iter()
@@ -684,7 +695,7 @@ mod tests {
         assert_eq!(images(&parsed, "gw-text"), Some(false));
         assert_eq!(images(&parsed, "str-arch"), None);
 
-        let anthropic = messages::models(&serde_json::json!({
+        let blocks = messages::models(&serde_json::json!({
             "has_more": false,
             "data": [
                 { "id": "a-vision", "capabilities": { "image_input": { "supported": true } } },
@@ -694,14 +705,16 @@ mod tests {
         }))
         .unwrap()
         .models;
-        assert_eq!(images(&anthropic, "a-vision"), Some(true));
-        assert_eq!(images(&anthropic, "a-text"), Some(false));
-        assert_eq!(images(&anthropic, "a-unknown"), None);
+        assert_eq!(images(&blocks, "a-vision"), Some(true));
+        assert_eq!(images(&blocks, "a-text"), Some(false));
+        assert_eq!(images(&blocks, "a-unknown"), None);
 
         let codex = chatgpt::catalog::models(&serde_json::json!({
             "models": [
                 { "slug": "c-text", "input_modalities": ["text"] },
-                { "slug": "c-vision", "input_modalities": ["text", "image"] },
+                { "slug": "c-vision", "input_modalities": ["text", "image", "audio"] },
+                { "slug": "c-mixed", "input_modalities": ["text", "video", {"type":"audio"}],
+                  "output_modalities": ["image", "video"], "priority": "absent" },
                 { "slug": "c-unknown" }
             ]
         }))
@@ -709,5 +722,21 @@ mod tests {
         assert_eq!(images(&codex, "c-text"), Some(false));
         assert_eq!(images(&codex, "c-vision"), Some(true));
         assert_eq!(images(&codex, "c-unknown"), None);
+
+        let provider = Provider::builtin().unwrap();
+        let capabilities = |slug: &str| {
+            let model = codex.iter().find(|row| row.id == slug).unwrap();
+            crate::preferences::Preferences::default().modalities(&provider, slug, Some(model))
+        };
+        let voice = capabilities("c-vision");
+        assert_eq!(voice.get(Audio), Some(true));
+        assert_eq!(voice.get(Video), Some(false));
+        assert_eq!(voice.get(AudioOutput), None);
+        let mixed = capabilities("c-mixed");
+        assert_eq!(mixed.get(Video), Some(true));
+        assert_eq!(mixed.get(Audio), Some(true));
+        assert_eq!(mixed.get(ImageOutput), Some(true));
+        assert_eq!(mixed.get(VideoOutput), Some(true));
+        assert_eq!(mixed.get(AudioOutput), Some(false));
     }
 }

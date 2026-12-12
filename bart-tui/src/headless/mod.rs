@@ -392,7 +392,7 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             | Event::CompactionText(_)
             | Event::CompactionStageDone
             | Event::CompactingBytes(_)
-            | Event::Delta(Delta::ToolBytes(_) | Delta::MessageBoundary)
+            | Event::Delta(Delta::ToolBytes(_) | Delta::MessageBoundary | Delta::Generating(_))
             | Event::Accounting(_)
             | Event::ProviderObservation(_)
             | Event::Responded(None)

@@ -189,7 +189,7 @@ pub(super) async fn send(
     if let Some(usage) = &mut assistant.usage {
         usage.cost = usage.cost.or(header_cost);
     }
-    Ok(assistant)
+    assistant.store(request, on_delta).await
 }
 
 async fn read_stream(
@@ -197,7 +197,7 @@ async fn read_stream(
     mut decoder: Decoder,
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
-) -> Result<Assistant, Error> {
+) -> Result<super::Reply, Error> {
     loop {
         let chunk = observe(
             time::timeout(IDLE_TIMEOUT, response.chunk()),

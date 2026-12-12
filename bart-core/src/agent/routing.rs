@@ -20,6 +20,7 @@ pub(super) struct Routing {
     settings: Settings,
     pub(super) preferences: crate::preferences::State,
     pub(super) catalog: Catalog,
+    turn_output: Option<provider::Generation>,
 }
 
 pub(super) enum Catalog {
@@ -59,13 +60,12 @@ impl Catalog {
         if !persistent && requested_tier.is_none() {
             return Ok(Self::NotLooked);
         }
-        if settings.provider.protocol() != provider::Protocol::Responses {
-            let feature = if persistent {
-                "persistent reasoning"
-            } else {
-                "a service tier"
-            };
-            return Err(format!("{feature} requires a Responses provider"));
+        let capabilities = settings.provider.capabilities();
+        if persistent && !capabilities.persistent_reasoning {
+            return Err("persistent reasoning requires a Responses provider".into());
+        }
+        if requested_tier.is_some() && !capabilities.service_tiers {
+            return Err("a service tier requires a Responses provider".into());
         }
         let catalog = Self::load(client, store, settings, true).await;
         catalog.validate(settings)?;
@@ -140,6 +140,7 @@ impl Routing {
             settings,
             preferences: preferences.into(),
             catalog: Catalog::NotLooked,
+            turn_output: None,
         }
     }
 
@@ -184,11 +185,13 @@ impl Routing {
     }
 
     pub(super) fn modalities(&self) -> provider::Modalities {
-        self.preferences().effective.modalities(
+        let mut modes = self.preferences().effective.modalities(
             &self.settings.provider,
             &self.settings.model,
             self.cached(),
-        )
+        );
+        modes.turn_output = self.turn_output;
+        modes
     }
 
     pub(super) fn context_budget(&self) -> Result<ContextBudget, super::Error> {
@@ -214,7 +217,44 @@ impl Routing {
             })
     }
 
-    pub(super) fn web_route(
+    pub(super) fn configure_tools(&mut self, context: &tool::Context) {
+        context.route_web(self.web_route(context.diagnostics.clone()));
+        self.turn_output = None;
+        let mut routes = std::collections::BTreeMap::new();
+        if context.confinement().network() != tool::Network::Off {
+            let preferences = &self.preferences().effective;
+            for (&kind, generator) in &preferences.generation {
+                if generator.in_turn(kind, &self.settings.provider, &self.settings.model) {
+                    self.turn_output = Some(kind);
+                    continue;
+                }
+                let Ok(provider) =
+                    provider::Provider::named(generator.provider(), self.store.config_dir())
+                else {
+                    continue;
+                };
+                if !generator.supported_by(&provider, kind) {
+                    continue;
+                }
+                let text_output = generator.model().and_then(|model| {
+                    preferences.media_override(&provider, model, provider::Capability::TextOutput)
+                });
+                routes.insert(
+                    kind,
+                    Arc::new(provider::GeneratorRoute {
+                        client: self.client.clone(),
+                        store: self.store.clone(),
+                        text_output,
+                        provider,
+                        target: generator.clone(),
+                    }),
+                );
+            }
+        }
+        context.route_generators(routes);
+    }
+
+    fn web_route(
         &self,
         diagnostics: Option<std::sync::Arc<crate::diagnostics::Log>>,
     ) -> Option<WebRoute> {
@@ -247,11 +287,7 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
-            modalities: preferences.modalities(
-                &self.settings.provider,
-                &self.settings.model,
-                entry,
-            ),
+            modalities: self.modalities(),
             tool_input: preferences.tool_input(self.settings.provider.name()),
             service_tier: self
                 .settings
@@ -263,13 +299,10 @@ impl Routing {
                 .as_deref()
                 .or_else(|| entry.and_then(|model| model.default_effort.as_deref())),
             summaries: preferences.reasoning_summaries.enabled()
-                && entry.and_then(|model| model.summaries).unwrap_or_else(|| {
-                    self.settings.provider.protocol() != provider::Protocol::Responses
-                        || self.settings.reasoning_effort.is_some()
-                        || entry.is_some_and(|model| {
-                            model.default_effort.is_some() || !model.efforts().is_empty()
-                        })
-                }),
+                && self
+                    .settings
+                    .provider
+                    .supports_summaries(entry, self.settings.reasoning_effort.as_deref()),
             verbosity: entry.and_then(|model| model.verbosity.as_deref()),
             max_output_tokens: entry.and_then(|model| model.max_output_tokens),
             cache,

@@ -1696,6 +1696,7 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                 for mcp in [false, true] {
                     let one_turn = escape != web_search;
                     let text = super::definition(&super::Surface {
+                        generators: Vec::new(),
                         modalities: if display {
                             crate::provider::Modalities::vision()
                         } else {
@@ -2274,6 +2275,7 @@ async fn every_name_the_stub_defines_exists_in_cells_with_its_parameters() {
     let dir = TempDir::new("python-stub-drift");
     let context = session(dir.path(), Confinement::Unrestricted, 1_000_000);
     let description = super::definition(&super::Surface {
+        generators: Vec::new(),
         mcp: true,
         modalities: crate::provider::Modalities::vision(),
         escape: false,
@@ -3486,6 +3488,7 @@ fn prompt_description_states_the_selected_background_job_lifetime() {
     use crate::tool::{BackgroundJobs, TurnMode};
     for jobs in [BackgroundJobs::Stop, BackgroundJobs::Keep] {
         let text = super::definition(&super::Surface {
+            generators: Vec::new(),
             mcp: false,
             modalities: crate::provider::Modalities::vision(),
             escape: false,

@@ -9,7 +9,7 @@ pub(super) enum HostMessage<'a> {
     Run {
         cell: u64,
         code: &'a str,
-        web_search: bool,
+        helpers: Vec<&'static str>,
         diffs: bool,
         escape: bool,
     },
@@ -96,6 +96,7 @@ pub(super) enum Helper {
         label: String,
         data: String,
     },
+    Generate(crate::provider::GenerationRequest),
     #[serde(rename = "web_search")]
     WebSearch {
         queries: Vec<String>,

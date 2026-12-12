@@ -27,11 +27,14 @@ impl App {
                 }
             }
             TaskResult::SignedIn(result) => {
-                if let Some(Surface::Picker(picker)) = &mut self.surface
-                    && let Some(models) = picker.model_picker()
-                    && let Some(provider) = models.finish_sign_in(result.is_ok())
-                {
-                    self.load_models(provider, CatalogUse::Picker);
+                if let Some(Surface::Picker(picker)) = &mut self.surface {
+                    match picker.finish_sign_in(result.is_ok()) {
+                        picker::Choice::Load(provider) => {
+                            self.load_models(provider, CatalogUse::Picker);
+                        }
+                        picker::Choice::Prefer(change) => self.prefer(change),
+                        _ => {}
+                    }
                 }
                 if let Err(error) = result {
                     self.set_status(StatusKind::Error, format!("Sign-in failed. {error}"));
@@ -69,15 +72,24 @@ impl App {
             TaskResult::Providers(route, result) => match result {
                 Ok(mut entries) => {
                     if let Some(route) = route {
-                        if route == picker::Route::Search {
-                            entries.retain(|entry| {
+                        entries.retain(|entry| match route {
+                            picker::Route::Reviewer => true,
+                            picker::Route::Search => {
                                 entry.ready && entry.provider.capabilities().web_search
-                            });
-                        }
+                            }
+                            picker::Route::Generator(kind) => {
+                                !entry.provider.generation_methods(kind).is_empty()
+                            }
+                        });
                         if entries.is_empty() {
                             self.set_status(
                                 StatusKind::Info,
-                                "no signed-in provider offers web search",
+                                match route {
+                                    picker::Route::Search => {
+                                        "no signed-in provider offers web search"
+                                    }
+                                    _ => "no provider offers this operation",
+                                },
                             );
                         } else if let Some(Surface::Picker(picker)) = &mut self.surface {
                             picker.route(route, entries);

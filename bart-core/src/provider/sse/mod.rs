@@ -1,111 +1,70 @@
-use std::{fmt, mem};
-
-const MAX_LINE_BYTES: usize = 1024 * 1024;
-const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
-const BOM: &[u8] = b"\xEF\xBB\xBF";
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum DecodeError {
-    LineTooLong,
-    EventTooLarge,
-}
-
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LineTooLong => f.write_str("SSE line exceeds the 1 MiB safety limit"),
-            Self::EventTooLarge => f.write_str("SSE event exceeds the 8 MiB safety limit"),
-        }
-    }
-}
-
-impl std::error::Error for DecodeError {}
+use super::{Error, RESPONSE_BYTES};
 
 #[derive(Default)]
 pub(super) struct Decoder {
-    line: Vec<u8>,
-    data: String,
+    event: Vec<u8>,
+    line: usize,
+    received: usize,
     after_cr: bool,
     started: bool,
 }
 
 impl Decoder {
-    pub(super) fn push(
+    pub(super) fn push<T>(
         &mut self,
         mut bytes: &[u8],
-        mut emit: impl FnMut(String),
-    ) -> Result<(), DecodeError> {
+        mut emit: impl FnMut(&str) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         while !bytes.is_empty() {
-            if mem::take(&mut self.after_cr)
+            if std::mem::take(&mut self.after_cr)
                 && let Some(rest) = bytes.strip_prefix(b"\n")
             {
                 bytes = rest;
                 continue;
             }
-            let Some(end) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') else {
-                return self.extend_line(bytes);
-            };
+            let end = memchr::memchr2(b'\r', b'\n', bytes).unwrap_or(bytes.len());
+            if self.received + self.event.len() + end > RESPONSE_BYTES {
+                return Err(Error::Limit(format!(
+                    "response larger than {} MiB",
+                    RESPONSE_BYTES >> 20
+                )));
+            }
+            self.event.extend_from_slice(&bytes[..end]);
+            if end == bytes.len() {
+                break;
+            }
             self.after_cr = bytes[end] == b'\r';
-            let line = &bytes[..end];
             bytes = &bytes[end + 1..];
-            if self.line.is_empty() {
-                if line.len() > MAX_LINE_BYTES {
-                    return Err(DecodeError::LineTooLong);
-                }
-                self.process_line(line, &mut emit)?;
+            let line = &self.event[self.line..];
+            let line = if std::mem::replace(&mut self.started, true) {
+                line
             } else {
-                self.extend_line(line)?;
-                let pending = mem::take(&mut self.line);
-                let result = self.process_line(&pending, &mut emit);
-                self.line = pending;
-                self.line.clear();
-                result?;
+                line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line)
+            };
+            if line.is_empty() {
+                if self.line != 0 {
+                    let data = &self.event[..self.line - 1];
+                    self.received += data.len();
+                    if let Some(value) = emit(&String::from_utf8_lossy(data))? {
+                        return Ok(Some(value));
+                    }
+                }
+                self.event.clear();
+                self.line = 0;
+            } else if let Some(data) = line
+                .strip_prefix(b"data:")
+                .or_else(|| (line == b"data").then_some(&[][..]))
+            {
+                let len = data.strip_prefix(b" ").unwrap_or(data).len();
+                let start = self.event.len() - len;
+                self.event.copy_within(start.., self.line);
+                self.event.truncate(self.line + len);
+                self.event.push(b'\n');
+                self.line = self.event.len();
+            } else {
+                self.event.truncate(self.line);
             }
         }
-        Ok(())
-    }
-
-    fn extend_line(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
-        if self.line.len() + bytes.len() > MAX_LINE_BYTES {
-            return Err(DecodeError::LineTooLong);
-        }
-        self.line.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn process_line(
-        &mut self,
-        line: &[u8],
-        emit: &mut impl FnMut(String),
-    ) -> Result<(), DecodeError> {
-        let line = if mem::replace(&mut self.started, true) {
-            line
-        } else {
-            line.strip_prefix(BOM).unwrap_or(line)
-        };
-        if line.is_empty() {
-            self.dispatch(emit);
-            return Ok(());
-        }
-        let line = String::from_utf8_lossy(line);
-        let (field, value) = match line.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (&*line, ""),
-        };
-        if field == "data" {
-            if self.data.len() + value.len() + 1 > MAX_EVENT_BYTES {
-                return Err(DecodeError::EventTooLarge);
-            }
-            self.data.push_str(value);
-            self.data.push('\n');
-        }
-        Ok(())
-    }
-
-    fn dispatch(&mut self, emit: &mut impl FnMut(String)) {
-        if !self.data.is_empty() {
-            self.data.pop();
-            emit(mem::take(&mut self.data));
-        }
+        Ok(None)
     }
 }

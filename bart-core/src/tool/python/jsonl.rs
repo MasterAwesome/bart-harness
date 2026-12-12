@@ -48,6 +48,10 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     }
 
     pub(super) fn consume(&mut self) {
-        self.frame.clear();
+        if self.frame.capacity() > super::PROGRAM_OUTPUT_BYTES {
+            self.frame = Vec::new();
+        } else {
+            self.frame.clear();
+        }
     }
 }

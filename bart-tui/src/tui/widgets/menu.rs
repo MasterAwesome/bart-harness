@@ -375,19 +375,13 @@ impl Menu {
                 };
                 spans.push(Span::styled(value, note_style));
             } else {
-                let full_text = row
+                let choices_width = row
                     .options
                     .iter()
-                    .map(|(v, active)| {
-                        if *active {
-                            format!("[{v}]")
-                        } else {
-                            v.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                if text::width(&full_text) > room {
+                    .map(|(v, active)| text::width(v) + 2 * usize::from(*active))
+                    .sum::<usize>()
+                    + 2 * (row.options.len() - 1);
+                if choices_width > room {
                     if let Some((v, _)) = row.options.iter().find(|(_, active)| *active) {
                         let clipped = text::clip_end(v, room.saturating_sub(2));
                         spans.push(Span::styled(
@@ -411,6 +405,12 @@ impl Menu {
                                 row_bg.fg(t.color(Ink::Secondary)),
                             ));
                         }
+                    }
+                    if !row.note.is_empty() && text::width(&row.note) + 2 <= room - choices_width {
+                        spans.push(Span::styled(
+                            format!("  {}", row.note),
+                            row_bg.fg(t.color(Ink::Secondary)),
+                        ));
                     }
                 }
             }

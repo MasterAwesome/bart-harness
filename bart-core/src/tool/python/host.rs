@@ -385,7 +385,7 @@ impl Running {
             self.channel.exchange.queue(&HostMessage::Run {
                 cell,
                 code,
-                web_search: context.searches(),
+                helpers: context.optional_helpers(),
                 diffs: preferences.diffs,
                 escape: context
                     .confinement()

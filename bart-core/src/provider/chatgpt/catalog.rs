@@ -1,8 +1,4 @@
-use crate::provider::{
-    Error, HttpEndpoint, Modalities, Model, Resolved, Visibility, authorize,
-    catalog::{model_page, service_tiers},
-};
-use serde::Deserialize;
+use crate::provider::{Error, HttpEndpoint, Model, Resolved, authorize, catalog::model_page};
 use serde_json::Value;
 use std::{
     path::PathBuf,
@@ -97,69 +93,28 @@ pub(in crate::provider) async fn list(
     models(&model_page(builder, credential).await?)
 }
 
-#[derive(Deserialize)]
-struct CodexList {
-    models: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-struct CodexModel {
-    slug: String,
-    display_name: Option<String>,
-    priority: Option<i64>,
-    #[serde(default)]
-    visibility: Value,
-    context_window: Option<u64>,
-    max_context_window: Option<u64>,
-    supported_reasoning_levels: Option<Vec<Level>>,
-    default_reasoning_level: Option<String>,
-    supports_reasoning_summary_parameter: Option<bool>,
-    #[serde(default)]
-    support_verbosity: bool,
-    default_verbosity: Option<String>,
-    service_tiers: Option<Value>,
-    input_modalities: Option<Value>,
-    output_modalities: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct Level {
-    effort: String,
-}
-
 pub(in crate::provider) fn models(list: &Value) -> Result<Vec<Model>, Error> {
-    let list = CodexList::deserialize(list)
-        .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))?;
-    let mut listed: Vec<(i64, Model)> = list
-        .models
+    let rows = list["models"]
+        .as_array()
+        .ok_or_else(|| Error::Invalid("invalid model list: expected a models array".into()))?;
+    let mut listed: Vec<_> = rows
         .iter()
-        .filter_map(|model| CodexModel::deserialize(model).ok())
-        .map(|model| {
-            (
-                model.priority.unwrap_or(i64::MAX),
-                Model {
-                    id: model.slug,
-                    visibility: Visibility::parse(&model.visibility),
-                    name: model.display_name,
-                    service_tiers: model
-                        .service_tiers
-                        .as_ref()
-                        .map_or_else(Vec::new, service_tiers),
-                    efforts: model
-                        .supported_reasoning_levels
-                        .map(|levels| levels.into_iter().map(|level| level.effort).collect()),
-                    default_effort: model.default_reasoning_level,
-                    summaries: model.supports_reasoning_summary_parameter,
-                    verbosity: model.default_verbosity.filter(|_| model.support_verbosity),
-                    media: Modalities::parse(
-                        model.input_modalities.as_ref(),
-                        model.output_modalities.as_ref(),
-                    ),
-                    context_window: model.context_window,
-                    max_context_window: model.max_context_window,
-                    max_output_tokens: None,
-                },
-            )
+        .filter_map(|row| {
+            let mut model = Model::from_catalog(row["slug"].as_str()?, row);
+            model.efforts = row["supported_reasoning_levels"]
+                .as_array()
+                .and_then(|levels| {
+                    levels
+                        .iter()
+                        .map(|level| level["effort"].as_str().map(str::to_owned))
+                        .collect()
+                });
+            model.default_effort = row["default_reasoning_level"].as_str().map(str::to_owned);
+            model.summaries = row["supports_reasoning_summary_parameter"].as_bool();
+            if row["support_verbosity"] == true {
+                model.verbosity = row["default_verbosity"].as_str().map(str::to_owned);
+            }
+            Some((row["priority"].as_i64().unwrap_or(i64::MAX), model))
         })
         .collect();
     listed.sort_by_key(|(priority, _)| *priority);

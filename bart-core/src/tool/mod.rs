@@ -33,6 +33,9 @@ pub use jobs::Jobs;
 pub use output::thousands;
 pub(crate) use web::Route as WebRoute;
 
+type Generators =
+    std::collections::BTreeMap<crate::provider::Generation, Arc<crate::provider::GeneratorRoute>>;
+
 pub(crate) struct Freeform {
     pub(crate) instructions: &'static str,
     pub(crate) arguments: fn(&str) -> Value,
@@ -87,6 +90,7 @@ pub struct Context {
     pub(crate) diagnostics: Option<Arc<crate::diagnostics::Log>>,
     interpreter: python::Interpreter,
     web: std::sync::Mutex<Option<WebRoute>>,
+    generators: std::sync::Mutex<Generators>,
     identity: std::sync::Mutex<Option<Identity>>,
 }
 
@@ -186,6 +190,7 @@ impl Context {
             diagnostics: None,
             interpreter: python::Interpreter::default(),
             web: std::sync::Mutex::default(),
+            generators: std::sync::Mutex::default(),
             identity: std::sync::Mutex::default(),
         })
     }
@@ -207,37 +212,41 @@ impl Context {
         self.artifacts.try_lease_writer()
     }
 
-    pub async fn save_media(
+    async fn store_media<T: Send + 'static>(
         &self,
-        image: crate::history::InlineMedia,
-    ) -> std::io::Result<crate::history::Media> {
-        let artifacts = Arc::clone(&self.artifacts);
+        work: impl FnOnce(Artifacts) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let artifacts = self.artifacts();
         let lease = self.artifact_lease()?;
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
-
-            let number = artifacts.next_media()?;
-            let path = output::save(
-                &artifacts,
-                output::Name::Media {
-                    number,
-                    format: image.format,
-                },
-                image.bytes(),
-            )?;
-            Ok(crate::history::Media {
-                number,
-                digest: image.digest(),
-                route: None,
-                call_id: None,
-                path,
-                media_type: image.media_type().into(),
-                byte_len: image.bytes().len(),
-                label: image.label,
-            })
+            work(artifacts)
         })
         .await
         .map_err(std::io::Error::other)?
+    }
+
+    pub async fn save_media(
+        &self,
+        file: crate::history::InlineMedia,
+    ) -> std::io::Result<crate::history::Media> {
+        self.store_media(move |artifacts| artifacts.save_media(file))
+            .await
+    }
+
+    pub(crate) async fn save_reply(
+        &self,
+        reply: crate::provider::Reply,
+        route: [u8; 32],
+    ) -> std::io::Result<crate::history::Assistant> {
+        self.store_media(move |artifacts| {
+            reply.map_media(|file| {
+                let mut media = artifacts.save_media(file)?;
+                media.route = Some(route);
+                Ok(Arc::new(media))
+            })
+        })
+        .await
     }
 
     pub fn record_diagnostics(&mut self) -> std::io::Result<()> {
@@ -350,6 +359,24 @@ impl Context {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn route_generators(&self, generators: Generators) {
+        *self.generators() = generators;
+    }
+
+    fn generators(&self) -> std::sync::MutexGuard<'_, Generators> {
+        self.generators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn optional_helpers(&self) -> Vec<&'static str> {
+        self.searches()
+            .then_some("web_search")
+            .into_iter()
+            .chain(self.generators().keys().map(|kind| kind.helper()))
+            .collect()
+    }
+
     pub fn route_web(&self, route: Option<WebRoute>) {
         let route = if self.confinement().network() == Network::Off {
             None
@@ -373,11 +400,20 @@ impl Context {
 
 #[must_use]
 pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
+    let modalities = context.modalities();
+    if !modalities.functions() {
+        return Vec::new();
+    }
     vec![python::definition(&python::Surface {
         escape: context.escape() == Escape::Offered,
         mcp: context.mcp().has_enabled(),
         web_search: context.searches(),
-        modalities: context.modalities(),
+        generators: context
+            .generators()
+            .iter()
+            .map(|(&kind, route)| (kind, route.target.method()))
+            .collect(),
+        modalities,
         mode: context.turn_mode(),
     })]
 }
@@ -407,6 +443,7 @@ pub struct Output {
     pub jobs: Vec<u32>,
     pub waited_jobs: Vec<u32>,
     pub media: Vec<crate::history::InlineMedia>,
+    pub(crate) generated: Vec<crate::history::Media>,
     pub saved: Option<crate::history::SavedArtifact>,
     pub cell: Option<u64>,
     pub diffs: Vec<Diff>,
@@ -494,6 +531,31 @@ fn fit(
 pub struct Artifacts(Arc<output::Storage>);
 
 impl Artifacts {
+    fn save_media(
+        &self,
+        file: crate::history::InlineMedia,
+    ) -> std::io::Result<crate::history::Media> {
+        let number = self.0.next_media()?;
+        let path = output::save(
+            &self.0,
+            output::Name::Media {
+                number,
+                format: file.format,
+            },
+            file.bytes(),
+        )?;
+        Ok(crate::history::Media {
+            number,
+            digest: file.digest(),
+            route: None,
+            call_id: None,
+            path,
+            media_type: file.media_type().into(),
+            byte_len: file.bytes().len(),
+            label: file.label,
+        })
+    }
+
     pub fn save_history(&self, bytes: &[u8]) -> std::io::Result<u64> {
         let number = self.0.next_history()?;
         output::save(&self.0, output::Name::History(number), bytes)?;
@@ -527,6 +589,7 @@ impl Output {
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
             media: Vec::new(),
+            generated: Vec::new(),
             saved: None,
             cell: None,
             diffs: Vec::new(),
@@ -544,6 +607,7 @@ impl Output {
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
             media: Vec::new(),
+            generated: Vec::new(),
             saved: None,
             cell: None,
             diffs: Vec::new(),

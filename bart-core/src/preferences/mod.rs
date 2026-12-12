@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
+use crate::provider::{Capability, Generation, Generator};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -120,6 +121,8 @@ pub struct Preferences {
     pub python: Python,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<crate::choice::Choice>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub generation: BTreeMap<Generation, Generator>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -172,6 +175,7 @@ impl Default for Preferences {
             diffs: true,
             python: Python::System,
             search: None,
+            generation: BTreeMap::new(),
         }
     }
 }
@@ -207,7 +211,7 @@ pub struct ModelPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_window: Option<ContextWindow>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    media: BTreeMap<String, BTreeMap<crate::provider::Capability, bool>>,
+    media: BTreeMap<String, BTreeMap<Capability, bool>>,
 }
 
 impl Preferences {
@@ -220,7 +224,7 @@ impl Preferences {
         &self,
         provider: &crate::provider::Provider,
         model: &str,
-        key: crate::provider::Capability,
+        key: Capability,
     ) -> Option<bool> {
         self.media_overrides(provider, model)?.get(&key).copied()
     }
@@ -229,7 +233,7 @@ impl Preferences {
         &self,
         provider: &crate::provider::Provider,
         model: &str,
-    ) -> Option<&BTreeMap<crate::provider::Capability, bool>> {
+    ) -> Option<&BTreeMap<Capability, bool>> {
         let scopes = &self.models.get(provider.name())?.get(model)?.media;
         if scopes.is_empty() {
             return None;
@@ -245,9 +249,11 @@ impl Preferences {
     ) -> crate::provider::Modalities {
         let mut result = provider.detected(catalog);
         if let Some(overrides) = self.media_overrides(provider, model) {
-            for (&key, &enable) in overrides {
-                if result.get(key) != Some(false) {
-                    result.set(key, enable);
+            for (&key, &setting) in overrides {
+                if (Capability::INPUTS.contains(&key) || Capability::CONTROLS.contains(&key))
+                    && result.get(key) != Some(false)
+                {
+                    result.set(key, setting);
                 }
             }
         }
@@ -337,8 +343,8 @@ pub enum Change {
         provider: String,
         model: String,
         scope: String,
-        key: crate::provider::Capability,
-        enabled: Option<bool>,
+        key: Capability,
+        setting: Option<bool>,
     },
     ContextWindow {
         provider: String,
@@ -360,6 +366,7 @@ pub enum Change {
     Diffs(bool),
     Python(Python),
     Search(Option<crate::choice::Choice>),
+    Generator(Generation, Option<Generator>),
 }
 
 impl Change {
@@ -381,16 +388,16 @@ impl Change {
                 if let Self::Media {
                     scope,
                     key,
-                    enabled,
+                    setting,
                     ..
                 } = self
                 {
-                    if let Some(enabled) = enabled {
+                    if let Some(setting) = setting {
                         entry
                             .media
                             .entry(scope.clone())
                             .or_default()
-                            .insert(*key, *enabled);
+                            .insert(*key, *setting);
                     } else if let Some(overrides) = entry.media.get_mut(scope) {
                         overrides.remove(key);
                         if overrides.is_empty() {
@@ -425,6 +432,13 @@ impl Change {
             Self::Python(runtime) => preferences.python.clone_from(runtime),
             Self::Diffs(enabled) => preferences.diffs = *enabled,
             Self::Search(route) => preferences.search.clone_from(route),
+            Self::Generator(kind, choice) => {
+                if let Some(generator) = choice {
+                    preferences.generation.insert(*kind, generator.clone());
+                } else {
+                    preferences.generation.remove(kind);
+                }
+            }
         }
         Ok(())
     }

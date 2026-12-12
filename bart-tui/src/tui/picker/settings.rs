@@ -15,7 +15,7 @@ use super::{Choice, DEFAULT_EFFORT, Entry, Route, models::ModelPicker};
 use crate::{
     approval::Mode,
     preferences::{Change, ContextWindow, InputMode, Preferences, Python, ReasoningText},
-    provider::{Model, Provider, ServiceTier},
+    provider::{Capability, Generation, GenerationMethod, Generator, Model, Provider, ServiceTier},
     tool::Network,
 };
 
@@ -26,11 +26,23 @@ const COMPACTION: &str = "Compaction threshold";
 const TOOL_INPUT: &str = "Tool input";
 const TIER: &str = "Service tier";
 const SEARCH: &str = "Web search";
+const CAPABILITY_CHOICES: [(&str, Option<bool>); 3] =
+    [("auto", None), ("on", Some(true)), ("off", Some(false))];
+
+fn tool_route(label: &str) -> Option<Route> {
+    match label {
+        SEARCH => Some(Route::Search),
+        _ => Generation::ALL
+            .into_iter()
+            .find(|kind| kind.label() == label)
+            .map(Route::Generator),
+    }
+}
+
 const RETRY_MCP: &str = "MCP restart";
 
 struct Target {
     route: Provider,
-    responses: bool,
     tiers: Vec<Option<ServiceTier>>,
     provider: String,
     model: String,
@@ -52,7 +64,7 @@ enum Interaction {
     Confirming(Change, Confirm),
     Editing(Editor),
     Interpreter(String, Option<Ticket>),
-    Routing(Route, Box<ModelPicker>),
+    Routing(Box<ModelPicker>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,7 +81,7 @@ struct Editor {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Setup {
-    Model(Route),
+    Route(Route),
     Window,
 }
 
@@ -77,8 +89,9 @@ impl Setup {
     fn row(self) -> &'static str {
         match self {
             Self::Window => CONTEXT,
-            Self::Model(Route::Reviewer) => "Approval",
-            Self::Model(Route::Search) => SEARCH,
+            Self::Route(Route::Reviewer) => "Approval",
+            Self::Route(Route::Search) => SEARCH,
+            Self::Route(Route::Generator(kind)) => kind.label(),
         }
     }
 }
@@ -142,17 +155,13 @@ impl SettingsPicker {
 
     pub(super) fn route(&mut self, route: Route, entries: Vec<Entry>) {
         self.setup = None;
-        let mut picker = ModelPicker::providers(entries, true, true);
-        picker.set_context(match route {
-            Route::Reviewer => "Configure auto approval",
-            Route::Search => "Configure web search",
-        });
-        self.mode = Interaction::Routing(route, Box::new(picker));
+        let picker = ModelPicker::providers(entries, true, Some(route));
+        self.mode = Interaction::Routing(Box::new(picker));
     }
 
     pub(super) fn routing(&mut self) -> Option<&mut ModelPicker> {
         match &mut self.mode {
-            Interaction::Routing(_, picker) => Some(&mut **picker),
+            Interaction::Routing(picker) => Some(&mut **picker),
             _ => None,
         }
     }
@@ -162,7 +171,9 @@ impl SettingsPicker {
             return;
         }
         self.running = running;
-        if running && !matches!(self.mode, Interaction::Routing(Route::Reviewer, _)) {
+        if running
+            && !matches!(&self.mode, Interaction::Routing(picker) if picker.route == Some(Route::Reviewer))
+        {
             self.mode = Interaction::Browsing;
             self.setup = None;
             self.menu = Menu::default();
@@ -190,7 +201,6 @@ impl SettingsPicker {
         };
         self.context = Some(Target {
             route: provider.clone(),
-            responses: provider.protocol() == crate::provider::Protocol::Responses,
             tiers,
             provider: provider.name().into(),
             model,
@@ -233,10 +243,13 @@ impl SettingsPicker {
     ) -> (bool, bool) {
         self.setup = self.setup.filter(|setup| match setup {
             Setup::Window => true,
-            Setup::Model(Route::Reviewer) => {
+            Setup::Route(Route::Reviewer) => {
                 self.preferences.permissions.approval == preferences.permissions.approval
             }
-            Setup::Model(Route::Search) => self.preferences.search == preferences.search,
+            Setup::Route(Route::Search) => self.preferences.search == preferences.search,
+            Setup::Route(Route::Generator(kind)) => {
+                self.preferences.generation.get(kind) == preferences.generation.get(kind)
+            }
         });
         self.preferences.clone_from(preferences);
         let retry_added = self.mcp_retry.is_none() && mcp_retry.is_some();
@@ -308,12 +321,9 @@ impl SettingsPicker {
         }
         vec![
             section("UI", ui_rows(p)),
-            section(
-                "Tools",
-                tools_rows(p, self.python_row(), self.setup, self.mcp_retry.as_ref()),
-            ),
+            section("Tools", self.tools_rows()),
             section("Provider", self.provider_rows()),
-            section("Model", vec![self.context_row(), compaction_row(p)]),
+            section("Model", self.model_rows()),
             section("Permissions", permissions_rows(p, self.setup)),
         ]
     }
@@ -323,6 +333,81 @@ impl SettingsPicker {
             Interaction::Interpreter(path, ticket) => Some((path, ticket.is_some())),
             _ => None,
         }
+    }
+
+    fn tools_rows(&self) -> Vec<Row> {
+        let tool = |route, detail: Option<String>| {
+            let setup = Setup::Route(route);
+            let label = setup.row();
+            let selected = detail.is_some() || self.setup == Some(setup);
+            let mut item = row(label, "", true);
+            let action = if let Some(detail) = detail {
+                item.detail = Clean::new(&detail);
+                Clean::literal("on")
+            } else {
+                Clean::new(&format!("configure {}…", label.to_ascii_lowercase()))
+            };
+            item.options = vec![(Clean::literal("off"), !selected), (action, selected)];
+            item
+        };
+        let search = tool(
+            Route::Search,
+            self.preferences.search.as_ref().map(model_label),
+        );
+        let mut rows = vec![search, self.python_row()];
+        rows.extend(Generation::ALL.map(|kind| {
+            let detail = self
+                .preferences
+                .generation
+                .get(&kind)
+                .map(|generator| self.generator_label(kind, generator));
+            tool(Route::Generator(kind), detail)
+        }));
+        if let Some(change) = &self.mcp_retry {
+            let mut retry = row(RETRY_MCP, "", true);
+            retry.options.push((Clean::literal("retry"), true));
+            retry.detail = Clean::new(&match target_label(change) {
+                Some(target) => format!("shutdown unconfirmed · retry {target}"),
+                None => "shutdown unconfirmed · retry restart".into(),
+            });
+            rows.push(retry);
+        }
+        rows
+    }
+
+    fn generator_label(&self, kind: Generation, generator: &Generator) -> String {
+        let mode = if self
+            .preferences
+            .permissions
+            .confinement()
+            .is_ok_and(|c| c.network() == Network::Off)
+        {
+            "network off"
+        } else if let Some(active) = &self.context {
+            if generator.in_turn(kind, &active.route, &active.model) {
+                "in this turn"
+            } else if self
+                .preferences
+                .modalities(&active.route, &active.model, active.catalog.as_ref())
+                .functions()
+            {
+                "delegated"
+            } else {
+                "needs function calling"
+            }
+        } else {
+            "loading model…"
+        };
+        let mut label = generator.provider().to_owned();
+        if let Generator::Model { model, voice, .. } = generator {
+            label.push_str(" · ");
+            label.push_str(model);
+            if let Some(voice) = voice {
+                label.push_str(" · ");
+                label.push_str(voice);
+            }
+        }
+        format!("{label} · {} · {mode}", generator.method().label())
     }
 
     fn python_row(&self) -> Row {
@@ -349,7 +434,11 @@ impl SettingsPicker {
 
     fn provider_rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        if let Some(target) = self.context.as_ref().filter(|t| t.responses) {
+        if let Some(target) = self
+            .context
+            .as_ref()
+            .filter(|t| t.route.capabilities().custom_tool_input)
+        {
             let mode = self.preferences.tool_input(&target.provider);
             let mut input = row(TOOL_INPUT, "For this provider", true);
             input.options = vec![
@@ -381,33 +470,53 @@ impl SettingsPicker {
             }
             rows.push(tier);
         }
+        rows.push(Toggle::wait_for_reset(&self.preferences).row());
+        rows
+    }
+
+    fn model_rows(&self) -> Vec<Row> {
+        let mut rows = vec![self.context_row(), compaction_row(&self.preferences)];
         if let Some(target) = &self.context {
-            for key in crate::provider::Capability::INPUTS {
+            let detected = target.route.detected(target.catalog.as_ref());
+            let native = self
+                .preferences
+                .generation
+                .iter()
+                .any(|(&kind, generator)| {
+                    generator.in_turn(kind, &target.route, &target.model)
+                        && generator.method() != GenerationMethod::Hosted
+                });
+            for key in Capability::INPUTS.into_iter().chain(
+                Capability::CONTROLS
+                    .into_iter()
+                    .filter(|&cap| cap == Capability::FunctionCalling || native),
+            ) {
                 let setting = self
                     .preferences
                     .media_override(&target.route, &target.model, key);
-                let evidence = target.route.detected(target.catalog.as_ref()).get(key);
+                let evidence = detected.get(key);
                 let available = evidence != Some(false);
                 let mut item = row(
                     key.label(),
                     match (evidence, setting) {
                         (Some(false), _) => "Unavailable",
-                        (_, Some(true)) => "On · user",
                         (_, Some(false)) => "Off · user",
+                        (_, Some(_)) => "On · user",
                         (Some(true), _) => "On · detected",
+                        (None, _) if Capability::CONTROLS.contains(&key) => "On · assumed",
                         (None, _) => "Off · unknown",
                     },
                     available || setting.is_some(),
                 );
                 if available {
-                    item.options = [("auto", None), ("on", Some(true)), ("off", Some(false))]
+                    item.options = CAPABILITY_CHOICES
+                        .into_iter()
                         .map(|(label, value)| (Clean::literal(label), setting == value))
-                        .into();
+                        .collect();
                 }
                 rows.push(item);
             }
         }
-        rows.push(Toggle::wait_for_reset(&self.preferences).row());
         rows
     }
 
@@ -463,27 +572,27 @@ impl SettingsPicker {
         row
     }
 
+    pub(super) fn routed(&mut self, choice: Choice) -> Choice {
+        match choice {
+            Choice::Cancelled => {
+                self.mode = Interaction::Browsing;
+                Choice::Back
+            }
+            Choice::Prefer(change) => {
+                self.mode = Interaction::Browsing;
+                self.propose(change)
+            }
+            step => step,
+        }
+    }
+
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {
-        if let Interaction::Routing(route, picker) = &mut self.mode {
+        if let Interaction::Routing(picker) = &mut self.mode {
             if matches!(key.code, KeyCode::Right | KeyCode::Tab) {
                 return Choice::Stay;
             }
-            let route = *route;
-            return match picker.key(key) {
-                Choice::Cancelled => {
-                    self.mode = Interaction::Browsing;
-                    Choice::Back
-                }
-                Choice::Chosen(choice) => {
-                    self.mode = Interaction::Browsing;
-                    let chosen = choice.choice();
-                    self.propose(match route {
-                        Route::Reviewer => Change::Reviewer(chosen),
-                        Route::Search => Change::Search(Some(chosen)),
-                    })
-                }
-                step => step,
-            };
+            let choice = picker.key(key);
+            return self.routed(choice);
         }
         if let Interaction::Interpreter(input, pending) = &mut self.mode {
             if pending.is_some() {
@@ -540,17 +649,12 @@ impl SettingsPicker {
         match key.code {
             KeyCode::Enter => match selected {
                 Some("Approval")
-                    if setup == Some(Setup::Model(Route::Reviewer))
+                    if setup == Some(Setup::Route(Route::Reviewer))
                         || self.preferences.permissions.approval.mode() == Mode::Auto =>
                 {
                     Choice::Route(Route::Reviewer)
                 }
-                Some(SEARCH)
-                    if setup == Some(Setup::Model(Route::Search))
-                        || self.preferences.search.is_some() =>
-                {
-                    Choice::Route(Route::Search)
-                }
+                Some(label) if let Some(route) = tool_route(label) => Choice::Route(route),
                 Some(PYTHON) if let Python::Custom(path) = &self.preferences.python => {
                     self.mode = Interaction::Interpreter(path.display().to_string(), None);
                     Choice::Stay
@@ -584,30 +688,49 @@ impl SettingsPicker {
         let Some(key) = self.menu.selected_key() else {
             return Choice::Stay;
         };
-        if let Some(cap) = crate::provider::Capability::INPUTS
+        if let Some(route) = tool_route(key) {
+            let disable = match route {
+                Route::Search if self.preferences.search.is_some() => Some(Change::Search(None)),
+                Route::Generator(kind) if self.preferences.generation.contains_key(&kind) => {
+                    Some(Change::Generator(kind, None))
+                }
+                _ => None,
+            };
+            if let Some(change) = disable {
+                return self.propose(change);
+            }
+            if setup.is_none() {
+                self.setup = Some(Setup::Route(route));
+            }
+            return Choice::Stay;
+        }
+        if let Some(cap) = Capability::INPUTS
             .into_iter()
+            .chain(Capability::CONTROLS)
             .find(|cap| cap.label() == key)
             && let Some(t) = &self.context
         {
             let current = self.preferences.media_override(&t.route, &t.model, cap);
-            let enabled = if t.route.detected(t.catalog.as_ref()).get(cap) == Some(false) {
+            let setting = if t.route.detected(t.catalog.as_ref()).get(cap) == Some(false) {
                 if current.is_none() {
                     return Choice::Stay;
                 }
                 None
             } else {
-                match (current, backwards) {
-                    (None, false) | (Some(false), true) => Some(true),
-                    (Some(true), false) | (None, true) => Some(false),
-                    _ => None,
-                }
+                let choices = CAPABILITY_CHOICES.map(|(_, choice)| choice);
+                let index = choices
+                    .iter()
+                    .position(|&choice| choice == current)
+                    .unwrap_or_default();
+                let step = if backwards { choices.len() - 1 } else { 1 };
+                choices[(index + step) % choices.len()]
             };
             return self.propose(Change::Media {
                 provider: t.provider.clone(),
                 model: t.model.clone(),
                 scope: t.route.media_scope(),
                 key: cap,
-                enabled,
+                setting,
             });
         }
         let change = match key {
@@ -637,15 +760,8 @@ impl SettingsPicker {
             CONTEXT => {
                 return self.next_context_choice(backwards, setup == Some(Setup::Window));
             }
-            SEARCH if self.preferences.search.is_some() => Some(Change::Search(None)),
-            SEARCH => {
-                if setup.is_none() {
-                    self.setup = Some(Setup::Model(Route::Search));
-                }
-                return Choice::Stay;
-            }
             "Approval" => {
-                let current = if setup == Some(Setup::Model(Route::Reviewer)) {
+                let current = if setup == Some(Setup::Route(Route::Reviewer)) {
                     Mode::Auto
                 } else {
                     self.preferences.permissions.approval.mode()
@@ -656,7 +772,7 @@ impl SettingsPicker {
                     current.next()
                 };
                 if next == Mode::Auto {
-                    self.setup = Some(Setup::Model(Route::Reviewer));
+                    self.setup = Some(Setup::Route(Route::Reviewer));
                     return Choice::Stay;
                 }
                 Some(Change::Approval(next))
@@ -756,7 +872,7 @@ impl SettingsPicker {
                 self.setup = None;
                 self.menu.paste(text)
             }
-            Interaction::Routing(_, picker) => picker.paste(text),
+            Interaction::Routing(picker) => picker.paste(text),
             Interaction::Confirming(..) => Err("paste refused during confirmation"),
             Interaction::Interpreter(input, pending) => {
                 if pending.is_some()
@@ -808,7 +924,7 @@ impl SettingsPicker {
     }
     pub(super) fn menu(&self) -> &Menu {
         match &self.mode {
-            Interaction::Routing(_, picker) => picker.menu(),
+            Interaction::Routing(picker) => picker.menu(),
             _ => &self.menu,
         }
     }
@@ -874,7 +990,7 @@ impl SettingsPicker {
                 Hint::Rows("↑↓ move"),
             ],
             Some("Approval")
-                if self.setup == Some(Setup::Model(Route::Reviewer))
+                if self.setup == Some(Setup::Route(Route::Reviewer))
                     || self.preferences.permissions.approval.mode() == Mode::Auto =>
             {
                 &[
@@ -889,17 +1005,12 @@ impl SettingsPicker {
                 Hint::Back("Esc back"),
                 Hint::Rows("↑↓ move"),
             ],
-            Some(SEARCH)
-                if self.setup == Some(Setup::Model(Route::Search))
-                    || self.preferences.search.is_some() =>
-            {
-                &[
-                    Hint::Rows("Enter configure web search"),
-                    Hint::Back("Esc back"),
-                    Hint::Rows("←→ change"),
-                    Hint::Rows("↑↓ move"),
-                ]
-            }
+            Some(label) if tool_route(label).is_some() => &[
+                Hint::Rows("Enter configure"),
+                Hint::Rows("←→ switch"),
+                Hint::Back("Esc back"),
+                Hint::Rows("↑↓ move"),
+            ],
             _ => &[
                 Hint::Rows("←→ change"),
                 Hint::Back("Esc back"),
@@ -943,7 +1054,7 @@ fn approval_row(preferences: &Preferences, setup: Option<Setup>) -> Row {
                         mode.name()
                     },
                 ),
-                if setup == Some(Setup::Model(Route::Reviewer)) {
+                if setup == Some(Setup::Route(Route::Reviewer)) {
                     mode == Mode::Auto
                 } else {
                     mode == permissions.approval.mode()
@@ -961,43 +1072,6 @@ fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row>
     let mut permissions_rows = vec![approval_row(preferences, setup)];
     permissions_rows.extend(Toggle::permissions(preferences).map(|t| t.row()));
     permissions_rows
-}
-
-fn tools_rows(
-    preferences: &Preferences,
-    python: Row,
-    setup: Option<Setup>,
-    mcp_retry: Option<&Change>,
-) -> Vec<Row> {
-    let mut search = row(SEARCH, "", true);
-    search.options = vec![
-        (
-            Clean::literal("off"),
-            preferences.search.is_none() && setup != Some(Setup::Model(Route::Search)),
-        ),
-        (
-            Clean::literal(if preferences.search.is_some() {
-                "on"
-            } else {
-                "configure web search…"
-            }),
-            preferences.search.is_some() || setup == Some(Setup::Model(Route::Search)),
-        ),
-    ];
-    if let Some(route) = &preferences.search {
-        search.detail = Clean::new(&model_label(route));
-    }
-    let mut rows = vec![search, python];
-    if let Some(change) = mcp_retry {
-        let mut retry = row(RETRY_MCP, "", true);
-        retry.options.push((Clean::literal("retry"), true));
-        retry.detail = Clean::new(&match target_label(change) {
-            Some(target) => format!("shutdown unconfirmed · retry {target}"),
-            None => "shutdown unconfirmed · retry restart".into(),
-        });
-        rows.push(retry);
-    }
-    rows
 }
 
 fn compaction_row(preferences: &Preferences) -> Row {
@@ -1098,13 +1172,28 @@ mod tests {
                 assert_eq!(model_label(&choice), "provider · model · provider default");
                 preferences.permissions.approval.auto(choice.clone());
                 preferences.search = Some(choice);
+                preferences.generation.insert(
+                    Generation::Image,
+                    Generator::Hosted {
+                        provider: "chatgpt".into(),
+                    },
+                );
             }
-            for (name, route) in [("Approval", Route::Reviewer), (SEARCH, Route::Search)] {
+            for (name, route) in [
+                ("Approval", Route::Reviewer),
+                (SEARCH, Route::Search),
+                (
+                    Generation::Image.label(),
+                    Route::Generator(Generation::Image),
+                ),
+            ] {
                 let mut picker = SettingsPicker::new(preferences.clone(), None);
                 picker.menu.paste(name).unwrap();
                 picker.refresh();
                 if !configured {
-                    assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+                    if route == Route::Reviewer {
+                        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+                    }
                     assert_eq!(picker.key(key(KeyCode::Right), None), Choice::Stay);
                     assert_eq!(picker.preferences, preferences);
                 }
@@ -1113,10 +1202,7 @@ mod tests {
                 picker.route(route, Vec::new());
                 assert_eq!(
                     picker.menu().title,
-                    match route {
-                        Route::Reviewer => "Configure auto approval › choose a provider",
-                        Route::Search => "Configure web search › choose a provider",
-                    }
+                    format!("{} › choose a provider", route.title())
                 );
                 assert_eq!(picker.key(key(KeyCode::Escape), None), Choice::Back);
                 assert_eq!(picker.preferences, preferences);
@@ -1221,6 +1307,7 @@ mod tests {
             summaries: None,
             verbosity: None,
             media: Default::default(),
+            voices: Vec::new(),
             context_window: Some(128_000),
             service_tiers: Vec::new(),
             max_context_window: None,

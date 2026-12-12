@@ -734,8 +734,12 @@ impl App {
                     ..self.info.settings.clone()
                 }),
                 Some(crate::provider::PERSISTENT)
-                    if self.info.settings.provider.protocol()
-                        == crate::provider::Protocol::Responses =>
+                    if self
+                        .info
+                        .settings
+                        .provider
+                        .capabilities()
+                        .persistent_reasoning =>
                 {
                     self.switch(Settings {
                         reasoning_effort: Some(crate::provider::PERSISTENT.to_owned()),

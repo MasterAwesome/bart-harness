@@ -11,6 +11,7 @@ const MAX_PARTS: usize = 4096;
 const STAND_IN: &str = "skip_thought_signature_validator";
 const EFFORTS: [&str; 2] = ["low", "high"];
 pub(super) const PAGING: super::Paging = super::Paging {
+    parse: models,
     size: "pageSize",
     cursor: "pageToken",
 };
@@ -19,7 +20,7 @@ pub(super) fn authorize(builder: reqwest::RequestBuilder, key: &str) -> reqwest:
     builder.header("x-goog-api-key", key)
 }
 
-pub(super) fn path(model: &str) -> Result<String, Error> {
+pub(super) fn path(model: &str, stream: bool) -> Result<String, Error> {
     if model.is_empty()
         || !model
             .bytes()
@@ -30,7 +31,12 @@ pub(super) fn path(model: &str) -> Result<String, Error> {
             message: "a Gemini model ID uses only letters, digits, '-', '.' and '_'".into(),
         });
     }
-    Ok(format!("/models/{model}:streamGenerateContent"))
+    let action = if stream {
+        "streamGenerateContent"
+    } else {
+        "generateContent"
+    };
+    Ok(format!("/models/{model}:{action}"))
 }
 
 // ProtoJSON parsers read a null field as unset, like an absent one.
@@ -40,67 +46,45 @@ fn unset<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
     Option::deserialize(input).map(Option::unwrap_or_default)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ModelList {
-    #[serde(default, deserialize_with = "unset")]
-    models: Vec<Value>,
-    next_page_token: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListedModel {
-    name: String,
-    display_name: Option<String>,
-    input_token_limit: Option<u64>,
-    input_modalities: Option<Value>,
-    output_modalities: Option<Value>,
-    output_token_limit: Option<u64>,
-    #[serde(default, deserialize_with = "unset")]
-    supported_generation_methods: Vec<String>,
-    #[serde(default, deserialize_with = "unset")]
-    thinking: bool,
-}
-
 pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
-    let list = ModelList::deserialize(list)
-        .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))?;
-    let models = list
-        .models
+    let rows = match &list["models"] {
+        Value::Null => &[][..],
+        Value::Array(rows) => rows,
+        _ => {
+            return Err(Error::Invalid(
+                "invalid model list: expected a models array".into(),
+            ));
+        }
+    };
+    let models = rows
         .iter()
-        .filter_map(|model| ListedModel::deserialize(model).ok())
-        .filter(|model| {
-            model
-                .supported_generation_methods
-                .iter()
-                .any(|method| matches!(method.as_str(), "generateContent" | "interactions"))
-        })
-        .filter_map(|model| {
-            Some(super::Model {
-                id: model.name.strip_prefix("models/")?.to_owned(),
-                visibility: super::Visibility::Listed,
-                name: model.display_name,
-                efforts: model.thinking.then(|| EFFORTS.map(String::from).to_vec()),
-                default_effort: None,
-                summaries: None,
-                verbosity: None,
-                media: super::Modalities::parse(
-                    model.input_modalities.as_ref(),
-                    model.output_modalities.as_ref(),
-                ),
-                context_window: model.input_token_limit,
-                service_tiers: Vec::new(),
-                max_context_window: None,
-                max_output_tokens: model.output_token_limit,
-            })
+        .filter_map(|row| {
+            let methods = row["supportedGenerationMethods"].as_array()?;
+            let content = methods.iter().any(|method| method == "generateContent");
+            if !content && !methods.iter().any(|method| method == "interactions") {
+                return None;
+            }
+            let id = row["name"].as_str()?.strip_prefix("models/")?;
+            let mut model = super::Model::from_catalog(id, row);
+            if !content {
+                model
+                    .media
+                    .routes
+                    .restrict(super::GenerationMethod::Interactions);
+            }
+            model.name = row["displayName"].as_str().map(str::to_owned);
+            model.efforts = (row["thinking"] == true).then(|| EFFORTS.map(String::from).to_vec());
+            model.context_window = row["inputTokenLimit"].as_u64();
+            model.max_output_tokens = row["outputTokenLimit"].as_u64();
+            Some(model)
         })
         .collect();
     Ok(super::Page {
         models,
-        next: list.next_page_token,
+        next: list["nextPageToken"].as_str().map(str::to_owned),
     })
 }
+
 const GENERATED_ID: &str = "bart-gemini-";
 
 pub(super) fn body(request: &Request) -> std::io::Result<Value> {
@@ -118,13 +102,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         })
         .collect();
     let mut contents: Vec<Value> = Vec::new();
-    let mut push = |role: &str, part: Value| match contents.last_mut() {
-        Some(last) if last["role"] == role => last["parts"]
-            .as_array_mut()
-            .expect("parts are built as an array")
-            .push(part),
-        _ => contents.push(json!({ "role": role, "parts": [part] })),
-    };
+    let mut push = |role: &str, part| super::media::append(&mut contents, role, "parts", part);
     let turn = request
         .history
         .iter()
@@ -145,10 +123,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 if !image.label.is_empty() {
                     push("user", json!({ "text": image.label }));
                 }
-                push(
-                    "user",
-                    json!({ "inlineData": { "mimeType": image.media_type, "data": image.base64()? } }),
-                );
+                push("user", super::media::Input::saved(image)?.content());
             }
             Message::ToolResult(result) => {
                 let mut response = json!({
@@ -169,6 +144,10 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                     }
                     if same && let Some(replay) = &part.replay {
                         let mut replay = Value::clone(replay);
+                        if let Content::Media(file) = &part.content {
+                            replay["inlineData"]["mimeType"] = file.media_type.as_str().into();
+                            replay["inlineData"]["data"] = file.base64()?.into();
+                        }
                         if replay.get("functionCall").is_some()
                             && std::mem::take(&mut unsigned_call)
                             && replay.get("thoughtSignature").is_none()
@@ -221,6 +200,14 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             "includeThoughts": request.summaries,
             "thinkingLevel": effort,
         });
+    }
+    if let Some(kind) = request.turn_output() {
+        let output = kind.name().to_ascii_uppercase();
+        body["generationConfig"]["responseModalities"] = if request.modalities.mixed() {
+            json!(["TEXT", output])
+        } else {
+            json!([output])
+        };
     }
     if let Some(tokens) = request.max_output_tokens {
         body["generationConfig"]["maxOutputTokens"] = tokens.into();
@@ -282,9 +269,10 @@ struct Parts {
     parts: Vec<Value>,
 }
 
-const PAYLOADS: [&str; 9] = [
+const PAYLOADS: [&str; 10] = [
     "text",
     "inlineData",
+    "inline_data",
     "functionCall",
     "functionResponse",
     "fileData",
@@ -406,7 +394,7 @@ impl Stream {
         &mut self,
         data: &str,
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<Assistant>, Error> {
+    ) -> Result<Option<super::Reply>, Error> {
         let chunk: Chunk = serde_json::from_str(data).map_err(|error| invalid(&error))?;
         if let Some(error) = chunk.error {
             return Err(Error::Failed {
@@ -458,7 +446,7 @@ impl Stream {
             Some("STOP") => self.finish().map(Some),
             Some("MAX_TOKENS") => Err(Error::OutputLimit {
                 reason: "max_tokens".into(),
-                partial: Box::new(self.finish()?),
+                partial: Box::new(self.finish()?.without_media()?),
             }),
             Some("CONTINUATION") => Err(Error::Failed {
                 code: "unsupported_continuation".into(),
@@ -493,6 +481,17 @@ impl Stream {
             on_delta(Delta::ToolBytes(
                 part["functionCall"]["args"].to_string().len(),
             ));
+            return self.add(part);
+        }
+        if let Some(data) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+            if !view.thought
+                && let Some(kind) = data["mimeType"]
+                    .as_str()
+                    .or_else(|| data["mime_type"].as_str())
+                    .and_then(super::Generation::from_mime)
+            {
+                on_delta(Delta::Generating(kind));
+            }
             return self.add(part);
         }
         let Some(text) = view.text else {
@@ -537,7 +536,7 @@ impl Stream {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Assistant, Error> {
+    fn finish(&mut self) -> Result<super::Reply, Error> {
         let mut parts = Vec::new();
         for (index, mut part) in std::mem::take(&mut self.parts).into_iter().enumerate() {
             let view = PartView::deserialize(&part).map_err(|error| invalid(&error))?;
@@ -559,6 +558,24 @@ impl Stream {
                     name: call.name,
                     arguments: Arguments::from(args.clone()),
                 })
+            } else if part.get("inlineData").is_some() || part.get("inline_data").is_some() {
+                if view.thought {
+                    continue;
+                }
+                let file = super::media::inline(&part)?
+                    .ok_or_else(|| Error::Invalid("empty inline media part".into()))?;
+                if view.thought_signature.is_none() {
+                    parts.push(Part {
+                        content: Content::Media(file),
+                        replay: None,
+                    });
+                    continue;
+                }
+                if let Some(fields) = part.as_object_mut() {
+                    fields.remove("inlineData");
+                    fields.remove("inline_data");
+                }
+                Content::Media(file)
             } else if view.thought {
                 Content::Reasoning(view.text.unwrap_or_default().into())
             } else if view.text.as_deref().is_some_and(|text| !text.is_empty())

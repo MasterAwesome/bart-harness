@@ -109,7 +109,11 @@ pub(super) enum UiEvent {
     Reasoning(String),
     Text(String),
     ToolBytes(usize),
-    Media(std::path::PathBuf),
+    Generating(crate::provider::Generation),
+    Media {
+        path: std::path::PathBuf,
+        label: String,
+    },
     ToolStarted {
         id: String,
         name: String,
@@ -147,12 +151,20 @@ pub(super) enum UiEvent {
 }
 
 impl UiEvent {
+    pub(super) fn media(file: &crate::history::Media) -> Self {
+        Self::Media {
+            path: file.path.clone(),
+            label: format!("media[{}] · {}", file.number, file.media_type),
+        }
+    }
+
     pub(super) fn is_delta(&self) -> bool {
         matches!(
             self,
             Self::Text(_)
                 | Self::Reasoning(_)
                 | Self::ToolBytes(_)
+                | Self::Generating(_)
                 | Self::CompactingBytes(_)
                 | Self::CompactionText(_)
         )
@@ -577,12 +589,13 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
             UiEvent::Limits(value)
         }
         AgentEvent::Review(review) => UiEvent::Review(review.clone()),
-        AgentEvent::Media(image) => UiEvent::Media(image.path.clone()),
+        AgentEvent::Media(file) => UiEvent::media(file),
         AgentEvent::Approval(answer) => UiEvent::Approval(answer.clone()),
         AgentEvent::Delta(Delta::MessageBoundary) => UiEvent::MessageBoundary,
         AgentEvent::Delta(Delta::Text(text)) => UiEvent::Text(text.to_owned()),
         AgentEvent::Delta(Delta::Reasoning(text)) => UiEvent::Reasoning(text.to_owned()),
         AgentEvent::Delta(Delta::ToolBytes(bytes)) => UiEvent::ToolBytes(bytes),
+        AgentEvent::Delta(Delta::Generating(kind)) => UiEvent::Generating(kind),
         AgentEvent::ToolStarted { call, live } => UiEvent::ToolStarted {
             id: call.id.clone(),
             name: call.name.clone(),

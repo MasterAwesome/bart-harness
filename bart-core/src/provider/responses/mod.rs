@@ -122,10 +122,14 @@ impl Options {
                     if !image.label.is_empty() {
                         content.push(json!({ "type": "input_text", "text": image.label }));
                     }
-                    content.push(super::media::responses_part(image).map_err(Error::media_file)?);
-                    items.push(Input::Message(json!({
-                        "type": "message", "role": "user", "content": content
-                    })));
+                    content.push(
+                        super::media::Input::saved(image)
+                            .map_err(Error::media_file)?
+                            .responses(),
+                    );
+                    let mut item = super::media::message("user", "content", content);
+                    item["type"] = "message".into();
+                    items.push(Input::Message(item));
                 }
                 Message::Assistant(assistant) => {
                     let same_model = request.same_model(assistant);
@@ -213,6 +217,11 @@ pub(super) fn options(request: &Request) -> Options {
         super::Tools::Disabled(_) => (None, Some("none"), None),
         super::Tools::Functions(_) => (None, None, None),
     };
+    if request.turn_output() == Some(super::Generation::Image) {
+        tools
+            .get_or_insert_with(Vec::new)
+            .push(json!({"type": "image_generation"}));
+    }
     let fixed = |effort: Option<&str>| {
         (effort.is_some() || request.summaries).then(|| Reasoning::Fixed {
             effort: effort.map(str::to_owned),
@@ -445,6 +454,7 @@ enum Item {
         input: String,
     },
     WebSearchCall {},
+    ImageGenerationCall {},
     ReasoningDeadline {},
     CurrentTimeReminder {},
     ClockCall {},
@@ -547,7 +557,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         &mut self,
         data: &str,
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<Assistant>, Error> {
+    ) -> Result<Option<super::Reply>, Error> {
         if data == "[DONE]" {
             return Ok(None);
         }
@@ -560,13 +570,16 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         &mut self,
         event: Event<P>,
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<(Assistant, String)>, Error> {
+    ) -> Result<Option<(super::Reply, String)>, Error> {
         match event {
             Event::Added {
                 output_index, item, ..
             } => {
                 if item.kind == "message" {
                     on_delta(Delta::MessageBoundary);
+                }
+                if item.kind == "image_generation_call" {
+                    on_delta(Delta::Generating(super::Generation::Image));
                 }
                 self.added(output_index, item.id, item.kind)?;
             }
@@ -584,6 +597,9 @@ impl<P: TerminalPolicy> ResponseStream<P> {
             Event::Done {
                 output_index, item, ..
             } => {
+                if item["type"] == "image_generation_call" {
+                    on_delta(Delta::Generating(super::Generation::Image));
+                }
                 let message = item["type"] == "message";
                 self.done(output_index, item)?;
                 if message {
@@ -612,7 +628,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                     let (assistant, _) = self.finish(terminal, false, true)?;
                     return Err(Error::OutputLimit {
                         reason: reason.into(),
-                        partial: Box::new(assistant),
+                        partial: Box::new(assistant.without_media()?),
                     });
                 }
                 return Err(Error::Incomplete(reason.into()));
@@ -682,7 +698,7 @@ impl<P: TerminalPolicy> ResponseStream<P> {
         response: Terminal<P>,
         continues: bool,
         allow_incomplete: bool,
-    ) -> Result<(Assistant, String), Error> {
+    ) -> Result<(super::Reply, String), Error> {
         if let Some((index, _, _)) = self.open.first() {
             if allow_incomplete {
                 return Err(Error::Incomplete("max_output_tokens".into()));
@@ -705,18 +721,19 @@ impl<P: TerminalPolicy> ResponseStream<P> {
                 "terminal response output does not match completed output items".into(),
             ));
         }
-        let parts: Vec<Part> = std::mem::take(&mut self.items)
-            .into_iter()
-            .map(|(_, item)| part(item, self.tool_input, allow_incomplete))
-            .collect::<Result<_, _>>()?;
         let mut item_ids = std::collections::HashSet::new();
-        if !parts
+        if !self
+            .items
             .iter()
-            .filter_map(|part| part.replay.as_ref()?["id"].as_str())
+            .filter_map(|(_, item)| item["id"].as_str())
             .all(|id| item_ids.insert(id))
         {
             return Err(Error::Invalid("duplicate output item id".into()));
         }
+        let parts: Vec<_> = std::mem::take(&mut self.items)
+            .into_iter()
+            .map(|(_, item)| part(item, self.tool_input, allow_incomplete))
+            .collect::<Result<_, _>>()?;
         let refused = parts.iter().any(|part| {
             part.replay.as_ref().is_some_and(|item| {
                 item["content"]
@@ -779,7 +796,11 @@ impl<P> Terminal<P> {
     }
 }
 
-fn part(item: Value, mode: InputMode, allow_incomplete: bool) -> Result<Part, Error> {
+fn part(
+    item: Value,
+    mode: InputMode,
+    allow_incomplete: bool,
+) -> Result<Part<crate::history::InlineMedia>, Error> {
     if item["id"].as_str().is_none_or(str::is_empty) {
         return Err(Error::Invalid("output item without id".into()));
     }
@@ -861,6 +882,15 @@ fn part(item: Value, mode: InputMode, allow_incomplete: bool) -> Result<Part, Er
                 name,
                 arguments: (format.arguments)(&input).into(),
             })
+        }
+        Item::ImageGenerationCall {} => {
+            let file = super::media::Attachment::deserialize(&item)
+                .map_err(|error| invalid(&error))?
+                .file(super::Generation::Image)?;
+            return Ok(Part {
+                content: Content::Media(file),
+                replay: None,
+            });
         }
         Item::WebSearchCall {}
         | Item::ReasoningDeadline {}

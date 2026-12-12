@@ -10,6 +10,7 @@ const VERSION: &str = "2023-06-01";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub(super) const DEFAULT_MAX_TOKENS: u64 = 32_000;
 pub(super) const PAGING: super::Paging = super::Paging {
+    parse: models,
     size: "limit",
     cursor: "after_id",
 };
@@ -42,38 +43,22 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
         }
         Paged { has_more, last_id } => last_id.filter(|_| has_more),
     };
-    let mut models = super::data_models(list)?;
-    for model in &mut models {
-        let item = list["data"].as_array().and_then(|items| {
-            items
-                .iter()
-                .find(|item| item["id"].as_str() == Some(&model.id))
-        });
-        let capabilities = item.map(|item| &item["capabilities"]);
-        if let Some(supported) =
-            capabilities.and_then(|caps| caps["image_input"]["supported"].as_bool())
-        {
-            model.media.set(super::Capability::Image, supported);
-        }
-        if let Some(supported) =
-            capabilities.and_then(|caps| caps["pdf_input"]["supported"].as_bool())
-        {
-            model.media.set(super::Capability::Pdf, supported);
-        }
-        model.max_output_tokens = item.and_then(|item| item["max_tokens"].as_u64());
-        model.efforts = capabilities
-            .filter(|caps| {
-                caps["thinking"]["types"]["adaptive"]["supported"] == true
-                    && caps["effort"]["supported"] == true
-            })
-            .map(|caps| {
-                EFFORTS
-                    .into_iter()
-                    .filter(|effort| caps["effort"][*effort]["supported"] == true)
-                    .map(str::to_owned)
-                    .collect()
-            });
-    }
+    let models = super::data_models(list)?
+        .map(|(row, mut model)| {
+            let caps = &row["capabilities"];
+            model.max_output_tokens = row["max_tokens"].as_u64();
+            model.efforts = (caps["thinking"]["types"]["adaptive"]["supported"] == true
+                && caps["effort"]["supported"] == true)
+                .then(|| {
+                    EFFORTS
+                        .into_iter()
+                        .filter(|effort| caps["effort"][*effort]["supported"] == true)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            model
+        })
+        .collect();
     Ok(super::Page { models, next })
 }
 const MAX_BLOCKS: usize = 4096;
@@ -142,13 +127,7 @@ pub(super) fn body(request: &Request, max_tokens: u64) -> std::io::Result<Value>
 
 fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
     let mut messages: Vec<Value> = Vec::new();
-    let mut push = |role: &str, block: Value| match messages.last_mut() {
-        Some(last) if last["role"] == role => last["content"]
-            .as_array_mut()
-            .expect("content is built as an array")
-            .push(block),
-        _ => messages.push(json!({ "role": role, "content": [block] })),
-    };
+    let mut push = |role: &str, block| super::media::append(&mut messages, role, "content", block);
     for message in request.history.iter() {
         match message {
             Message::User(_)
@@ -170,12 +149,11 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                 } else {
                     "image"
                 };
-                push(
-                    "user",
-                    json!({ "type": kind, "source": {
-                        "type": "base64", "media_type": image.media_type, "data": image.base64()?,
-                    }}),
-                );
+                let mut block = json!({ "type": kind, "source": {
+                    "type": "base64", "media_type": image.media_type,
+                }});
+                block["source"]["data"] = image.base64()?.into();
+                push("user", block);
             }
             Message::ToolResult(result) => push(
                 "user",
@@ -482,7 +460,7 @@ impl Stream {
         &mut self,
         data: &str,
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<Assistant>, Error> {
+    ) -> Result<Option<super::Reply>, Error> {
         let event: Event = serde_json::from_str(data).map_err(|error| invalid(&error))?;
         if self.apply(event, on_delta)? {
             self.finish().map(Some)
@@ -615,7 +593,7 @@ impl Stream {
             .ok_or_else(|| Error::Invalid("content event for a block that is not open".into()))
     }
 
-    fn finish(&mut self) -> Result<Assistant, Error> {
+    fn finish(&mut self) -> Result<super::Reply, Error> {
         if self.blocks.values().any(|block| block.open) {
             return Err(Error::Invalid(
                 "message stopped with an open content block".into(),
@@ -675,7 +653,7 @@ impl Stream {
         if output_limit {
             return Err(Error::OutputLimit {
                 reason: "max_tokens".into(),
-                partial: Box::new(assistant),
+                partial: Box::new(assistant.without_media()?),
             });
         }
         Ok(assistant)
@@ -734,7 +712,7 @@ impl Block {
         Ok(())
     }
 
-    fn part(self) -> Result<Part, Error> {
+    fn part(self) -> Result<Part<crate::history::InlineMedia>, Error> {
         let mut value = self.value;
         let raw_input = self
             .input

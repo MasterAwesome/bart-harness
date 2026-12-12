@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,6 +77,10 @@ pub(super) struct Surface {
     pub(super) escape: bool,
     pub(super) mcp: bool,
     pub(super) web_search: bool,
+    pub(super) generators: Vec<(
+        crate::provider::Generation,
+        crate::provider::GenerationMethod,
+    )>,
     pub(super) modalities: crate::provider::Modalities,
     pub(super) mode: super::TurnMode,
 }
@@ -88,6 +92,23 @@ fn description(surface: &Surface) -> String {
     text.push_str(&types(surface.mode.one_turn()));
     if surface.web_search {
         text.push_str(WEB_SEARCH);
+    }
+    for &(kind, method) in &surface.generators {
+        let references = if method.accepts_references() {
+            ", *, references: Sequence[str | PathLike[str]] = ()"
+        } else {
+            ""
+        };
+        let _ = write!(
+            text,
+            r#"
+def {}(prompt: str{references}) -> list[Path]:
+    """Generate {} from a self-contained prompt. Only the arguments go to the generator.
+    Results appear in the conversation and are saved as media[N]."""
+"#,
+            kind.helper(),
+            kind.name()
+        );
     }
     if surface.mcp {
         text.push_str(&mcp(surface.modalities.any_input()));
@@ -109,7 +130,20 @@ fn header(surface: &Surface) -> String {
     if surface.mcp {
         builtin_names.push("mcp");
     }
+    builtin_names.extend(surface.generators.iter().map(|(kind, _)| kind.helper()));
     let builtin_list = builtin_names.join(", ");
+    let intro = match surface.modalities.turn_output {
+        Some(crate::provider::Generation::Image) => {
+            "Use the image generation capability for requested images. Your Python tool is"
+        }
+        Some(crate::provider::Generation::Audio) => {
+            "Use the audio generation capability for requested audio. Your Python tool is"
+        }
+        Some(crate::provider::Generation::Video) => {
+            "Use the video generation capability for requested video. Your Python tool is"
+        }
+        None => "Your only tool is",
+    };
     let web_example = if surface.web_search {
         "\n    web_search(\"RFC 7636 PKCE requirements\")"
     } else {
@@ -121,7 +155,7 @@ fn header(surface: &Surface) -> String {
         ""
     };
     format!(
-        r#"Your only tool is a persistent Python 3 interpreter. Call {builtin_list} directly.
+        r#"{intro} a persistent Python 3 interpreter. Call {builtin_list} directly.
 Use synchronous Python without IPython syntax or top-level await. Variables, functions and imports persist until the interpreter restarts.
 Already available: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
 
@@ -503,6 +537,7 @@ async fn run(
         capture.effects.jobs = output.jobs;
         capture.effects.waited_jobs = output.waited_jobs;
         capture.effects.media = output.media;
+        capture.effects.generated = output.generated;
         capture.effects.diffs = output.diffs;
         EarlierNotes {
             cell: earlier.cell,

@@ -406,6 +406,7 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
             served_model: None,
         }),
         Message::from(crate::history::ToolResult {
+            generated: Vec::new(),
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),

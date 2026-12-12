@@ -21,7 +21,7 @@ use super::{
     error::Rejection,
     observe, observe_limits,
     prepare::{self, Snapshot},
-    responses, validate,
+    responses,
 };
 use crate::{
     auth::chatgpt,
@@ -838,8 +838,10 @@ async fn read(
         })?;
         on_delta.flush().await;
         if let Some((assistant, response_id)) = done {
-            validate(request, &assistant)?;
-            return Ok(Read::Done(assistant, response_id));
+            return Ok(Read::Done(
+                assistant.store(request, on_delta).await?,
+                response_id,
+            ));
         }
     }
 }

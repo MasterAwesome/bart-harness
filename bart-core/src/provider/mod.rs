@@ -20,6 +20,9 @@ mod config;
 mod cost;
 mod error;
 mod gemini;
+mod generate;
+pub use generate::{Generation, GenerationMethod, GenerationSupport, Generator};
+pub(crate) use generate::{GenerationRequest, GeneratorRoute};
 mod http;
 mod media;
 mod messages;
@@ -130,7 +133,7 @@ impl<'a> HttpEndpoint<'a> {
             HttpProtocol::Responses => self.url("/responses"),
             HttpProtocol::Chat => self.url("/chat/completions"),
             HttpProtocol::Messages => self.url("/messages"),
-            HttpProtocol::Gemini => self.url(&gemini::path(model)?),
+            HttpProtocol::Gemini => self.url(&gemini::path(model, true)?),
         };
         if self.protocol == HttpProtocol::Gemini {
             url.query_pairs_mut().append_pair("alt", "sse");
@@ -228,7 +231,7 @@ impl Provider {
     }
 
     pub fn service_tiers<'a>(&self, model: Option<&'a Model>) -> &'a [ServiceTier] {
-        if self.protocol() != Protocol::Responses {
+        if !self.capabilities().service_tiers {
             return &[];
         }
         model.map_or(&[], |model| model.service_tiers.as_slice())
@@ -246,8 +249,22 @@ impl Provider {
             .map(|allowed| allowed.id.as_str())
     }
 
+    pub(crate) fn supports_summaries(&self, model: Option<&Model>, effort: Option<&str>) -> bool {
+        model.and_then(|model| model.summaries).unwrap_or_else(|| {
+            self.protocol() != Protocol::Responses
+                || effort.is_some()
+                || model.is_some_and(|model| {
+                    model.default_effort.is_some() || !model.efforts().is_empty()
+                })
+        })
+    }
+
     pub fn capabilities(&self) -> Capabilities {
+        let responses = self.protocol() == Protocol::Responses;
         Capabilities {
+            custom_tool_input: responses,
+            persistent_reasoning: responses,
+            service_tiers: responses,
             output_limit: !matches!(self.kind, Kind::Chatgpt(_)),
             web_search: matches!(
                 self.protocol(),
@@ -319,6 +336,9 @@ impl Provider {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Capabilities {
+    pub custom_tool_input: bool,
+    pub persistent_reasoning: bool,
+    pub service_tiers: bool,
     pub output_limit: bool,
     pub web_search: bool,
 }
@@ -380,6 +400,13 @@ pub(crate) struct Cache<'a> {
 }
 
 impl Request<'_> {
+    fn turn_output(&self) -> Option<Generation> {
+        match self.tools {
+            Tools::Functions(_) => self.modalities.turn_output,
+            Tools::Disabled(_) | Tools::WebSearch => None,
+        }
+    }
+
     fn same_model(&self, assistant: &Assistant) -> bool {
         assistant.protocol == self.provider.protocol()
             && assistant.provider == self.provider.name()
@@ -403,11 +430,42 @@ pub enum Delta<'a> {
     Text(&'a str),
     Reasoning(&'a str),
     ToolBytes(usize),
+    Generating(Generation),
+}
+
+pub(crate) type Reply = Assistant<crate::history::InlineMedia>;
+
+impl Reply {
+    async fn store(
+        self,
+        request: &Request<'_>,
+        observer: &mut impl Observer,
+    ) -> Result<Assistant, Error> {
+        validate(request, &self)?;
+        if self
+            .parts
+            .iter()
+            .any(|p| matches!(p.content, crate::history::Content::Media(_)))
+        {
+            observer
+                .store_media(self, request.provider.media_route(request.model))
+                .await
+        } else {
+            self.without_media()
+        }
+    }
+
+    fn without_media(self) -> Result<Assistant, Error> {
+        self.map_media(|_| {
+            Err(Error::Invalid(
+                "unexpected media in a text-only response".into(),
+            ))
+        })
+    }
 }
 
 struct Decoder {
     framing: sse::Decoder,
-    bytes: usize,
     events: Events,
 }
 
@@ -423,7 +481,6 @@ impl Decoder {
     fn new(events: Events) -> Self {
         Self {
             framing: sse::Decoder::default(),
-            bytes: 0,
             events,
         }
     }
@@ -432,32 +489,14 @@ impl Decoder {
         &mut self,
         chunk: &[u8],
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<Assistant>, Error> {
-        let mut data = Vec::new();
-        let framing = self.framing.push(chunk, |event| data.push(event));
-        for data in data {
-            if data != "[DONE]" {
-                self.bytes = self.bytes.saturating_add(data.len());
-                if self.bytes > RESPONSE_BYTES {
-                    return Err(Error::Limit(format!(
-                        "response larger than {} MiB",
-                        RESPONSE_BYTES / (1024 * 1024)
-                    )));
-                }
-            }
-            let done = match &mut self.events {
-                Events::Responses(stream) => stream.event(&data, on_delta),
-                Events::Codex(stream) => stream.event(&data, on_delta),
-                Events::Chat(stream) => stream.event(&data, on_delta),
-                Events::Messages(stream) => stream.event(&data, on_delta),
-                Events::Gemini(stream) => stream.event(&data, on_delta),
-            }?;
-            if done.is_some() {
-                return Ok(done);
-            }
-        }
-        framing.map_err(|error| Error::Limit(error.to_string()))?;
-        Ok(None)
+    ) -> Result<Option<Reply>, Error> {
+        self.framing.push(chunk, |data| match &mut self.events {
+            Events::Responses(stream) => stream.event(data, on_delta),
+            Events::Codex(stream) => stream.event(data, on_delta),
+            Events::Chat(stream) => stream.event(data, on_delta),
+            Events::Messages(stream) => stream.event(data, on_delta),
+            Events::Gemini(stream) => stream.event(data, on_delta),
+        })
     }
 }
 
@@ -479,6 +518,15 @@ pub enum Observation {
 }
 
 pub(crate) trait Observer: Send {
+    fn store_media(
+        &mut self,
+        _reply: Reply,
+        _route: [u8; 32],
+    ) -> impl Future<Output = Result<Assistant, Error>> + Send {
+        std::future::ready(Err(Error::Invalid(
+            "unexpected media in a text-only response".into(),
+        )))
+    }
     fn delta(&mut self, delta: Delta<'_>);
     fn observation(&mut self, _observation: Observation) {}
     fn flush(&mut self) -> impl std::future::Future<Output = ()> + Send;
@@ -499,14 +547,14 @@ fn finish(
     credential: Option<&Resolved>,
 ) -> Result<Assistant, Error> {
     use crate::diagnostics::Outcome;
-    let result = match result {
-        Ok(assistant) => validate(request, &assistant).map(|()| assistant),
-        Err(Error::OutputLimit { reason, partial }) => match validate(request, &partial) {
-            Ok(()) => Err(Error::OutputLimit { reason, partial }),
-            Err(error) => Err(error),
-        },
-        Err(error) => Err(error),
-    };
+    let result = result.map_err(|error| {
+        if let Error::OutputLimit { partial, .. } = &error
+            && let Err(invalid) = validate(request, partial)
+        {
+            return invalid;
+        }
+        error
+    });
     if let Some(trace) = &mut trace {
         trace.finish(match &result {
             Ok(_) => Outcome::Completed,
@@ -524,7 +572,7 @@ fn finish(
     result.map_err(|error| error.sanitized(credential))
 }
 
-pub(crate) fn has_disallowed_tool(part: &crate::history::Part) -> bool {
+pub(crate) fn has_disallowed_tool<M>(part: &crate::history::Part<M>) -> bool {
     matches!(part.content, crate::history::Content::ToolCall(_))
         || part.replay.as_ref().is_some_and(|item| {
             matches!(
@@ -536,13 +584,16 @@ pub(crate) fn has_disallowed_tool(part: &crate::history::Part) -> bool {
         })
 }
 
-fn validate(request: &Request<'_>, assistant: &Assistant) -> Result<(), Error> {
+fn validate<M>(request: &Request<'_>, assistant: &Assistant<M>) -> Result<(), Error> {
     let mut ids = std::collections::HashSet::new();
     for part in &assistant.parts {
         if matches!(request.tools, Tools::Disabled(_)) && has_disallowed_tool(part) {
             return Err(Error::DisallowedToolCall);
         }
         if let Some(call) = part.call() {
+            if !request.modalities.functions() {
+                return Err(Error::DisallowedToolCall);
+            }
             if call.id.is_empty() || call.name.is_empty() {
                 return Err(Error::Invalid("tool call without id or name".into()));
             }
@@ -563,7 +614,7 @@ fn deliver(trace: Option<&mut Trace>, observer: &mut impl Observer, delta: Delta
             Delta::Text(text) => trace.generation(text.len(), 0, 0),
             Delta::Reasoning(text) => trace.generation(0, text.len(), 0),
             Delta::ToolBytes(bytes) => trace.generation(0, 0, bytes),
-            Delta::MessageBoundary => {}
+            Delta::MessageBoundary | Delta::Generating(_) => {}
         }
     }
     observer.delta(delta);

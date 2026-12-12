@@ -1040,12 +1040,16 @@ impl ForkPaths<'_> {
             Message::Assistant(assistant) => {
                 for part in &mut assistant.parts {
                     if let crate::history::Content::Media(media) = &mut part.content {
-                        self.rebase(&mut media.path);
+                        self.rebase(&mut Arc::make_mut(media).path);
                     }
                 }
             }
             Message::ToolResult(result) => {
-                if let Some(saved) = &mut Arc::make_mut(result).saved {
+                let result = Arc::make_mut(result);
+                for file in &mut result.generated {
+                    self.rebase(&mut file.path);
+                }
+                if let Some(saved) = &mut result.saved {
                     self.rebase(&mut saved.path);
                 }
             }

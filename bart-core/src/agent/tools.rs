@@ -127,9 +127,13 @@ impl Session {
                 .text
                 .push_str(&bart!(Cell, "{}", duration_text(elapsed)));
         }
+        for file in &mut output.generated {
+            file.call_id = Some(call.id.clone());
+        }
         let result = Arc::new(ToolResult {
             call_id: call.id.clone(),
             is_error: output.is_error(),
+            generated: output.generated,
             diffs: output.diffs,
             activities: output.activities,
             output: output.text.into(),

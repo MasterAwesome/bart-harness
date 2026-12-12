@@ -2,9 +2,16 @@ mod fixtures;
 
 #[test]
 fn providers_stream_tool_round_trips_over_their_real_boundaries() {
-    for fixture in ["claude.py", "http_protocols.py"] {
+    for fixture in ["claude.py", "http_protocols.py", "media.py"] {
         fixtures::run(fixture, &[]);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a systemd user session and bubblewrap"]
+fn a_jail_without_network_disables_native_and_delegated_media_generation() {
+    fixtures::run("media.py", &["--jail"]);
 }
 
 #[test]

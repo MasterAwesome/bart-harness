@@ -40,6 +40,7 @@ impl Work {
             Self::Resume(process) => Some(process.timeout),
             Self::Program(request, _) | Self::Outside(request, _) => Some(request.timeout),
             Self::JobWait { timeout, .. } => Some(*timeout),
+            Self::Other(Helper::Generate(request)) => Some(request.timeout()),
             Self::Background(_) | Self::Other(_) => None,
         }?;
         Some(bound.saturating_add(HELPER_WATCHDOG_GRACE))
@@ -225,6 +226,11 @@ pub(super) async fn finish(
             Ok(json!(job))
         }
         Ok(Helped::Media(file)) => effects.attach(file).map(|()| Value::Null),
+        Ok(Helped::Generated(files, text)) => {
+            let ids = files.iter().map(|file| file.number).collect::<Vec<_>>();
+            effects.generated.extend(files);
+            Ok(json!({"ids":ids,"text":text}))
+        }
         Ok(Helped::Mcp(mut outcome, label)) => {
             collect_mcp_media(effects, &mut outcome, &label);
             Ok(match outcome.result {
@@ -257,6 +263,7 @@ enum Helped {
     Program(CommandName, Box<crate::tool::process::ProgramResult>),
     Job(crate::tool::jobs::Started),
     Media(InlineMedia),
+    Generated(Vec<crate::history::Media>, String),
     Mcp(Outcome, String),
     McpBatch(Vec<McpRow>),
 }
@@ -422,6 +429,7 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
                 })?;
             Ok(Helped::Media(media))
         }
+        Helper::Generate(request) => Box::pin(generate(context, live, request)).await,
         Helper::WebSearch { queries } => {
             if queries.is_empty() {
                 return Err("web_search requires at least one query".into());
@@ -461,6 +469,43 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             Ok(Helped::Mcp(outcome, label))
         }
     }
+}
+
+async fn generate(
+    context: &Context,
+    live: &Progress,
+    request: crate::provider::GenerationRequest,
+) -> Result<Helped, String> {
+    if context.confinement().network() == Network::Off {
+        return Err("generation is unavailable with --no-network".into());
+    }
+    let route = context
+        .generators()
+        .get(&request.kind)
+        .cloned()
+        .ok_or_else(|| format!("Configure {} in /settings", request.kind.label()))?;
+    let mut job = None;
+    let output = route
+        .generate(request, |id| {
+            job = Some(live.scoped_activity(&format!(
+                "Video job {id} · interrupt stops local polling only"
+            )));
+        })
+        .await;
+    if let Some(job) = job {
+        job.finish(output.is_ok());
+    }
+    let output = output.map_err(|error| error.to_string())?;
+    let mut files = Vec::with_capacity(output.files.len());
+    for file in output.files {
+        files.push(
+            context
+                .save_media(file)
+                .await
+                .map_err(|error| format!("cannot save generated media: {error}"))?,
+        );
+    }
+    Ok(Helped::Generated(files, output.text))
 }
 
 fn collect_mcp_media(effects: &mut Effects, outcome: &mut Outcome, label: &str) {

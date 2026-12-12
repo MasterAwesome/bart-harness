@@ -1,12 +1,20 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Delta, Error, Request};
-use crate::history::{Assistant, Content, Message, Part, ToolCall, Usage};
+use super::{Delta, Error, Generation, Request, media};
+use crate::history::{Assistant, Content, InlineMedia, Message, Part, ToolCall, Usage};
 
 const MAX_CALLS: usize = 4096;
 const MAX_REASONING_DETAILS: usize = 4096;
 const MAX_ANNOTATIONS: usize = 4096;
+
+pub(super) fn modalities(kind: Generation, mixed: bool) -> Value {
+    if mixed {
+        json!(["text", kind])
+    } else {
+        json!([kind])
+    }
+}
 
 pub(super) fn body(request: &Request) -> std::io::Result<Value> {
     let mut messages = Vec::new();
@@ -28,8 +36,8 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 if !image.label.is_empty() {
                     content.push(json!({ "type": "text", "text": image.label }));
                 }
-                content.push(super::media::chat_part(image)?);
-                messages.push(json!({ "role": "user", "content": content }));
+                content.push(media::Input::saved(image)?.chat()?);
+                messages.push(media::message("user", "content", content));
             }
             Message::Assistant(assistant) => {
                 messages.extend(assistant_message(assistant, request.same_model(assistant)));
@@ -47,6 +55,9 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         "stream_options": { "include_usage": true },
     });
     body["messages"] = Value::Array(messages);
+    if let Some(kind) = request.turn_output() {
+        body["modalities"] = modalities(kind, request.modalities.mixed());
+    }
     if let super::Tools::Functions(tools) | super::Tools::Disabled(tools) = request.tools
         && !tools.is_empty()
     {
@@ -126,8 +137,9 @@ fn assistant_message(assistant: &Assistant, same_model: bool) -> Option<Value> {
 }
 
 #[derive(Deserialize)]
-struct Chunk {
-    choices: Option<Vec<Choice>>,
+struct Chunk<'a> {
+    #[serde(borrow)]
+    choices: Option<Vec<Choice<'a>>>,
     usage: Option<ChatUsage>,
     error: Option<ChatError>,
 }
@@ -140,10 +152,11 @@ struct ChatError {
 }
 
 #[derive(Deserialize)]
-struct Choice {
+struct Choice<'a> {
     // Some compatible servers omit the index of their single choice.
     index: Option<u32>,
-    delta: ChoiceDelta,
+    #[serde(borrow)]
+    delta: ChoiceDelta<'a>,
     finish_reason: Option<FinishReason>,
 }
 
@@ -158,8 +171,27 @@ enum FinishReason {
 }
 
 #[derive(Deserialize)]
-struct ChoiceDelta {
-    content: Option<String>,
+struct Audio {
+    data: Option<String>,
+    transcript: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Output<'a> {
+    Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Parts(Vec<Value>),
+}
+
+#[derive(Deserialize)]
+struct ChoiceDelta<'a> {
+    #[serde(borrow)]
+    content: Option<Output<'a>>,
+    #[serde(borrow)]
+    images: Option<Vec<media::Attachment<'a>>>,
+    #[serde(borrow)]
+    videos: Option<Vec<media::Attachment<'a>>>,
+    audio: Option<Audio>,
     refusal: Option<String>,
     reasoning: Option<String>,
     reasoning_content: Option<String>,
@@ -169,16 +201,18 @@ struct ChoiceDelta {
     annotations: Option<Vec<Value>>,
 }
 
-impl ChoiceDelta {
+impl ChoiceDelta<'_> {
     fn is_empty(&self) -> bool {
-        [
-            &self.content,
-            &self.refusal,
-            &self.reasoning,
-            &self.reasoning_content,
-        ]
-        .into_iter()
-        .all(|text| text.as_deref().is_none_or(str::is_empty))
+        [&self.refusal, &self.reasoning, &self.reasoning_content]
+            .into_iter()
+            .all(|text| text.as_deref().is_none_or(str::is_empty))
+            && self.content.as_ref().is_none_or(|part| match part {
+                Output::Text(text) => text.is_empty(),
+                Output::Parts(parts) => parts.is_empty(),
+            })
+            && self.images.as_ref().is_none_or(Vec::is_empty)
+            && self.videos.as_ref().is_none_or(Vec::is_empty)
+            && self.audio.is_none()
             && self.tool_calls.as_ref().is_none_or(Vec::is_empty)
             && self.reasoning_details.as_ref().is_none_or(Vec::is_empty)
             && self.annotations.as_ref().is_none_or(Vec::is_empty)
@@ -276,6 +310,8 @@ pub(super) struct Stream {
     provider: String,
     model: String,
     text: String,
+    parts: Vec<Part<InlineMedia>>,
+    pcm: Vec<u8>,
     reasoning: String,
     metadata: serde_json::Map<String, Value>,
     details: Vec<Value>,
@@ -300,6 +336,8 @@ impl Stream {
             provider: provider.into(),
             model: model.into(),
             text: String::new(),
+            parts: Vec::new(),
+            pcm: Vec::new(),
             reasoning: String::new(),
             metadata: serde_json::Map::new(),
             details: Vec::new(),
@@ -315,7 +353,7 @@ impl Stream {
         &mut self,
         data: &str,
         on_delta: &mut dyn FnMut(Delta<'_>),
-    ) -> Result<Option<Assistant>, Error> {
+    ) -> Result<Option<super::Reply>, Error> {
         if data == "[DONE]" {
             return self.finish().map(Some);
         }
@@ -365,7 +403,16 @@ impl Stream {
                 "chat choice arrived after its finish reason".into(),
             ));
         }
-        let delta = choice.delta;
+        self.apply(choice.delta, on_delta)?;
+        self.finish = choice.finish_reason;
+        Ok(None)
+    }
+
+    fn apply(
+        &mut self,
+        delta: ChoiceDelta<'_>,
+        on_delta: &mut dyn FnMut(Delta<'_>),
+    ) -> Result<(), Error> {
         if delta.function_call.is_some_and(|call| !call.is_null()) {
             return Err(Error::Invalid(
                 "deprecated function_call is unsupported; use function tools".into(),
@@ -375,13 +422,42 @@ impl Stream {
             .refusal
             .as_ref()
             .is_some_and(|refusal| !refusal.is_empty());
-        for text in [delta.content, delta.refusal]
-            .into_iter()
-            .flatten()
-            .filter(|text| !text.is_empty())
-        {
-            on_delta(Delta::Text(&text));
-            self.text.push_str(&text);
+        match delta.content {
+            Some(Output::Text(text)) => self.text(&text, on_delta),
+            Some(Output::Parts(parts)) => {
+                for part in parts {
+                    if let Some(text) = part["text"].as_str() {
+                        self.text(text, on_delta);
+                    } else if let Some(file) = media::inline(&part)? {
+                        self.media(file, on_delta);
+                    } else {
+                        return Err(Error::Invalid("unsupported chat content part".into()));
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Some(text) = delta.refusal {
+            self.text(&text, on_delta);
+        }
+        for (kind, parts) in [
+            (Generation::Image, delta.images),
+            (Generation::Video, delta.videos),
+        ] {
+            for part in parts.into_iter().flatten() {
+                self.media(part.file(kind)?, on_delta);
+            }
+        }
+        if let Some(audio) = delta.audio {
+            if let Some(data) = audio.data {
+                if self.pcm.is_empty() {
+                    on_delta(Delta::Generating(Generation::Audio));
+                }
+                media::append_pcm(&mut self.pcm, &data)?;
+            }
+            if let Some(transcript) = audio.transcript {
+                self.text(&transcript, on_delta);
+            }
         }
         let direct_reasoning = delta
             .reasoning_content
@@ -437,8 +513,30 @@ impl Stream {
             }
             self.fragment(fragment)?;
         }
-        self.finish = choice.finish_reason;
-        Ok(None)
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str, on_delta: &mut dyn FnMut(Delta<'_>)) {
+        if !text.is_empty() {
+            on_delta(Delta::Text(text));
+            self.text.push_str(text);
+        }
+    }
+
+    fn media(&mut self, file: InlineMedia, on_delta: &mut dyn FnMut(Delta<'_>)) {
+        if let Some(kind) = Generation::from_mime(file.media_type()) {
+            on_delta(Delta::Generating(kind));
+        }
+        if !self.text.is_empty() {
+            self.parts.push(Part {
+                content: Content::Text(std::mem::take(&mut self.text).into()),
+                replay: None,
+            });
+        }
+        self.parts.push(Part {
+            content: Content::Media(file),
+            replay: None,
+        });
     }
 
     fn detail(&mut self, detail: &Value) -> Result<(), Error> {
@@ -557,7 +655,7 @@ impl Stream {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Assistant, Error> {
+    fn finish(&mut self) -> Result<super::Reply, Error> {
         match self.finish {
             None => {
                 return Err(Error::Invalid(
@@ -613,6 +711,13 @@ impl Stream {
                 replay: Some(Value::Object(std::mem::take(&mut self.metadata)).into()),
             });
         }
+        parts.append(&mut self.parts);
+        if !self.pcm.is_empty() {
+            parts.push(Part {
+                content: Content::Media(media::audio(std::mem::take(&mut self.pcm))?),
+                replay: None,
+            });
+        }
         if !self.text.is_empty() {
             parts.push(Part {
                 content: Content::Text(std::mem::take(&mut self.text).into()),
@@ -661,7 +766,7 @@ impl Stream {
         if output_limit {
             return Err(Error::OutputLimit {
                 reason: "length".into(),
-                partial: Box::new(assistant),
+                partial: Box::new(assistant.without_media()?),
             });
         }
         Ok(assistant)

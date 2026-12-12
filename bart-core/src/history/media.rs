@@ -1,4 +1,3 @@
-use super::encoded_len;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{path::Path, sync::Arc};
@@ -8,7 +7,7 @@ pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineMedia {
     pub(crate) format: file_format::FileFormat,
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     pub label: String,
 }
 
@@ -73,7 +72,7 @@ impl InlineMedia {
         }
         Ok(Self {
             format,
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes),
             label,
         })
     }
@@ -104,16 +103,8 @@ pub struct Media {
 }
 
 impl Media {
-    pub fn history_len(&self) -> usize {
-        encoded_len(self).saturating_add(self.byte_len.div_ceil(3).saturating_mul(4))
-    }
-
-    pub fn url(&self) -> std::io::Result<String> {
-        Ok(format!(
-            "data:{};base64,{}",
-            self.media_type,
-            self.base64()?
-        ))
+    pub(super) fn base64_len(&self) -> usize {
+        self.byte_len.div_ceil(3).saturating_mul(4)
     }
 
     pub fn base64(&self) -> std::io::Result<String> {

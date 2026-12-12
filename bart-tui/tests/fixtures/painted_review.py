@@ -242,6 +242,14 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         until(lambda: 'fixture title' in (fresh / 'session.jsonl').read_text(), 'saved title')
         assert requests == [['run the tool']] * (len(cells) + 1) + [['run the tool', 'continue']], requests
         output = b''
+        command('/settings')
+        for tool in ('web search', 'image generation', 'audio generation', 'video generation'):
+            shown(f'configure {tool}…')
+        shown('Off · unknown')
+        shown('On · assumed')
+        key('\x1b')
+        shown('ready')
+        output = b''
         key('界\x1b[200~unfinished paste')
         shown('界')
     finally:

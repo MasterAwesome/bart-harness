@@ -78,12 +78,12 @@ fn media_settings_are_scoped_to_the_route_and_respect_adapter_limits() {
     let other = endpoint("two", HttpProtocol::Chat);
     let messages = endpoint("one", HttpProtocol::Messages);
     let mut prefs = Preferences::default();
-    let set = |provider: &Provider, enabled| Change::Media {
+    let set = |provider: &Provider, enabled: Option<bool>| Change::Media {
         provider: provider.name().to_owned(),
         model: "m".into(),
         scope: provider.media_scope(),
         key: Capability::Audio,
-        enabled,
+        setting: enabled,
     };
     let audio =
         |p: &Preferences, route: &Provider| p.modalities(route, "m", None).get(Capability::Audio);

@@ -186,7 +186,7 @@ async fn list_models(
                 .map_or_else(String::new, |name| format!("  {name}")),
             {
                 let modes = prefs.modalities(provider, &model.id, Some(&model));
-                let list = provider::Capability::INPUTS
+                let list = provider::Capability::MEDIA
                     .into_iter()
                     .filter(|key| modes.get(*key) == Some(true))
                     .map(provider::Capability::label)

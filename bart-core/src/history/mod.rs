@@ -325,11 +325,11 @@ impl Notification {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Assistant {
+pub struct Assistant<M = Arc<Media>> {
     pub protocol: Protocol,
     pub provider: String,
     pub model: String,
-    pub parts: Vec<Part>,
+    pub parts: Vec<Part<M>>,
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continues: bool,
@@ -339,12 +339,21 @@ pub struct Assistant {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Part {
-    pub content: Content,
+pub struct Part<M = Arc<Media>> {
+    pub content: Content<M>,
     pub replay: Option<Arc<Value>>,
 }
 
 impl Part {
+    pub(crate) fn replay_media(&self) -> Option<&Media> {
+        match &self.content {
+            Content::Media(file) if self.replay.is_some() => Some(file),
+            _ => None,
+        }
+    }
+}
+
+impl<M> Part<M> {
     pub(crate) fn call(&self) -> Option<&ToolCall> {
         match &self.content {
             Content::ToolCall(call) => Some(call),
@@ -353,7 +362,40 @@ impl Part {
     }
 }
 
-impl Assistant {
+impl<M> Assistant<M> {
+    pub(crate) fn map_media<N, E>(
+        self,
+        mut save: impl FnMut(M) -> Result<N, E>,
+    ) -> Result<Assistant<N>, E> {
+        let parts = self
+            .parts
+            .into_iter()
+            .map(|part| {
+                let content = match part.content {
+                    Content::Text(text) => Content::Text(text),
+                    Content::Reasoning(text) => Content::Reasoning(text),
+                    Content::ToolCall(call) => Content::ToolCall(call),
+                    Content::Media(file) => Content::Media(save(file)?),
+                    Content::Other => Content::Other,
+                };
+                Ok(Part {
+                    content,
+                    replay: part.replay,
+                })
+            })
+            .collect::<Result<_, E>>()?;
+        Ok(Assistant {
+            parts,
+            protocol: self.protocol,
+            provider: self.provider,
+            model: self.model,
+            usage: self.usage,
+            continues: self.continues,
+            refused: self.refused,
+            served_model: self.served_model,
+        })
+    }
+
     pub(crate) fn calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.parts.iter().filter_map(Part::call)
     }
@@ -365,11 +407,11 @@ impl Assistant {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Content {
+pub enum Content<M = Arc<Media>> {
     Text(Arc<str>),
     Reasoning(Arc<str>),
     ToolCall(ToolCall),
-    Media(Media),
+    Media(M),
     Other,
 }
 
@@ -457,6 +499,8 @@ pub struct ToolCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated: Vec<Media>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<Diff>,
     #[serde(default, skip_serializing_if = "Activities::is_empty")]
     pub activities: Activities,
@@ -485,6 +529,7 @@ impl ToolResult {
     pub(crate) fn failed(call: &ToolCall, output: Arc<str>) -> Self {
         Self {
             call_id: call.id.clone(),
+            generated: Vec::new(),
             output,
             is_error: true,
             diffs: Vec::new(),
@@ -547,7 +592,14 @@ pub struct Usage {
 
 pub fn message_len(message: &Message) -> usize {
     match message {
-        Message::Media(image) => image.history_len(),
+        Message::Media(file) => encoded_len(file).saturating_add(file.base64_len()),
+        Message::Assistant(assistant) => assistant
+            .parts
+            .iter()
+            .filter_map(Part::replay_media)
+            .fold(encoded_len(message), |total, file| {
+                total.saturating_add(file.base64_len())
+            }),
         _ => encoded_len(message),
     }
 }

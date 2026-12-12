@@ -4,7 +4,7 @@ use serde_json::json;
 use super::*;
 use crate::approval::Mode;
 use crate::{
-    history::{Assistant, Content, InlineMedia, Part, ToolResult},
+    history::{Assistant, InlineMedia, Part, ToolResult},
     tool::test_support::TempDir,
 };
 
@@ -23,6 +23,7 @@ fn assistant(provider: &str, parts: Vec<crate::history::Part>) -> Message {
 
 fn tool_result(id: &str, output: &str, jobs: Vec<u32>) -> Message {
     Message::from(ToolResult {
+        generated: Vec::new(),
         activities: Default::default(),
         diffs: Vec::new(),
         notes: String::new(),
@@ -310,6 +311,7 @@ fn model(window: u64) -> crate::provider::Model {
         summaries: None,
         verbosity: None,
         media: crate::provider::Modalities::vision(),
+        voices: Vec::new(),
         context_window: Some(window),
         service_tiers: Vec::new(),
         max_context_window: None,
@@ -856,6 +858,7 @@ async fn resuming_reports_jobs_that_died_with_the_previous_process() {
         result("c", &[]),
         result("d", &[6]),
         Message::from(ToolResult {
+            generated: Vec::new(),
             activities: Default::default(),
             diffs: Vec::new(),
             notes: String::new(),
@@ -1548,6 +1551,89 @@ async fn authenticate_codex(session: &Session) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn hosted_images_follow_the_active_model_and_delegate_to_the_first_listed_controller() {
+    use crate::history::test_support::{PNG, PNG_BASE64};
+    use crate::provider::{
+        Generation, GenerationRequest, Generator, GeneratorRoute, mock::serve_chatgpt_catalog,
+    };
+
+    let dir = TempDir::new("hosted-images");
+    let image =
+        json!({"type":"image_generation_call","id":"ig","status":"completed","result":PNG_BASE64});
+    let (provider, requests, _, _) = serve_chatgpt_catalog(
+        dir.path(),
+        ["m", "other", "default"]
+            .map(|model| responses_reply(model, &image))
+            .into(),
+        json!({"models":[
+            {"slug":"other","priority":5,"context_window":64000},
+            {"slug":"hidden","priority":1,"visibility":"hide"},
+            {"slug":"renderer","priority":2,"output_modalities":["image"]},
+            {"slug":"default","priority":3,"output_modalities":["text"]},
+            {"slug":"m","priority":4,"context_window":64000}
+        ]}),
+    )
+    .await;
+    let mut session = session_on(provider.clone(), dir.path());
+    authenticate_codex(&session).await;
+    let target: Generator = serde_json::from_value(json!({"provider":"chatgpt"})).unwrap();
+    session
+        .prefer(
+            &Change::Generator(Generation::Image, Some(target.clone())),
+            |_: Event<'_>| {},
+        )
+        .await
+        .unwrap();
+    turn(&mut session, "first").await;
+    session
+        .switch(
+            Settings {
+                provider: provider.clone(),
+                model: "other".into(),
+                reasoning_effort: None,
+            },
+            |_: Event<'_>| {},
+        )
+        .await
+        .unwrap();
+    turn(&mut session, "second").await;
+
+    let delegated = GeneratorRoute {
+        provider,
+        target,
+        client: session.routing.client.clone(),
+        store: session.routing.store.clone(),
+        text_output: None,
+    };
+    let output = delegated
+        .generate(
+            GenerationRequest {
+                kind: Generation::Image,
+                prompt: "third".into(),
+                references: Vec::new(),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.files[0].bytes(), PNG);
+    let sent = requests.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for (body, model) in sent.iter().zip(["m", "other", "default"]) {
+        assert_eq!(body["model"], model);
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["type"] == "image_generation")
+        );
+        assert!(!body["tools"].to_string().contains("image_gen("));
+    }
+    assert_eq!(sent[2]["tool_choice"]["type"], "image_generation");
 }
 
 #[tokio::test]
@@ -2894,6 +2980,7 @@ async fn summarizing_after_a_summary_updates_the_handoff_and_archives_evidence()
                 }],
             ),
             Message::from(ToolResult {
+                generated: Vec::new(),
                 activities: Default::default(),
                 diffs: Vec::new(),
                 call_id: "new-call".into(),
