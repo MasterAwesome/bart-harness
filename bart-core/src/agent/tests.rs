@@ -4333,10 +4333,5 @@ async fn python_display_tracks_catalog_image_input_across_model_switches() {
             .contains("Image input is disabled")
     );
     assert!(requests[3]["messages"].to_string().contains("image_url"));
-    assert!(
-        requests[5]["messages"]
-            .to_string()
-            .contains("Image input is unknown")
-    );
-    assert!(!requests[5]["messages"].to_string().contains("image_url"));
+    assert!(requests[5]["messages"].to_string().contains("image_url"));
 }

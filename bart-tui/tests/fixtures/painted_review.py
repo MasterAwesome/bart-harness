@@ -243,10 +243,14 @@ with tempfile.TemporaryDirectory(prefix="bart-painted-review-") as temporary:
         assert requests == [['run the tool']] * (len(cells) + 1) + [['run the tool', 'continue']], requests
         output = b''
         command('/settings')
-        for tool in ('web search', 'image generation', 'audio generation', 'video generation'):
-            shown(f'configure {tool}…')
-        shown('Off · unknown')
-        shown('On · assumed')
+        for tool in ('Web search', 'Image generation', 'Audio generation', 'Video generation'):
+            shown(f'{tool} [off] configure')
+        shown('Capabilities [▸ Expand]')
+        shown('Assumed: images, functions')
+        command('capabilities')
+        shown('Capabilities [▾ Collapse]')
+        shown('Image input [auto (on)]')
+        shown('Audio input [auto (off)]')
         key('\x1b')
         shown('ready')
         output = b''

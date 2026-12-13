@@ -189,7 +189,15 @@ async fn list_models(
                 let list = provider::Capability::MEDIA
                     .into_iter()
                     .filter(|key| modes.get(*key) == Some(true))
-                    .map(provider::Capability::label)
+                    .map(|key| {
+                        if model.media.get(key).is_none()
+                            && prefs.media_override(provider, &model.id, key).is_none()
+                        {
+                            format!("{} (assumed)", key.label())
+                        } else {
+                            key.label().to_owned()
+                        }
+                    })
                     .collect::<Vec<_>>();
                 if list.is_empty() {
                     String::new()

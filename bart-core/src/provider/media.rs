@@ -80,6 +80,20 @@ pub struct Modalities {
 
 impl Modalities {
     #[must_use]
+    pub fn with_defaults(mut self) -> Self {
+        for key in [
+            Capability::Image,
+            Capability::FunctionCalling,
+            Capability::TextOutput,
+        ] {
+            if self.get(key).is_none() {
+                self.set(key, true);
+            }
+        }
+        self
+    }
+
+    #[must_use]
     pub fn functions(self) -> bool {
         self.get(Capability::FunctionCalling) != Some(false)
     }
@@ -185,7 +199,10 @@ impl Modalities {
         };
         let output = field("output_modalities", "outputModalities");
         let mut modes = Self::parse(field("input_modalities", "inputModalities"), output);
-        if let Some(params) = row["supported_parameters"].as_array() {
+        if let Some(params) = row["supported_parameters"].as_array()
+            && !params.is_empty()
+            && params.iter().all(Value::is_string)
+        {
             modes.set(FunctionCalling, params.iter().any(|param| param == "tools"));
         }
         let flags = &row["capabilities"];

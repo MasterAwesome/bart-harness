@@ -88,7 +88,7 @@ Switch models with `/model`, adjust reasoning effort with `/effort` (**Alt+=** /
 
 ## Media
 
-Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`. Check the active model’s supported inputs under `/settings` and configure image, audio or video generation under `/settings` → **Tools**. Unknown capabilities default to off.
+Attach images, recordings, videos and documents with `/attach PATH` or `bart -p "Summarize this" --attach talk.mp3`. In `/settings` → **Model** → **Capabilities**, press Enter to expand, then use ←/→ to choose **auto**, **on** or **off** for the current model and endpoint. You can also filter by name (e.g. `Audio input`). When the catalog is silent, **auto** assumes image input, function calling and text output are available. Audio, video, PDF and document inputs need advertised support or an explicit **on**. Unsupported options stay unavailable. Configure image, audio or video generation separately under **Tools**.
 
 Python uses `read(path)` for both text and media. Generated files are available as `media[N]`.
 

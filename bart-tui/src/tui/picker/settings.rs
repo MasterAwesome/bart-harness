@@ -26,8 +26,8 @@ const COMPACTION: &str = "Compaction threshold";
 const TOOL_INPUT: &str = "Tool input";
 const TIER: &str = "Service tier";
 const SEARCH: &str = "Web search";
-const CAPABILITY_CHOICES: [(&str, Option<bool>); 3] =
-    [("auto", None), ("on", Some(true)), ("off", Some(false))];
+const CAPABILITIES: &str = "Capabilities";
+const CAPABILITY_CHOICES: [Option<bool>; 3] = [None, Some(true), Some(false)];
 
 fn tool_route(label: &str) -> Option<Route> {
     match label {
@@ -102,6 +102,7 @@ pub(in crate::tui) struct SettingsPicker {
     menu: Menu,
     context: Option<Target>,
     setup: Option<Setup>,
+    capabilities_open: bool,
     prompting: bool,
     running: bool,
     pub(super) first_run: bool,
@@ -125,6 +126,7 @@ impl SettingsPicker {
             menu: Menu::default(),
             context: None,
             setup: None,
+            capabilities_open: false,
             prompting: false,
             running,
             first_run: false,
@@ -345,7 +347,7 @@ impl SettingsPicker {
                 item.detail = Clean::new(&detail);
                 Clean::literal("on")
             } else {
-                Clean::new(&format!("configure {}…", label.to_ascii_lowercase()))
+                Clean::literal("configure")
             };
             item.options = vec![(Clean::literal("off"), !selected), (action, selected)];
             item
@@ -440,7 +442,7 @@ impl SettingsPicker {
             .filter(|t| t.route.capabilities().custom_tool_input)
         {
             let mode = self.preferences.tool_input(&target.provider);
-            let mut input = row(TOOL_INPUT, "For this provider", true);
+            let mut input = row(TOOL_INPUT, "", true);
             input.options = vec![
                 (Clean::new("Function calls"), mode == InputMode::Function),
                 (Clean::new("Freeform"), mode == InputMode::Custom),
@@ -478,6 +480,7 @@ impl SettingsPicker {
         let mut rows = vec![self.context_row(), compaction_row(&self.preferences)];
         if let Some(target) = &self.context {
             let detected = target.route.detected(target.catalog.as_ref());
+            let auto = detected.with_defaults();
             let native = self
                 .preferences
                 .generation
@@ -486,6 +489,10 @@ impl SettingsPicker {
                     generator.in_turn(kind, &target.route, &target.model)
                         && generator.method() != GenerationMethod::Hosted
                 });
+            let mut reported = Vec::new();
+            let mut assumed = Vec::new();
+            let mut overrides = Vec::new();
+            let mut children = Vec::new();
             for key in Capability::INPUTS.into_iter().chain(
                 Capability::CONTROLS
                     .into_iter()
@@ -494,28 +501,55 @@ impl SettingsPicker {
                 let setting = self
                     .preferences
                     .media_override(&target.route, &target.model, key);
-                let evidence = detected.get(key);
-                let available = evidence != Some(false);
+                let available = detected.get(key) != Some(false);
+                let name = match key {
+                    Capability::Image => "images",
+                    Capability::Audio => "audio",
+                    Capability::Video => "video",
+                    Capability::Pdf => "PDF",
+                    Capability::Document => "documents",
+                    Capability::FunctionCalling => "functions",
+                    _ => key.label(),
+                };
+                if detected.get(key) == Some(true) {
+                    reported.push(name);
+                } else if setting.is_none() && auto.get(key) == Some(true) {
+                    assumed.push(name);
+                }
+                if available && let Some(on) = setting {
+                    overrides.push(format!("{name} {}", on_off(on)));
+                }
+                if !self.capabilities_open && self.menu.filter.is_empty() {
+                    continue;
+                }
                 let mut item = row(
                     key.label(),
-                    match (evidence, setting) {
-                        (Some(false), _) => "Unavailable",
-                        (_, Some(false)) => "Off · user",
-                        (_, Some(_)) => "On · user",
-                        (Some(true), _) => "On · detected",
-                        (None, _) if Capability::CONTROLS.contains(&key) => "On · assumed",
-                        (None, _) => "Off · unknown",
-                    },
+                    if available { "" } else { "Unavailable" },
                     available || setting.is_some(),
                 );
                 if available {
                     item.options = CAPABILITY_CHOICES
                         .into_iter()
-                        .map(|(label, value)| (Clean::literal(label), setting == value))
+                        .map(|value| {
+                            let label = match value {
+                                None if auto.get(key) == Some(true) => "auto (on)",
+                                None => "auto (off)",
+                                Some(true) => "on",
+                                Some(false) => "off",
+                            };
+                            (Clean::literal(label), setting == value)
+                        })
                         .collect();
                 }
-                rows.push(item);
+                children.push(item);
             }
+            rows.push(capabilities_header(
+                self.capabilities_open,
+                &reported,
+                &assumed,
+                &overrides,
+            ));
+            rows.extend(children);
         }
         rows
     }
@@ -638,6 +672,17 @@ impl SettingsPicker {
         let space_toggle = key.code == KeyCode::Char(' ')
             && key.modifiers.is_empty()
             && self.menu.filter.is_empty();
+        if selected == Some(CAPABILITIES)
+            && (space_toggle || matches!(key.code, KeyCode::Enter | KeyCode::Left | KeyCode::Right))
+        {
+            self.capabilities_open = match key.code {
+                KeyCode::Left => false,
+                KeyCode::Right => true,
+                _ => !self.capabilities_open,
+            };
+            self.menu.filter.clear();
+            return Choice::Stay;
+        }
         if (key.code == KeyCode::Enter || space_toggle)
             && let Some(toggle) = selected.and_then(|key| Toggle::find(&self.preferences, key))
         {
@@ -717,7 +762,7 @@ impl SettingsPicker {
                 }
                 None
             } else {
-                let choices = CAPABILITY_CHOICES.map(|(_, choice)| choice);
+                let choices = CAPABILITY_CHOICES;
                 let index = choices
                     .iter()
                     .position(|&choice| choice == current)
@@ -959,6 +1004,11 @@ impl SettingsPicker {
                 Hint::Rows("↑↓ move"),
                 Hint::Always("Type filter"),
             ],
+            Some(CAPABILITIES) => &[
+                Hint::Rows("Enter expand/collapse"),
+                Hint::Back("Esc back"),
+                Hint::Rows("↑↓ move"),
+            ],
             Some(RETRY_MCP) => &[
                 Hint::Rows("Enter retry"),
                 Hint::Back("Esc back"),
@@ -1038,6 +1088,31 @@ fn tokens(n: u64) -> String {
 
 fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.into()
+}
+
+fn capabilities_header(
+    open: bool,
+    reported: &[&str],
+    assumed: &[&str],
+    overrides: &[String],
+) -> Row {
+    let action = if open { "▾ Collapse" } else { "▸ Expand" };
+    let mut header = row(CAPABILITIES, "", true);
+    header.options.push((Clean::literal(action), true));
+    if !overrides.is_empty() {
+        header.note = Clean::new(&format!("Manual: {}", overrides.join(", ")));
+    }
+    let mut summary = Vec::new();
+    if !reported.is_empty() {
+        summary.push(format!("Detected: {}", reported.join(", ")));
+    }
+    if !assumed.is_empty() {
+        summary.push(format!("Assumed: {}", assumed.join(", ")));
+    }
+    if !summary.is_empty() {
+        header.detail = Clean::new(&summary.join(" · "));
+    }
+    header
 }
 
 fn approval_row(preferences: &Preferences, setup: Option<Setup>) -> Row {
@@ -1245,6 +1320,47 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn capabilities_expand_filter_and_reset_for_an_unlisted_model() {
+        let mut picker = SettingsPicker::new(Preferences::default(), None);
+        let route = fixture_provider(crate::provider::HttpProtocol::Chat);
+        picker.context_loaded(&route, "m".into(), None);
+        let image = Capability::Image.label();
+        assert!(!picker.model_rows().iter().any(|row| row.key == image));
+        picker.menu.select_key(CAPABILITIES);
+        assert_eq!(picker.key(key(KeyCode::Enter), None), Choice::Stay);
+        picker.refresh();
+        picker.menu.select_key(image);
+        for (direction, enabled) in [(KeyCode::Left, false), (KeyCode::Right, true)] {
+            let Choice::Prefer(change) = picker.key(key(direction), None) else {
+                panic!("expected capability preference")
+            };
+            change.apply(&mut picker.preferences).unwrap();
+            picker.refresh();
+            assert_eq!(
+                picker
+                    .preferences
+                    .modalities(&route, "m", None)
+                    .get(Capability::Image),
+                Some(enabled)
+            );
+        }
+        picker.menu.select_key(CAPABILITIES);
+        assert_eq!(picker.key(key(KeyCode::Left), None), Choice::Stay);
+        picker.refresh();
+        picker.menu.paste(Capability::Audio.label()).unwrap();
+        picker.refresh();
+        assert_eq!(picker.menu.selected_key(), Some(Capability::Audio.label()));
+        assert!(matches!(
+            picker.key(key(KeyCode::Right), None),
+            Choice::Prefer(Change::Media {
+                key: Capability::Audio,
+                setting: Some(true),
+                ..
+            })
+        ));
     }
 
     #[test]

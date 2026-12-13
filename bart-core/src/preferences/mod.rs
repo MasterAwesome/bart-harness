@@ -247,7 +247,7 @@ impl Preferences {
         model: &str,
         catalog: Option<&crate::provider::Model>,
     ) -> crate::provider::Modalities {
-        let mut result = provider.detected(catalog);
+        let mut result = provider.detected(catalog).with_defaults();
         if let Some(overrides) = self.media_overrides(provider, model) {
             for (&key, &setting) in overrides {
                 if (Capability::INPUTS.contains(&key) || Capability::CONTROLS.contains(&key))

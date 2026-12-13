@@ -757,6 +757,8 @@ mod tests {
             let model = codex.iter().find(|row| row.id == slug).unwrap();
             crate::preferences::Preferences::default().modalities(&provider, slug, Some(model))
         };
+        assert_eq!(capabilities("c-unknown").get(Image), Some(true));
+        assert_eq!(capabilities("c-text").get(Image), Some(false));
         let voice = capabilities("c-vision");
         assert_eq!(voice.get(Audio), Some(true));
         assert_eq!(voice.get(Video), Some(false));

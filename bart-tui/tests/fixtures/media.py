@@ -294,10 +294,10 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
             assert "media[1]" in json.dumps(followup) and png not in json.dumps(followup)
 
     server.image = image
-    for params in (["tools"], ["temperature"]):
+    for params, tools in [([], True), ([None], True), (["tools"], True), (["temperature"], False)]:
         server.model = {"supported_parameters": params}
         assert run(server, "chat", ("image", None, "chat")) == [("image/png", None, image)]
-        assert ("tools" in server.turns[0]) == ("tools" in params), params
+        assert ("tools" in server.turns[0]) == tools, params
     server.model["output_modalities"] = ["image"]
     run(server, "chat", ("image", None, "chat"))
     assert server.turns[0]["modalities"] == ["image"]
