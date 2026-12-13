@@ -203,6 +203,11 @@ impl Provider {
         }
     }
 
+    fn at(&self, base: &str) -> bool {
+        self.endpoint()
+            .is_some_and(|url| url.as_str().trim_end_matches('/') == base)
+    }
+
     pub(super) fn http(&self) -> Option<HttpEndpoint<'_>> {
         match &self.kind {
             Kind::Chatgpt(url) => Some(HttpEndpoint {

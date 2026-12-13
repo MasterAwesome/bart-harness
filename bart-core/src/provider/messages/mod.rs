@@ -114,12 +114,15 @@ pub(super) fn body(request: &Request, max_tokens: u64) -> std::io::Result<Value>
         body["tool_choice"] = json!({ "type": "none" });
     }
     if let Some(effort) = request.reasoning_effort {
-        let display = if request.summaries {
-            "summarized"
-        } else {
-            "omitted"
-        };
-        body["thinking"] = json!({ "type": "adaptive", "display": display });
+        body["thinking"] = json!({ "type": "adaptive" });
+        if request.provider.at("https://api.anthropic.com/v1") {
+            body["thinking"]["display"] = if request.summaries {
+                "summarized"
+            } else {
+                "omitted"
+            }
+            .into();
+        }
         body["output_config"] = json!({ "effort": effort });
     }
     Ok(body)
