@@ -8,7 +8,7 @@ use crate::history::{Arguments, Assistant, Content, Message, Part, ToolCall, Usa
 
 const MAX_PARTS: usize = 4096;
 // Google's documented stand-in: a current-turn step's first call must carry a signature.
-const STAND_IN: &str = "skip_thought_signature_validator";
+pub(super) const STAND_IN: &str = "skip_thought_signature_validator";
 const EFFORTS: [&str; 2] = ["low", "high"];
 pub(super) const PAGING: super::Paging = super::Paging {
     parse: models,
@@ -87,6 +87,13 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
 
 const GENERATED_ID: &str = "bart-gemini-";
 
+pub(super) fn turn_start(history: &[Message]) -> usize {
+    history
+        .iter()
+        .rposition(|message| !matches!(message, Message::Assistant(_) | Message::ToolResult(_)))
+        .map_or(0, |last| last + 1)
+}
+
 pub(super) fn body(request: &Request) -> std::io::Result<Value> {
     let names: HashMap<&str, &str> = request
         .history
@@ -103,10 +110,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         .collect();
     let mut contents: Vec<Value> = Vec::new();
     let mut push = |role: &str, part| super::media::append(&mut contents, role, "parts", part);
-    let turn = request
-        .history
-        .iter()
-        .rposition(|message| !matches!(message, Message::Assistant(_) | Message::ToolResult(_)));
+    let turn = turn_start(&request.history);
     for (at, message) in request.history.iter().enumerate() {
         match message {
             Message::User(_)
@@ -137,7 +141,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             }
             Message::Assistant(assistant) => {
                 let same = request.same_model(assistant);
-                let mut unsigned_call = turn.is_none_or(|turn| at > turn);
+                let mut unsigned_call = !same || at >= turn;
                 for part in &assistant.parts {
                     if matches!(part.content, Content::Other) {
                         continue;

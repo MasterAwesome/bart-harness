@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Delta, Error, Generation, Request, media};
+use super::{Delta, Error, Generation, Request, gemini, media};
 use crate::history::{Assistant, Content, InlineMedia, Message, Part, ToolCall, Usage};
 
 const MAX_CALLS: usize = 4096;
@@ -21,7 +21,11 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
     if !request.instructions.is_empty() {
         messages.push(json!({ "role": "system", "content": request.instructions }));
     }
-    for message in request.history.iter() {
+    let google_turn = request
+        .provider
+        .at("https://generativelanguage.googleapis.com/v1beta/openai")
+        .then(|| gemini::turn_start(&request.history));
+    for (at, message) in request.history.iter().enumerate() {
         match message {
             Message::User(_)
             | Message::UserSource(_)
@@ -40,7 +44,9 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 messages.push(media::message("user", "content", content));
             }
             Message::Assistant(assistant) => {
-                messages.extend(assistant_message(assistant, request.same_model(assistant)));
+                let same = request.same_model(assistant);
+                let needs_signature = google_turn.is_some_and(|turn| !same || at >= turn);
+                messages.extend(assistant_message(assistant, same, needs_signature));
             }
             Message::ToolResult(result) => messages.push(json!({
                 "role": "tool",
@@ -90,7 +96,11 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
     Ok(body)
 }
 
-fn assistant_message(assistant: &Assistant, same_model: bool) -> Option<Value> {
+fn assistant_message(
+    assistant: &Assistant,
+    same_model: bool,
+    needs_signature: bool,
+) -> Option<Value> {
     let (mut text, mut metadata, mut calls) = (String::new(), serde_json::Map::new(), Vec::new());
     for part in &assistant.parts {
         match &part.content {
@@ -111,12 +121,22 @@ fn assistant_message(assistant: &Assistant, same_model: bool) -> Option<Value> {
                     "function": { "name": call.name, "arguments": call.arguments.wire() },
                 });
                 if same_model
-                    && let Some(extra) = part
+                    && let Some(extra @ Value::Object(_)) = part
                         .replay
                         .as_ref()
                         .and_then(|value| value.get("extra_content"))
                 {
                     wire["extra_content"] = extra.clone();
+                }
+                if needs_signature
+                    && calls.is_empty()
+                    && matches!(
+                        wire["extra_content"]["google"],
+                        Value::Null | Value::Object(_)
+                    )
+                    && wire["extra_content"]["google"]["thought_signature"].is_null()
+                {
+                    wire["extra_content"]["google"]["thought_signature"] = gemini::STAND_IN.into();
                 }
                 calls.push(wire);
             }
