@@ -28,7 +28,7 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 fuzzy-matcher = "0.3.7"
 ignore = "0.4.35"
 memchr = "2.8.4"
-mio = { version = "1.2.5", features = ["os-poll", "os-ext"] }
+mio = { version = "1.2.6", features = ["os-poll", "os-ext"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
@@ -40,10 +40,10 @@ shlex = "2.0.1"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 tempfile = "3.27.0"
 termina = "0.4"
-tokio = { version = "1.54.1", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
+tokio = { version = "1.54.2", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
 unicase = "2.10.0"
 unicode-segmentation = "1.14.0"
 
 [dev-dependencies]
 bart-core = { path = "../bart-core", features = ["test-support"] }
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
