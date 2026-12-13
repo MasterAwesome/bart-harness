@@ -67,7 +67,10 @@ impl InlineMedia {
         ) {
             return Err(format!("unsupported binary file ({mime})"));
         }
-        if advertised.is_some_and(|m| normalize(m) != mime) {
+        if advertised.is_some_and(|value| {
+            let essence = value.split_once(';').map_or(value, |(kind, _)| kind);
+            normalize(&essence.trim().to_ascii_lowercase()) != mime
+        }) {
             return Err(format!("MIME type does not match file contents ({mime})"));
         }
         Ok(Self {
@@ -80,8 +83,12 @@ impl InlineMedia {
 
 fn normalize(mime: &str) -> &str {
     match mime {
-        "audio/vnd.wave" | "audio/x-wav" => "audio/wav",
-        "audio/mp3" => "audio/mpeg",
+        "image/jpg" | "image/pjpeg" => "image/jpeg",
+        "image/x-png" => "image/png",
+        "audio/vnd.wave" | "audio/x-wav" | "audio/wave" => "audio/wav",
+        "audio/mp3" | "audio/x-mp3" => "audio/mpeg",
+        "audio/x-flac" => "audio/flac",
+        "audio/x-m4a" => "audio/mp4",
         other => other,
     }
 }
