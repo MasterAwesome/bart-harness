@@ -136,12 +136,10 @@ fn tls() -> Result<Arc<rustls::ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            use rustls_platform_verifier::BuilderVerifierExt as _;
-            let config = rustls::ClientConfig::builder()
-                .with_platform_verifier()
-                .map_err(|error| format!("certificate roots: {error}"))?
-                .with_no_client_auth();
-            Ok(Arc::new(config))
+            use rustls_platform_verifier::ConfigVerifierExt as _;
+            rustls::ClientConfig::with_platform_verifier()
+                .map(Arc::new)
+                .map_err(|error| format!("certificate roots: {error}"))
         })
         .clone()
 }
