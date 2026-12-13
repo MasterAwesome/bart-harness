@@ -130,7 +130,12 @@ impl ModelPicker {
 
     pub(super) fn efforts(provider: Provider, model: Model, current: Option<&str>) -> Self {
         let selected = current
-            .and_then(|effort| model.efforts().iter().position(|known| known == effort))
+            .and_then(|effort| {
+                model
+                    .effort_choices()
+                    .iter()
+                    .position(|known| *known == effort)
+            })
             .map_or(0, |index| index + 1);
         let mut picker = Self {
             entries: Vec::new(),
@@ -292,7 +297,7 @@ impl ModelPicker {
                 .map(|method| row(method.label(), "", true))
                 .collect(),
             Stage::Efforts { model, .. } => std::iter::once(DEFAULT_EFFORT)
-                .chain(model.efforts().iter().map(String::as_str))
+                .chain(model.effort_choices())
                 .map(|effort| {
                     let default = model.default_effort.as_deref() == Some(effort);
                     let note = if effort == crate::provider::PERSISTENT {
@@ -462,7 +467,7 @@ impl ModelPicker {
                     };
                     return self.renderer(renderer);
                 }
-                if model.efforts().is_empty() {
+                if model.effort_choices().is_empty() {
                     return Choice::Chosen(crate::agent::Settings {
                         provider,
                         model: model.id.clone(),
@@ -649,8 +654,13 @@ impl ModelPicker {
 fn default_effort(model: &Model) -> usize {
     model
         .default_effort
-        .as_ref()
-        .and_then(|effort| model.efforts().iter().position(|known| known == effort))
+        .as_deref()
+        .and_then(|effort| {
+            model
+                .effort_choices()
+                .iter()
+                .position(|known| *known == effort)
+        })
         .map_or(0, |index| index + 1)
 }
 
@@ -782,5 +792,44 @@ mod tests {
             picker.menu.selected_key().is_some(),
             "model filter must be cleared when entering efforts stage"
         );
+    }
+
+    #[test]
+    fn unknown_catalog_efforts_offer_default_choices_while_explicit_empty_skips_efforts() {
+        let key = |code| KeyEvent::new(code, Modifiers::NONE);
+        let mut unknown = picker(crate::provider::HttpProtocol::Chat, None);
+        unknown.key(key(KeyCode::Enter));
+        unknown.models_loaded("fixture", Ok(vec![model("opaque")]));
+        assert_eq!(unknown.key(key(KeyCode::Enter)), Choice::Stay);
+        assert_eq!(unknown.menu().selected_key(), Some(DEFAULT_EFFORT));
+        let keys: Vec<&str> = unknown
+            .menu()
+            .sections
+            .iter()
+            .flat_map(|section| &section.rows)
+            .map(|row| row.key.as_str())
+            .collect();
+        let expected: Vec<&str> = std::iter::once(DEFAULT_EFFORT)
+            .chain(crate::provider::DEFAULT_EFFORTS)
+            .collect();
+        assert_eq!(keys, expected);
+        assert!(matches!(
+            unknown.key(key(KeyCode::Enter)),
+            Choice::Chosen(settings) if settings.model == "opaque" && settings.reasoning_effort.is_none()
+        ));
+
+        let mut none = picker(crate::provider::HttpProtocol::Chat, None);
+        none.key(key(KeyCode::Enter));
+        none.models_loaded(
+            "fixture",
+            Ok(vec![Model {
+                efforts: Some(Vec::new()),
+                ..model("non-reasoning")
+            }]),
+        );
+        assert!(matches!(
+            none.key(key(KeyCode::Enter)),
+            Choice::Chosen(settings) if settings.model == "non-reasoning" && settings.reasoning_effort.is_none()
+        ));
     }
 }

@@ -269,8 +269,13 @@ impl App {
             CatalogUse::Effort | CatalogUse::Step { .. } => {}
         }
         let current = &self.info.settings;
-        match result.map(|models| models.into_iter().find(|model| model.id == current.model)) {
-            Ok(Some(model)) if !model.efforts().is_empty() => match purpose {
+        match result.map(|models| {
+            models
+                .into_iter()
+                .find(|model| model.id == current.model)
+                .unwrap_or_else(|| crate::provider::Model::unknown(&current.model))
+        }) {
+            Ok(model) if !model.effort_choices().is_empty() => match purpose {
                 CatalogUse::Step { up } => self.step_effort(&model, up),
                 _ => self.set_picker(Some(Picker::efforts(
                     current.provider.clone(),
@@ -416,14 +421,15 @@ impl App {
             );
             return;
         }
-        let mut efforts = model
-            .efforts()
+        let choices = model.effort_choices();
+        let mut efforts = choices
             .iter()
-            .filter(|value| value.as_str() != crate::provider::PERSISTENT);
+            .copied()
+            .filter(|value| *value != crate::provider::PERSISTENT);
         let at = current
             .reasoning_effort
-            .as_ref()
-            .or(model.default_effort.as_ref())
+            .as_deref()
+            .or(model.default_effort.as_deref())
             .and_then(|effort| efforts.clone().position(|known| known == effort));
         let next = match (at, up) {
             (None, _) => Some(0),
@@ -433,7 +439,7 @@ impl App {
         match next.and_then(|index| efforts.nth(index)) {
             Some(effort) => {
                 let settings = Settings {
-                    reasoning_effort: Some(effort.clone()),
+                    reasoning_effort: Some(effort.to_owned()),
                     ..current.clone()
                 };
                 self.switch(settings);

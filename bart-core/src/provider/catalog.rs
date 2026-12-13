@@ -36,6 +36,8 @@ pub struct ServiceTier {
     pub description: Option<String>,
 }
 
+pub const DEFAULT_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
@@ -79,8 +81,35 @@ impl Model {
         }
     }
     #[must_use]
+    pub fn unknown(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            visibility: Visibility::Listed,
+            name: None,
+            efforts: None,
+            default_effort: None,
+            summaries: None,
+            verbosity: None,
+            media: super::Modalities::default(),
+            voices: Vec::new(),
+            context_window: None,
+            service_tiers: Vec::new(),
+            max_context_window: None,
+            max_output_tokens: None,
+        }
+    }
+
+    #[must_use]
     pub fn efforts(&self) -> &[String] {
         self.efforts.as_deref().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn effort_choices(&self) -> Vec<&str> {
+        match &self.efforts {
+            Some(levels) => levels.iter().map(String::as_str).collect(),
+            None => DEFAULT_EFFORTS.to_vec(),
+        }
     }
 
     #[must_use]
@@ -264,16 +293,16 @@ async fn lookup<T>(
 }
 
 fn sort_efforts(efforts: &mut [String]) {
-    efforts.sort_by_key(|effort| match effort.to_ascii_lowercase().as_str() {
-        "none" => 0,
-        "minimal" => 1,
-        "low" => 2,
-        "medium" => 3,
-        "high" => 4,
-        "xhigh" => 5,
-        "max" => 6,
-        super::PERSISTENT => 8,
-        _ => 7,
+    efforts.sort_by_key(|effort| {
+        let lower = effort.to_ascii_lowercase();
+        if lower == super::PERSISTENT {
+            DEFAULT_EFFORTS.len() + 1
+        } else {
+            DEFAULT_EFFORTS
+                .iter()
+                .position(|known| *known == lower)
+                .unwrap_or(DEFAULT_EFFORTS.len())
+        }
     });
 }
 
