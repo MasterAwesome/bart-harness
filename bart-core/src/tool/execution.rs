@@ -26,12 +26,14 @@ struct Wire {
     #[serde(default = "sandbox_default")]
     sandbox: bool,
     reason: Option<String>,
+    stdin_b64: Option<String>,
 }
 
 pub(super) struct Request {
     pub(super) command: Argv,
     pub(super) timeout: Duration,
     pub(super) outside: Option<String>,
+    pub(super) input: Option<std::sync::Arc<[u8]>>,
 }
 
 pub(super) fn parse_timeout(timeout: f64) -> Result<Duration, String> {
@@ -52,12 +54,33 @@ impl Request {
             .with_env(wire.env)?
             .with_cwd(wire.cwd)?;
         let timeout = parse_timeout(wire.timeout)?;
+        if outside.is_some() && wire.stdin_b64.is_some() {
+            return Err("input requires the session sandbox".into());
+        }
+        let input = wire.stdin_b64.map(decode_input).transpose()?;
         Ok(Self {
             command,
             timeout,
             outside,
+            input,
         })
     }
+}
+
+fn decode_input(data: String) -> Result<std::sync::Arc<[u8]>, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    const MAX_INPUT: usize = 4 * 1024 * 1024;
+    const TOO_LARGE: &str = "input exceeds 4 MiB; pass a file instead";
+    if data.len() > MAX_INPUT.div_ceil(3) * 4 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| "invalid input encoding")?;
+    if bytes.len() > MAX_INPUT {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(bytes.into())
 }
 
 #[derive(Clone)]

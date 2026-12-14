@@ -587,9 +587,17 @@ def _cwd(cwd):
     return path
 
 
-def _run(argv, timeout, check, head, tail, **options):
+def _run(argv, timeout, check, head, tail, input, **options):
     if not isinstance(check, bool):
         raise BartError("check must be True or False")
+    if input is not None:
+        if isinstance(input, str):
+            input = input.encode()
+        if not isinstance(input, bytes):
+            raise BartError("input must be str or bytes")
+        if len(input) > 4 * 1024 * 1024:
+            raise BartError("input exceeds 4 MiB; pass a file instead")
+        options["stdin_b64"] = base64.b64encode(input).decode("ascii")
     head = None if head is None else _count(head, "head")
     tail = None if tail is None else _count(tail, "tail")
     try:
@@ -605,12 +613,12 @@ def _run(argv, timeout, check, head, tail, **options):
     return result
 
 
-def run(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None):
-    return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env))
+def run(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None, input=None):
+    return _run(argv, timeout, check, head, tail, input, cwd=_cwd(cwd), env={} if env is None else dict(env))
 
 
-def run_escaping(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None, sandbox=True, reason=None):
-    return _run(argv, timeout, check, head, tail, cwd=_cwd(cwd), env={} if env is None else dict(env), sandbox=sandbox, reason=reason)
+def run_escaping(argv, *, check, timeout=_CONFIG["process_default_seconds"], cwd=None, env=None, head=None, tail=None, input=None, sandbox=True, reason=None):
+    return _run(argv, timeout, check, head, tail, input, cwd=_cwd(cwd), env={} if env is None else dict(env), sandbox=sandbox, reason=reason)
 
 
 class Job(Result):

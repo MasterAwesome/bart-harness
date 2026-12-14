@@ -310,8 +310,10 @@ pub(super) async fn start_program(
     let collector = CommandOutput::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
         .map_err(|e| format!("cannot collect program output: {e}"))?;
     live.push(format!("[run: {}]\n", command.lines().next().unwrap_or_default()).as_bytes());
-    let process =
-        crate::tool::process::Process::spawn(&request.command, context, Launch::Session).await?;
+    let launch = request.input.as_ref().map_or(Launch::Session, |bytes| {
+        Launch::SessionInput(Arc::clone(bytes))
+    });
+    let process = crate::tool::process::Process::spawn(&request.command, context, launch).await?;
     let progress = live.clone();
     let cancellation = Some(process.cancellation());
     Ok(ProgramTask {

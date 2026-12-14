@@ -7,7 +7,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{io::AsyncReadExt, net::unix::pipe, time};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::unix::pipe,
+    time,
+};
 
 use crate::{
     child::Prepared as Command,
@@ -27,7 +31,13 @@ struct Observation {
 
 const DRAIN: Duration = Duration::from_millis(200);
 
+struct Input {
+    sender: pipe::Sender,
+    bytes: io::Cursor<std::sync::Arc<[u8]>>,
+}
+
 pub(super) struct Process {
+    input: Option<Input>,
     child: crate::child::Owner,
     pipe: pipe::Receiver,
     stderr: pipe::Receiver,
@@ -61,6 +71,7 @@ pub(super) const RUNNING: &str = "running";
 
 pub(super) enum Launch {
     Session,
+    SessionInput(std::sync::Arc<[u8]>),
     Outside(crate::approval::Outside),
 }
 
@@ -89,9 +100,10 @@ impl Process {
         context: &Context,
         within: Launch,
     ) -> Result<Self, String> {
-        let confinement = match within {
-            Launch::Session => context.confinement(),
-            Launch::Outside(_) => Confinement::Unrestricted,
+        let (confinement, bytes) = match within {
+            Launch::Session => (context.confinement(), None),
+            Launch::SessionInput(data) => (context.confinement(), Some(data)),
+            Launch::Outside(_) => (Confinement::Unrestricted, None),
         };
         let started = Instant::now();
         let failed = |error: io::Error| {
@@ -100,6 +112,19 @@ impl Process {
                 command.args()[0],
                 crate::terminal_text::io_reason(&error)
             )
+        };
+        let (stdin, input) = if let Some(bytes) = bytes {
+            let (reader, writer) = io::pipe().map_err(failed)?;
+            let sender = pipe::Sender::from_owned_fd(writer.into()).map_err(failed)?;
+            (
+                reader.into(),
+                Some(Input {
+                    sender,
+                    bytes: io::Cursor::new(bytes),
+                }),
+            )
+        } else {
+            (std::process::Stdio::null(), None)
         };
         let (reader, writer) = io::pipe().map_err(failed)?;
         let (err_reader, err_writer) = io::pipe().map_err(failed)?;
@@ -116,7 +141,7 @@ impl Process {
         program.exit_on_exec();
         program
             .args(&command.args()[1..])
-            .stdin(std::process::Stdio::null())
+            .stdin(stdin)
             .stdout(writer)
             .stderr(err_writer);
         let child = crate::child::Owner::spawn(&mut program)
@@ -124,6 +149,7 @@ impl Process {
             .map_err(failed)?;
         let pipe = pipe::Receiver::from_owned_fd(OwnedFd::from(reader)).map_err(failed)?;
         Ok(Self {
+            input,
             child,
             pipe,
             stderr: pipe::Receiver::from_owned_fd(OwnedFd::from(err_reader)).map_err(failed)?,
@@ -297,6 +323,7 @@ impl Process {
             timeout.saturating_sub(self.started.elapsed())
         }));
         tokio::pin!(deadline);
+        let mut input_error = None;
         let mut timed_out = false;
         let mut cancelled = false;
         let mut lines = Vec::new();
@@ -339,6 +366,19 @@ impl Process {
                         }
                     }
                 },
+                result = async {
+                    match &mut self.input {
+                        Some(stdin) => stdin.sender.write_all_buf(&mut stdin.bytes).await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.input.is_some() && !timed_out && !cancelled => {
+                    self.input = None;
+                    if let Err(error) = result && error.kind() != io::ErrorKind::BrokenPipe {
+                        input_error = Some(format!("cannot write program input: {error}"));
+                        self.child.kill();
+                        drain.as_mut().reset(time::Instant::now() + DRAIN);
+                    }
+                }
                 (source, read) = async {
                     tokio::select! {
                         read = self.pipe.read(&mut buffer), if !end_stdout => (0, read),
@@ -383,6 +423,7 @@ impl Process {
                 }, if scope.is_none() => {
                     match event {
                         Ok(Some(exit)) => {
+                            self.input = None;
                             status = Some(Ok(exit.status));
                             if timeout.is_none() && exit.survivors && !cancelled && !cancel.is_cancelled() {
                                 on_exit(exit_outcome(&exit.status));
@@ -391,7 +432,7 @@ impl Process {
                                 timed_out = true;
                                 self.child.kill();
                                 drain.as_mut().reset(time::Instant::now() + DRAIN);
-                            } else if exit.survivors && timeout.is_some() && !timed_out && !cancelled && !cancel.is_cancelled() {
+                            } else if exit.survivors && input_error.is_none() && timeout.is_some() && !timed_out && !cancelled && !cancel.is_cancelled() {
                                 self.exited = Some(exit.status);
                                 adopt = true;
                                 break;
@@ -499,6 +540,10 @@ impl Process {
             Some(Err(error)) => {
                 outcome = JobOutcome::Unknown;
                 Some(error)
+            }
+            _ if input_error.is_some() => {
+                outcome = JobOutcome::Unknown;
+                input_error
             }
             _ => None,
         };

@@ -167,13 +167,14 @@ Already available: Path, collections, importlib, json, math, os, pathlib, re, sh
 Call @auto_display helpers bare as standalone statements not (not `r=fn(); print(r)` or `print(fn())`): Bart prints their formatted view{returned_media} automatically, including inside loops. Assigning suprresses the view{inline_media}. Assign only when Python processes the value. Use print() for computed values
 
 Group independent work when practical. Inspect results before dependent steps.
-For unfamiliar data, check sizes, keys and a small sample first. Filter or summarize large files and logs in Python before printing.
+Batch relevant source reads including tests and callers. For a repair, check a failing example through the public interface and a nearby case that should not change.
 
     read("SPEC.md", limit=80)
-    read("src/ledger.py", offset=40, limit=30)
-    run(["rg", "-n", r"retry|timeout", "src"], check=False, head=30){web_example}{mcp_example}
+    for path in sorted(Path("src").rglob("*.py"))[:3]: read(path, limit=30){web_example}{mcp_example}
 
-Use Python directly for computation and parsing, edit() or write() for changes, and run() for external programs. For uncertain dependencies, check shutil.which("cmd") or importlib.util.find_spec("module"). After editing an imported module, use importlib.reload(m) or test in a fresh process with run([sys.executable, ...], check=True).
+For unfamiliar data, inspect sizes, keys and a small sample first. Check results against an independent example or an input constraint.
+
+Use Python directly for computation and parsing; run project commands with literal argv. Check dependencies with shutil.which or importlib.util.find_spec. After editing an imported module, importlib.reload(m) or test with run([sys.executable, ...], check=True).
 
 Earlier effects survive runtime errors. Pass paths or cwd= instead of changing directory. Avoid shadowing cell, media, paste or history.
 When output is clipped, follow the continuation notice or use the saved files directly, e.g. read(cell[N].output, offset=-30).
@@ -203,19 +204,11 @@ fn files(modes: crate::provider::Modalities) -> String {
     format!(
         r#"@auto_display
 def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text | PathLike[str] | None:
-    """View a UTF-8 text file as numbered lines; returns the text itself, without numbers.
-
-        read("src/main.rs")                        # whole file
-        read("src/main.rs", offset=59, limit=59)   # lines 59-117: limit is a count, not an end line
-        read("server.log", offset=-40)             # last 40 lines (negative offset counts from end)
-        config = json.loads(read("config.json"))   # silent, for processing
-
-    Very long lines are shortened in the view only. Assign the result to get the full text.
-    Available media inputs: {supported}. A bare read sends a supported file in full.
-    Assignment keeps binary/media bytes local on `.data` (and its path on `os.fspath()`). Use read(media[1]) for a saved file. Line ranges require text.
-    If the file does not exist, prints [Bart read: <path>: file or symlink target not found]
-    (with nearby entries) and returns None without stopping the cell. Raises BartError on bare reads of unsupported binary files,
-    non-regular files, text over {data_mib} MiB or media over 32 MiB."""
+    """Numbered UTF-8 lines (≤{data_mib} MiB), returns original text. Negative offset counts from the end.
+    read("src/main.rs", offset=59, limit=20) shows lines 59–78. Long lines shorten only in the view.
+    Missing file prints nearby entries and returns None. Line ranges require text.
+    Bare read(media[1]) sends supported media (≤32 MiB). Assign to keep .data bytes local.
+    Available media inputs: {supported}."""
 
 @overload
 def edit(path: str | PathLike[str], old: str, new: str, replace_all: bool = False,
@@ -272,53 +265,22 @@ fn commands(escape: bool, mode: super::TurnMode) -> String {
         r#"@auto_display
 def run(argv: Sequence[str | PathLike[str]], *, check: bool, timeout: float = {default},
         head: int | None = None, tail: int | None = None,
-        cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{run_escape}) -> Result:
-    """Run one program and wait for it. argv is passed literally: no shell, no globbing.
-
-        run(["rg", "-n", r"TODO|FIXME", "src"], check=False)     # raw strings; check=False for probes (rg, grep, diff)
-        run(["make"], check=True, tail=20)                       # labeled exit code + last 20 lines of combined output
-        data = json.loads(run(["cargo", "metadata", "--format-version=1"], check=True).stdout)   # assigned: silent
-
-    The view is [Bart run: cell[N].run[M] exit E], then combined stdout and stderr.
-    head=/tail= select lines, shortening very long ones. By default large logs show the beginning and end.
-    For failures, a matching diagnostic from the omitted region may also appear.
-    An assigned Result has .output, .stdout and .stderr. Saved logs are Paths.
-    To filter a previous log, use lines = cell[N].run[M].read_text().splitlines().
-    check is required on every call: pass check=True to raise RunError and stop the cell on a
-    nonzero exit or signal (its .result holds the outcome and captured output; the error message
-    is its view), or check=False for probes to inspect an expected
-    nonzero result. A program that cannot start exits 127 (not found) or 126 (cannot execute). Timeouts and
-    unknown outcomes always raise.
-    bool(r) is true for exit 0.
-    A failing run whose view is not shown is reported after the cell's output.
-    The program starts in the session's working directory with the session's environment;
-    os.chdir and os.environ do not change that. cwd= selects a directory (relative paths
-    resolve from the session directory); env= overrides variables. Neither changes the
-    defaults for later commands or expands sandbox access.
-    The timeout ({min}-{max}s) is a safety limit. Processes the program leaves running become
-    a background job, named by r.retained_job.{run_doc}"""
+        cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None,
+        input: str | bytes | None = None{run_escape}) -> Result:
+    """Literal argv, no shell or globbing. Pass input= for stdin: UTF-8 or bytes ≤4 MiB then EOF, no added newline. Session defaults only.
+    run(["make", "test"], check=True, tail=20) shows exit and last 20 lines; by default long logs show both ends.
+    r = run(["git", "diff", "--quiet"], check=False) returns silently for inspection (failures noted after cell).
+    check is required. True raises RunError with .result on failure. False allows nonzero, including 127 not found and 126 cannot execute. Timeout ({min}..{max} seconds) or unknown outcome always raises.
+    cwd and env override session defaults for this call only. os.chdir and os.environ do not affect commands.
+    Surviving processes become a job at r.retained_job.{run_doc}"""
 
 def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
            cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{bg_escape}) -> Job:
-    """Start a command without waiting; prints [Bart job: job[ID] started].
-    build or print(build) shows [Bart job: job[ID] running] (or exit E), then its output so far.
-    Completion shows [Bart job: job[ID] exit 0 after 0.3s; make test].
-    Use it for long-running commands such as builds, tests, and servers, or for commands
-    that can run alongside other work.
-
-        build = bg_run(["cargo", "test", "--locked"])
-        server = bg_run(["npm", "run", "dev"], notify=r"listening on")
-
-    A message arrives when the job ends, and once when a captured stdout or stderr line
-    first matches notify (a Rust regex: no look-around or backreferences). Do independent
-    work while the job runs. Logs written directly to a file are not captured and cannot
-    trigger notify.
-    {ending}
-    Do not poll a background job with sleep loops, wait scripts, or repeated status checks.
-    Large job views show the beginning and end. Use read(job[ID], offset=-50) for more.
-    build.output/stdout/stderr raise until it ends.
-    build.kill() stops it. job[ID] is the same Job, also after an interpreter restart.
-    No shell and no time limit; cwd and env as in run.{bg_doc}"""
+    """Start without waiting. Same argv, cwd and env as run. No time limit.
+    build = bg_run(["make"]); build.id names job[ID] even after interpreter restart.
+    Bart notifies on completion and once on the first line matching notify (Rust regex, no look-around or backreferences).
+    Work independently meanwhile; do not poll or sleep. {ending}
+    Use build or read(job[ID], offset=-50) for progress. Result streams require completion. build.kill() stops it.{bg_doc}"""
 
 "#,
         min = super::execution::MIN_SECONDS,
