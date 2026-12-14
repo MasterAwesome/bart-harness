@@ -1,4 +1,7 @@
+mod symbols;
+
 use std::borrow::Cow;
+use symbols::symbol;
 
 use crate::tui::text::{Clean, width};
 
@@ -6,10 +9,22 @@ const MAX_BYTES: usize = 16 * 1024;
 const MAX_DEPTH: usize = 16;
 
 pub(super) fn present(source: &str) -> Clean {
+    render(source, false)
+}
+
+pub(super) fn display(source: &str) -> Clean {
+    render(source, true)
+}
+
+fn render(source: &str, display: bool) -> Clean {
     if !valid_source(source) {
         return Clean::new(source);
     }
-    let mut parser = Math { source, pos: 0 };
+    let mut parser = Math {
+        source,
+        pos: 0,
+        display,
+    };
     match parser.sequence(0, Stop::End) {
         Some((output, _)) if parser.pos == source.len() => Clean::new(&output),
         _ => Clean::new(source),
@@ -29,6 +44,7 @@ enum Stop {
     Brace,
     Cell,
     Right,
+    Index,
 }
 
 impl Stop {
@@ -37,6 +53,7 @@ impl Stop {
             Self::Cell => {
                 rest.starts_with('&') || rest.starts_with(r"\\") || rest.starts_with(r"\end{")
             }
+            Self::Index => rest.starts_with(']'),
             Self::Right => command_at(rest) == Some("right"),
             _ => false,
         }
@@ -46,6 +63,7 @@ impl Stop {
 struct Math<'a> {
     source: &'a str,
     pos: usize,
+    display: bool,
 }
 
 impl<'a> Math<'a> {
@@ -74,10 +92,25 @@ impl<'a> Math<'a> {
 
     fn argument(&mut self, depth: usize) -> Option<(String, bool)> {
         self.skip_space();
-        self.group(depth)
+        if self.peek() == Some('{') {
+            return self.group(depth);
+        }
+        let atom = self.atom(depth + 1)?;
+        let simple = atom.chars().count() == 1;
+        Some((atom.into_owned(), simple))
     }
 
-    fn text_argument(&mut self, depth: usize, roman: bool) -> Option<Cow<'a, str>> {
+    fn optional_index(&mut self, depth: usize) -> Option<String> {
+        self.skip_space();
+        if self.peek() != Some('[') {
+            return Some(String::new());
+        }
+        self.take();
+        let (index, _) = self.sequence(depth, Stop::Index)?;
+        (self.take()? == ']').then_some(index)
+    }
+
+    fn text_argument(&mut self, depth: usize) -> Option<Cow<'a, str>> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -100,18 +133,18 @@ impl<'a> Math<'a> {
                         Cow::Borrowed(&self.source[start..at])
                     });
                 }
-                '\\' if !roman => {
-                    let escaped = self.take()?;
-                    if !matches!(escaped, '_' | '%' | '#' | '$' | '&' | '{' | '}') {
-                        return None;
-                    }
+                '\\' => {
+                    let escaped = match self.take()? {
+                        c @ ('_' | '%' | '#' | '$' | '&' | '{' | '}') => c,
+                        ',' | ';' | ':' | ' ' => ' ',
+                        _ => return None,
+                    };
                     let output = output.get_or_insert_with(String::new);
                     output.push_str(&self.source[segment..at]);
                     output.push(escaped);
                     segment = self.pos;
                 }
-                c if roman && !(c.is_alphanumeric() || c.is_whitespace()) => return None,
-                '{' | '\\' | '_' | '^' | '$' | '%' | '#' | '&' => return None,
+                '{' | '_' | '^' | '$' | '%' | '#' | '&' => return None,
                 _ => {}
             }
         }
@@ -121,7 +154,6 @@ impl<'a> Math<'a> {
         if depth > MAX_DEPTH {
             return None;
         }
-        let sequence_start = self.pos;
         let mut out = String::new();
         let mut units = 0usize;
         let mut simple = true;
@@ -153,41 +185,43 @@ impl<'a> Math<'a> {
                     superscript |= c == '^';
                     subscript |= c == '_';
                     self.take();
+                    self.skip_space();
+                    let display = std::mem::take(&mut self.display);
                     let body = if self.peek() == Some('{') {
                         Cow::Owned(self.group(depth + 1)?.0)
                     } else {
-                        if self
-                            .peek()
-                            .is_none_or(|c| c.is_whitespace() || "+-=*/".contains(c))
-                        {
-                            return None;
-                        }
                         self.atom(depth + 1)?
                     };
                     if body.is_empty() {
                         return None;
                     }
-                    push_script(&mut out, c, &body);
+                    self.display = display;
+                    push_script(&mut out, c, &body, self.peek());
                     continue;
                 }
                 '\\' => {
-                    let start = self.pos;
                     let command = command_at(rest);
-                    let fraction = matches!(command, Some("frac" | "tfrac" | "dfrac"));
+                    if let Some(
+                        cmd @ ("displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle"
+                        | "limits" | "nolimits" | "displaylimits"),
+                    ) = command
+                    {
+                        self.pos += 1 + cmd.len();
+                        self.skip_space();
+                        continue;
+                    }
+                    let fraction = matches!(command, Some("frac" | "tfrac" | "dfrac" | "cfrac"));
                     self.pos += 1;
                     let atom = self.command(depth + 1, command)?;
                     let adjacent = fraction && {
-                        let previous = self.source[sequence_start..start]
-                            .chars()
-                            .rev()
-                            .find(|c| !c.is_whitespace());
+                        let previous = out.chars().rev().find(|c| !c.is_whitespace());
                         let rest = self.source[self.pos..].trim_start();
-                        previous.is_some_and(|c| !"+-=([{,<>".contains(c))
+                        previous.is_some_and(|c| !"+-−=([{,<>".contains(c))
                             || (!stop.at_boundary(rest)
                                 && rest
                                     .chars()
                                     .next()
-                                    .is_some_and(|c| !"+-=)]},<>".contains(c)))
+                                    .is_some_and(|c| !"+-−=)]},<>".contains(c)))
                     };
                     if adjacent {
                         out.push('(');
@@ -198,14 +232,18 @@ impl<'a> Math<'a> {
                     }
                     units += 1;
                     simple &= atom.chars().nth(1).is_none() && !atom.is_empty()
-                        || matches!(command, Some("sqrt" | "mathbb"));
+                        || command == Some("sqrt");
                 }
                 _ => {
                     if depth == MAX_DEPTH {
                         return None;
                     }
-                    let literal = self.literal_run()?;
-                    out.push_str(literal);
+                    let literal = self.literal_run(stop)?;
+                    if self.display && !matches!(stop, Stop::Cell | Stop::Index) {
+                        push_display_literal(&mut out, literal, self.peek());
+                    } else {
+                        out.push_str(literal);
+                    }
                     let trimmed = literal.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -224,22 +262,28 @@ impl<'a> Math<'a> {
         (stop == Stop::End).then_some((out, simple && units == 1))
     }
 
-    fn literal_run(&mut self) -> Option<&'a str> {
+    fn literal_run(&mut self, stop: Stop) -> Option<&'a str> {
         let rest = &self.source[self.pos..];
         let len = rest
             .bytes()
             .take_while(|b| {
-                !matches!(
-                    b,
-                    b'\\' | b'{' | b'}' | b'^' | b'_' | b'&' | b'#' | b'%' | b'$'
-                )
+                !(stop == Stop::Index && *b == b']'
+                    || matches!(
+                        b,
+                        b'\\' | b'{' | b'}' | b'^' | b'_' | b'&' | b'#' | b'%' | b'$'
+                    ))
             })
             .count();
         if len == 0 {
             return None;
         }
         self.pos += len;
-        Some(&rest[..len])
+        let (literal, tail) = rest.split_at(len);
+        if stop == Stop::Cell && stop.at_boundary(tail) {
+            Some(literal.trim_end())
+        } else {
+            Some(literal)
+        }
     }
 
     fn atom(&mut self, depth: usize) -> Option<Cow<'a, str>> {
@@ -256,6 +300,37 @@ impl<'a> Math<'a> {
             };
         }
         self.command(depth, command_at(&self.source[start..]))
+    }
+
+    fn fraction(&mut self, depth: usize) -> Option<String> {
+        let (numerator, numerator_simple) = self.argument(depth + 1)?;
+        let (denominator, denominator_simple) = self.argument(depth + 1)?;
+        if numerator.is_empty() || denominator.is_empty() {
+            return None;
+        }
+        let mut fraction = String::with_capacity(
+            numerator.len()
+                + denominator.len()
+                + 1
+                + if numerator_simple { 0 } else { 2 }
+                + if denominator_simple { 0 } else { 2 },
+        );
+        if !numerator_simple {
+            fraction.push('(');
+        }
+        fraction.push_str(&numerator);
+        if !numerator_simple {
+            fraction.push(')');
+        }
+        fraction.push('/');
+        if !denominator_simple {
+            fraction.push('(');
+        }
+        fraction.push_str(&denominator);
+        if !denominator_simple {
+            fraction.push(')');
+        }
+        Some(fraction)
     }
 
     fn command(&mut self, depth: usize, command: Option<&'a str>) -> Option<Cow<'a, str>> {
@@ -280,11 +355,14 @@ impl<'a> Math<'a> {
         };
         self.pos += command.len();
         let symbol = match command {
-            "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
-            | "sinh" | "cosh" | "tanh" | "ln" | "log" | "exp" | "lim" | "min" | "max" | "sup"
-            | "inf" | "det" | "dim" | "gcd" | "ker" | "arg" => command,
-            "quad" => " ",
             "qquad" => "  ",
+            "quad" | "enspace" | "enskip" | "thinspace" | "medspace" | "thickspace" | "space"
+            | "nobreakspace" => " ",
+            "negthinspace" | "negmedspace" | "negthickspace" => "",
+            "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
+            | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" | "middle" => {
+                self.delimiter()?
+            }
             "left" => {
                 let left = self.delimiter()?;
                 let (body, _) = self.sequence(depth, Stop::Right)?;
@@ -292,98 +370,115 @@ impl<'a> Math<'a> {
                 return Some(format!("{left}{body}{}", self.delimiter()?).into());
             }
             "begin" => return Some(self.grid(depth)?.compact().into()),
-            "dot" | "ddot" | "hat" | "widehat" | "bar" | "overline" | "vec" | "tilde"
-            | "widetilde" => {
-                self.skip_space();
-                let body = if self.peek() == Some('{') {
-                    self.argument(depth)?.0
-                } else {
-                    self.atom(depth + 1)?.into_owned()
-                };
-                let (name, mark) = match command {
-                    "dot" => ("dot", '\u{307}'),
-                    "ddot" => ("ddot", '\u{308}'),
-                    "hat" | "widehat" => ("hat", '\u{302}'),
-                    "bar" | "overline" => ("bar", '\u{304}'),
-                    "vec" => ("vec", '\u{20d7}'),
-                    _ => ("tilde", '\u{303}'),
-                };
-                return Some(
-                    if body.chars().count() == 1 && !body.trim().is_empty() {
-                        format!("{body}{mark}")
-                    } else {
-                        format!("{name}({body})")
-                    }
-                    .into(),
-                );
-            }
-            "frac" | "tfrac" | "dfrac" => {
-                let (numerator, numerator_simple) = self.argument(depth + 1)?;
-                let (denominator, denominator_simple) = self.argument(depth + 1)?;
-                if numerator.is_empty() || denominator.is_empty() {
-                    return None;
-                }
-                let mut fraction = String::with_capacity(
-                    numerator.len()
-                        + denominator.len()
-                        + 1
-                        + if numerator_simple { 0 } else { 2 }
-                        + if denominator_simple { 0 } else { 2 },
-                );
-                if !numerator_simple {
-                    fraction.push('(');
-                }
-                fraction.push_str(&numerator);
-                if !numerator_simple {
-                    fraction.push(')');
-                }
-                fraction.push('/');
-                if !denominator_simple {
-                    fraction.push('(');
-                }
-                fraction.push_str(&denominator);
-                if !denominator_simple {
-                    fraction.push(')');
-                }
-                return Some(Cow::Owned(fraction));
+            "frac" | "tfrac" | "dfrac" | "cfrac" => {
+                return Some(self.fraction(depth)?.into());
             }
             "sqrt" => {
-                let (body, _) = self.argument(depth + 1)?;
+                let index = self.optional_index(depth)?;
+                let (body, _) = self.argument(depth)?;
                 if body.is_empty() {
                     return None;
                 }
-                return Some(Cow::Owned(format!("√({body})")));
-            }
-            "text" | "mathrm" | "operatorname" => {
-                let body = self.text_argument(depth + 1, command != "text")?;
-                if command != "operatorname"
-                    && self.source[self.pos..]
-                        .trim_start_matches(char::is_whitespace)
-                        .starts_with(['^', '_'])
-                {
-                    return None;
+                let mut root = String::new();
+                if !index.is_empty() {
+                    push_script(&mut root, '^', &index, None);
                 }
-                return Some(body);
+                return Some(format!("{root}√({body})").into());
             }
-            "mathbb" => {
+            "binom" | "dbinom" | "tbinom" => {
+                let (n, _) = self.argument(depth)?;
+                let (k, _) = self.argument(depth)?;
+                return Some(format!("binom({n}, {k})").into());
+            }
+            "xrightarrow" | "xleftarrow" => {
+                let mut arrow = String::from(if command == "xrightarrow" {
+                    "⟶"
+                } else {
+                    "⟵"
+                });
+                let index = self.optional_index(depth)?;
+                let (label, _) = self.argument(depth)?;
+                if !index.is_empty() {
+                    let next = if label.is_empty() {
+                        self.peek()
+                    } else {
+                        Some('^')
+                    };
+                    push_script(&mut arrow, '_', &index, next);
+                }
+                if !label.is_empty() {
+                    push_script(&mut arrow, '^', &label, self.peek());
+                }
+                return Some(arrow.into());
+            }
+            "overset" | "underset" | "stackrel" => {
+                let (label, _) = self.argument(depth)?;
+                let (mut body, _) = self.argument(depth)?;
+                push_script(
+                    &mut body,
+                    if command == "underset" { '_' } else { '^' },
+                    &label,
+                    self.peek(),
+                );
+                return Some(body.into());
+            }
+            "text" | "textrm" | "textnormal" | "textit" | "textbf" | "textsf" | "texttt"
+            | "emph" | "mbox" => return self.text_argument(depth),
+            "operatorname" | "operatornamewithlimits" => {
                 self.skip_space();
-                if self.take()? != '{' {
-                    return None;
+                if self.peek() == Some('*') {
+                    self.take();
                 }
-                let letter = self.take()?;
-                if self.take()? != '}' {
-                    return None;
-                }
-                return Some(Cow::Borrowed(match letter {
-                    'N' => "ℕ",
-                    'Z' => "ℤ",
-                    'Q' => "ℚ",
-                    'R' => "ℝ",
-                    'C' => "ℂ",
-                    _ => return None,
-                }));
+                return self.text_argument(depth);
             }
-            _ => symbol(command)?,
+            "mathrm" | "mathnormal" | "mathop" | "mathord" | "mathbin" | "mathrel" | "mathopen"
+            | "mathclose" | "mathpunct" | "mathinner" => {
+                return Some(self.argument(depth)?.0.into());
+            }
+            "phantom" | "hphantom" | "vphantom" => {
+                let (body, _) = self.argument(depth)?;
+                if command == "vphantom" {
+                    return Some(Cow::Borrowed(""));
+                }
+                return Some(" ".repeat(width(&body)).into());
+            }
+            "cancelto" => {
+                let (target, _) = self.argument(depth)?;
+                let (body, _) = self.argument(depth)?;
+                return Some(format!("cancel({body} → {target})").into());
+            }
+            "not" => return symbols::negate(&self.argument(depth)?.0).map(Cow::Owned),
+            _ => {
+                if let Some(glyph) = symbol(command) {
+                    return Some(Cow::Borrowed(glyph));
+                }
+                if let Some((name, mark)) = symbols::accent(command) {
+                    let (body, _) = self.argument(depth)?;
+                    if name == "underline" && body.trim().is_empty() {
+                        return Some("_".repeat(width(&body)).into());
+                    }
+                    return Some(
+                        if body.chars().count() == 1 && !body.trim().is_empty() {
+                            format!("{body}{mark}")
+                        } else {
+                            format!("{name}({body})")
+                        }
+                        .into(),
+                    );
+                }
+                if let Some((left, right)) = symbols::wrapper(command) {
+                    let (body, _) = self.argument(depth)?;
+                    return Some(format!("{left}{body}{right}").into());
+                }
+                let alphabet = symbols::alphabet(command)?;
+                let (body, _) = self.argument(depth)?;
+                return Some(
+                    body.chars()
+                        .map(|c| alphabet.styled(c))
+                        .collect::<String>()
+                        .into(),
+                );
+            }
         };
         Some(Cow::Borrowed(symbol))
     }
@@ -393,121 +488,6 @@ fn command_at(source: &str) -> Option<&str> {
     let rest = source.strip_prefix('\\')?;
     let len = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
     (len > 0).then(|| &rest[..len])
-}
-
-fn symbol(command: &str) -> Option<&'static str> {
-    Some(match command {
-        "div" => "÷",
-        "times" => "×",
-        "cdot" => "·",
-        "dots" | "ldots" => "…",
-        "cdots" => "⋯",
-        "vdots" => "⋮",
-        "ddots" => "⋱",
-        "pm" => "±",
-        "mp" => "∓",
-        "le" | "leq" => "≤",
-        "ge" | "geq" => "≥",
-        "ne" | "neq" => "≠",
-        "approx" => "≈",
-        "equiv" => "≡",
-        "in" => "∈",
-        "notin" => "∉",
-        "subset" => "⊂",
-        "subseteq" => "⊆",
-        "cup" => "∪",
-        "cap" => "∩",
-        "emptyset" => "∅",
-        "to" | "rightarrow" => "→",
-        "leftarrow" | "gets" => "←",
-        "leftrightarrow" => "↔",
-        "Rightarrow" | "implies" => "⇒",
-        "infty" => "∞",
-        "sum" => "∑",
-        "prod" => "∏",
-        "int" => "∫",
-        "alpha" => "α",
-        "beta" => "β",
-        "gamma" => "γ",
-        "delta" => "δ",
-        "epsilon" => "ϵ",
-        "theta" => "θ",
-        "lambda" => "λ",
-        "mu" => "μ",
-        "pi" => "π",
-        "rho" => "ρ",
-        "sigma" => "σ",
-        "tau" => "τ",
-        "phi" => "ϕ",
-        "omega" => "ω",
-        "Gamma" => "Γ",
-        "Delta" => "Δ",
-        "Theta" => "Θ",
-        "Lambda" => "Λ",
-        "Pi" => "Π",
-        "Sigma" => "Σ",
-        "Phi" => "Φ",
-        "Omega" => "Ω",
-        "partial" => "∂",
-        "nabla" => "∇",
-        "forall" => "∀",
-        "exists" => "∃",
-        "nexists" => "∄",
-        "subsetneq" => "⊊",
-        "supset" => "⊃",
-        "supseteq" => "⊇",
-        "otimes" => "⊗",
-        "oplus" => "⊕",
-        "land" => "∧",
-        "lor" => "∨",
-        "neg" => "¬",
-        "propto" => "∝",
-        "sim" => "∼",
-        "simeq" => "≃",
-        "cong" => "≅",
-        "ll" => "≪",
-        "gg" => "≫",
-        "mapsto" => "↦",
-        "uparrow" => "↑",
-        "downarrow" => "↓",
-        "Leftarrow" => "⇐",
-        "Leftrightarrow" | "iff" => "⇔",
-        "oint" => "∮",
-        "iint" => "∬",
-        "bigcup" => "⋃",
-        "bigcap" => "⋂",
-        "perp" => "⊥",
-        "parallel" => "∥",
-        "setminus" => "∖",
-        "zeta" => "ζ",
-        "eta" => "η",
-        "iota" => "ι",
-        "kappa" => "κ",
-        "nu" => "ν",
-        "xi" => "ξ",
-        "upsilon" => "υ",
-        "chi" => "χ",
-        "psi" => "ψ",
-        "Xi" => "Ξ",
-        "Upsilon" => "Υ",
-        "Psi" => "Ψ",
-        "varepsilon" => "ε",
-        "vartheta" => "ϑ",
-        "varpi" => "ϖ",
-        "varrho" => "ϱ",
-        "varsigma" => "ς",
-        "varphi" => "φ",
-        "varkappa" => "ϰ",
-        "langle" => "⟨",
-        "rangle" => "⟩",
-        "lceil" => "⌈",
-        "rceil" => "⌉",
-        "lfloor" => "⌊",
-        "rfloor" => "⌋",
-        "vert" | "lvert" | "rvert" => "|",
-        "Vert" | "lVert" | "rVert" => "‖",
-        _ => return None,
-    })
 }
 
 const fn script_map<const N: usize>(keys: &[u8; N], values: [char; N]) -> [char; 128] {
@@ -520,13 +500,40 @@ const fn script_map<const N: usize>(keys: &[u8; N], values: [char; N]) -> [char;
     table
 }
 
-fn push_script(out: &mut String, marker: char, body: &str) {
+fn push_display_literal(out: &mut String, literal: &str, next: Option<char>) {
+    let mut chars = literal.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !matches!(c, '+' | '-' | '=') {
+            out.push(c);
+            continue;
+        }
+        let right = chars.peek().copied().or(next);
+        let exponent_sign = c != '='
+            && right.is_some_and(|d| d.is_ascii_digit())
+            && out
+                .strip_suffix(['e', 'E'])
+                .is_some_and(|prefix| prefix.ends_with(|d: char| d.is_ascii_digit()));
+        if !exponent_sign
+            && out.ends_with(|left: char| left.is_alphanumeric() || ")]}⟩⟧|‖∞".contains(left))
+            && right.is_some_and(|c| c.is_alphanumeric() || "([{\\|".contains(c))
+        {
+            out.push(' ');
+            out.push(if c == '-' { '−' } else { c });
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+fn push_script(out: &mut String, marker: char, body: &str, next: Option<char>) {
     const SUPERSCRIPT: [char; 128] = script_map(
-        b"0123456789+-=()abcdefghijklmnoprstuvwxyz",
+        b"0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW",
         [
             '⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹', '⁺', '⁻', '⁼', '⁽', '⁾', 'ᵃ', 'ᵇ',
             'ᶜ', 'ᵈ', 'ᵉ', 'ᶠ', 'ᵍ', 'ʰ', 'ⁱ', 'ʲ', 'ᵏ', 'ˡ', 'ᵐ', 'ⁿ', 'ᵒ', 'ᵖ', 'ʳ', 'ˢ', 'ᵗ',
-            'ᵘ', 'ᵛ', 'ʷ', 'ˣ', 'ʸ', 'ᶻ',
+            'ᵘ', 'ᵛ', 'ʷ', 'ˣ', 'ʸ', 'ᶻ', 'ᴬ', 'ᴮ', 'ᴰ', 'ᴱ', 'ᴳ', 'ᴴ', 'ᴵ', 'ᴶ', 'ᴷ', 'ᴸ', 'ᴹ',
+            'ᴺ', 'ᴼ', 'ᴾ', 'ᴿ', 'ᵀ', 'ᵁ', 'ⱽ', 'ᵂ',
         ],
     );
     const SUBSCRIPT: [char; 128] = script_map(
@@ -536,25 +543,57 @@ fn push_script(out: &mut String, marker: char, body: &str) {
             'ₕ', 'ᵢ', 'ⱼ', 'ₖ', 'ₗ', 'ₘ', 'ₙ', 'ₒ', 'ₚ', 'ᵣ', 'ₛ', 'ₜ', 'ᵤ', 'ᵥ', 'ₓ',
         ],
     );
+    if marker == '^' && body.chars().all(|c| matches!(c, '*' | '∗')) {
+        out.extend(body.chars().map(|_| '*'));
+        return;
+    }
     let map = if marker == '^' {
         &SUPERSCRIPT
     } else {
         &SUBSCRIPT
     };
     let start = out.len();
-    for byte in body.bytes() {
-        if let Some(&ch) = map.get(usize::from(byte))
-            && ch != '\0'
-        {
-            out.push(ch);
-        } else {
+    for c in body.chars() {
+        let ch = match (marker, c) {
+            ('^', '−') => '⁻',
+            ('_', '−') => '₋',
+            ('^', '∘' | '°') => '°',
+            ('^', '′' | '″' | '‴' | '†' | '‡') => c,
+            ('^', 'α') => 'ᵅ',
+            ('^', 'β') => 'ᵝ',
+            ('^', 'γ') => 'ᵞ',
+            ('^', 'δ') => 'ᵟ',
+            ('^', 'θ') => 'ᶿ',
+            ('^', 'ι') => 'ᶥ',
+            ('^', 'φ') => 'ᵠ',
+            ('^', 'χ') => 'ᵡ',
+            ('_', 'β') => 'ᵦ',
+            ('_', 'γ') => 'ᵧ',
+            ('_', 'ρ') => 'ᵨ',
+            ('_', 'φ') => 'ᵩ',
+            ('_', 'χ') => 'ᵪ',
+            _ => u8::try_from(c)
+                .ok()
+                .and_then(|b| map.get(usize::from(b)))
+                .copied()
+                .unwrap_or('\0'),
+        };
+        if ch == '\0' {
             out.truncate(start);
             out.push(marker);
+            if marker == '_'
+                && body.chars().all(char::is_alphanumeric)
+                && !next.is_some_and(|c| c.is_alphanumeric() || c == '\\')
+            {
+                out.push_str(body);
+                return;
+            }
             out.push('(');
             out.push_str(body);
             out.push(')');
             return;
         }
+        out.push(ch);
     }
 }
 
@@ -564,16 +603,18 @@ impl<'a> Math<'a> {
         let rest = &self.source[self.pos..];
         if let Some(cmd) = command_at(rest) {
             self.pos += 1 + cmd.len();
-            self.skip_space();
             return match cmd {
-                "lbrace" => Some("{"),
-                "rbrace" => Some("}"),
-                "langle" | "rangle" | "lceil" | "rceil" | "lfloor" | "rfloor" | "vert" | "Vert"
-                | "lVert" | "rVert" | "lvert" | "rvert" => symbol(cmd),
+                "lbrace" | "rbrace" | "langle" | "rangle" | "lceil" | "rceil" | "lfloor"
+                | "rfloor" | "vert" | "Vert" | "lVert" | "rVert" | "lvert" | "rvert" | "lbrack"
+                | "rbrack" | "lparen" | "rparen" | "llbracket" | "rrbracket" | "lgroup"
+                | "rgroup" | "backslash" | "uparrow" | "downarrow" | "updownarrow" | "Uparrow"
+                | "Downarrow" | "Updownarrow" | "mid" | "parallel" => symbol(cmd),
                 _ => None,
             };
         }
         Some(match self.take()? {
+            '<' => "⟨",
+            '>' => "⟩",
             '(' => "(",
             ')' => ")",
             '[' => "[",
@@ -596,8 +637,10 @@ impl<'a> Math<'a> {
         let rest = self.source[self.pos..].strip_prefix('{')?;
         let (env, _) = rest.split_once('}')?;
         let (left, right) = match env {
-            "matrix" | "aligned" => ("", ""),
+            "array" | "smallmatrix" | "matrix" | "aligned" | "align" | "align*" | "split"
+            | "gathered" | "gather" | "gather*" | "equation" | "equation*" => ("", ""),
             "pmatrix" => ("(", ")"),
+            "Bmatrix" => ("{", "}"),
             "bmatrix" => ("[", "]"),
             "vmatrix" => ("|", "|"),
             "Vmatrix" => ("‖", "‖"),
@@ -605,12 +648,21 @@ impl<'a> Math<'a> {
             _ => return None,
         };
         self.pos += env.len() + 2;
+        if env == "array" {
+            self.skip_space();
+            let (columns, _) = self.source[self.pos..].strip_prefix('{')?.split_once('}')?;
+            if columns.trim().is_empty() || !columns.chars().all(|c| "lcr ".contains(c)) {
+                return None;
+            }
+            self.pos += columns.len() + 2;
+        }
         let end = format!(r"\end{{{env}}}");
         let mut rows = Vec::new();
         let mut row = Vec::new();
         loop {
+            self.skip_space();
             let (cell, _) = self.sequence(depth, Stop::Cell)?;
-            row.push(Clean::new(cell.trim()).replace('\n', " "));
+            row.push(Clean::new(&cell).replace('\n', " "));
             let rest = &self.source[self.pos..];
             if rest.starts_with('&') {
                 self.pos += 1;
@@ -648,12 +700,15 @@ struct Grid<'a> {
 
 impl Grid<'_> {
     fn compact(&self) -> String {
-        let join = if matches!(self.env, "aligned" | "cases") {
+        let join = if matches!(
+            self.env,
+            "array" | "aligned" | "cases" | "align" | "align*" | "split"
+        ) {
             " "
         } else {
             ", "
         };
-        let (left, right) = if self.env == "matrix" {
+        let (left, right) = if matches!(self.env, "matrix" | "smallmatrix") {
             ("[", "]")
         } else {
             (self.left, self.right)
@@ -706,9 +761,13 @@ impl Grid<'_> {
                 ("bmatrix", _) if i == 0 => ("⎡", "⎤"),
                 ("bmatrix", _) if i + 1 == self.rows.len() => ("⎣", "⎦"),
                 ("bmatrix", _) => ("⎢", "⎥"),
+                ("Bmatrix", _) if i == 0 => ("⎧", "⎫"),
+                ("Bmatrix", _) if i + 1 == self.rows.len() => ("⎩", "⎭"),
+                ("Bmatrix", _) if middle => ("⎨", "⎬"),
+                ("Bmatrix", _) => ("⎪", "⎪"),
                 ("cases", _) if i == 0 => ("⎧", ""),
                 ("cases", _) if i + 1 == self.rows.len() => ("⎩", ""),
-                ("cases", _) if i == self.rows.len() / 2 => ("⎨", ""),
+                ("cases", _) if middle => ("⎨", ""),
                 ("cases", _) => ("⎪", ""),
                 _ => (self.left, self.right),
             };
@@ -743,12 +802,14 @@ pub(super) fn display_grid(source: &str) -> Option<(Clean, Clean)> {
     }
     let mut before = Math {
         source: prefix,
+        display: false,
         pos: 0,
     };
     let (prefix, _) = before.sequence(0, Stop::End)?;
     let mut parser = Math {
         source,
         pos: source.len() - rest.len() - 1,
+        display: false,
     };
     let grid = parser.grid(1)?;
     let suffix = &source[parser.pos..];

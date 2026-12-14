@@ -413,7 +413,7 @@ fn inline(nodes: &[Node<'_>], style: Style, out: &mut Vec<Span<'static>>) {
                     style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::DisplayMath(text) => out.push(Span::styled(
-                    format!("\n{}\n", math::present(text.trim_matches('\n'))),
+                    format!("\n{}\n", math::display(text.trim_matches('\n'))),
                     style.fg(super::theme().color(Ink::Code)),
                 )),
                 Event::FootnoteReference(label) => out.push(Span::styled(
@@ -570,7 +570,7 @@ fn prose(tag: &Tag<'_>, children: &[Node<'_>]) -> Vec<RenderRow> {
                 })))
             } else {
                 RenderRow::text(
-                    Line::from(Span::styled(math::present(source), style)),
+                    Line::from(Span::styled(math::display(source), style)),
                     Plain,
                 )
             };

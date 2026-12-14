@@ -963,3 +963,51 @@ fn inner_grid_table_preserves_alignment_for_header_only_and_complex_graphemes() 
         3
     );
 }
+
+#[test]
+fn math_renders_symbols_scripts_and_fractions() {
+    assert_eq!(&*math::present(r"\frac12"), "1/2");
+    assert_eq!(&*math::present(r"\displaystyle \frac{1}{2}"), "1/2");
+    assert_eq!(&*math::present(r"x = \displaystyle \frac{1}{2}"), "x = 1/2");
+    assert_eq!(&*math::present(r"x\displaystyle \frac12"), "x(1/2)");
+    assert_eq!(&*math::present(r"\sqrt[3]8"), "³√(8)");
+    assert_eq!(&*math::present(r"\sum\limits_{i=1}^n i"), "∑ᵢ₌₁ⁿ i");
+    assert_eq!(
+        &*math::present(r"90^\circ + x^T + a_\beta"),
+        "90° + xᵀ + aᵦ"
+    );
+    assert_eq!(&*math::present(r"\mathbb{R} \ni \mathbf{\alpha}"), "ℝ ∋ 𝛂");
+    assert_eq!(
+        &*math::present(r"\hat x + \overline{AB} + \boxed{42}"),
+        "x\u{302} + bar(AB) + ⟦42⟧"
+    );
+    assert_eq!(
+        &*math::present(r"x \not\in S \land a \not\mid b \land x \not\approx y"),
+        "x ∉ S ∧ a ∤ b ∧ x ≉ y"
+    );
+}
+
+#[test]
+fn math_preserves_spacing_around_named_delimiters() {
+    assert_eq!(
+        &*math::present(r"\operatorname *{arg\,max} f + \left\langle u, v \right\rangle + 1"),
+        "arg max f + ⟨ u, v ⟩ + 1"
+    );
+}
+
+#[test]
+fn math_grids_render_compact_and_aligned_rows() {
+    let (compact, aligned) =
+        math::display_grid(r"\begin{array}{cc} 1 & 2 \\ 3 & 4 \end{array}").expect("array grid");
+    assert_eq!(&*compact, "1 2; 3 4");
+    assert_eq!(&*aligned, "1  2\n3  4");
+    let (_, braced) = math::display_grid(r"\begin{Bmatrix} 1 & 2 \\ 3 & 4 \\ 5 & 6 \end{Bmatrix}")
+        .expect("Bmatrix grid");
+    assert_eq!(&*braced, "⎧1  2⎫\n⎨3  4⎬\n⎩5  6⎭");
+}
+
+#[test]
+fn math_preserves_unknown_or_incomplete_source() {
+    assert_eq!(&*math::present(r"\unknowncmd{x}"), r"\unknowncmd{x}");
+    assert_eq!(&*math::present(r"\left( x"), r"\left( x");
+}
