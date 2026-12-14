@@ -118,6 +118,11 @@ def {}(prompt: str{references}) -> list[Path]:
 }
 
 fn header(surface: &Surface) -> String {
+    let (returned_media, inline_media) = if surface.mcp && surface.modalities.any_input() {
+        (" and any returned media", " and skips inline media")
+    } else {
+        ("", "")
+    };
     let wait_note = if surface.mode.one_turn() {
         " or job.wait()"
     } else {
@@ -159,7 +164,7 @@ fn header(surface: &Surface) -> String {
 Use synchronous Python without IPython syntax or top-level await. Variables, functions and imports persist until the interpreter restarts.
 Already available: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
 
-Call @auto_display helpers as standalone statements to see their formatted results, including inside loops. Assign a result to process it in Python or keep large data out of context. Use print() for computed values.
+Call @auto_display helpers bare as standalone statements not (not `r=fn(); print(r)` or `print(fn())`): Bart prints their formatted view{returned_media} automatically, including inside loops. Assigning suprresses the view{inline_media}. Assign only when Python processes the value. Use print() for computed values
 
 Group independent work when practical. Inspect results before dependent steps.
 For unfamiliar data, check sizes, keys and a small sample first. Filter or summarize large files and logs in Python before printing.
