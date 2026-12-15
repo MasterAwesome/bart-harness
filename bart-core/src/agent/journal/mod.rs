@@ -6,7 +6,7 @@ use crate::{
     record::{Meta, PendingWrite, RecordedPrompt, Recorder},
 };
 
-pub(super) const MAX_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_HISTORY_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Restored {
