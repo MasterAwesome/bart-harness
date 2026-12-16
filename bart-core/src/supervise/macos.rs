@@ -39,12 +39,14 @@ impl Tracker {
                 WaitId::Pid(root),
                 WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
             ) {
-                Ok(Some(status)) => {
+                Ok(status) => {
+                    let Some(code) = status.as_ref().and_then(raw) else {
+                        return Ok(None);
+                    };
                     self.exited = true;
                     self.next_query = Instant::now();
-                    return raw(&status).map(Some);
+                    return Ok(Some(code));
                 }
-                Ok(None) => return Ok(None),
                 Err(rustix::io::Errno::INTR) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -125,12 +127,10 @@ fn group_live(root: Pid) -> io::Result<bool> {
     Ok(false)
 }
 
-fn raw(status: &WaitIdStatus) -> io::Result<i32> {
+fn raw(status: &WaitIdStatus) -> Option<i32> {
     if let Some(code) = status.exit_status() {
-        return Ok(code << 8);
+        return Some(code << 8);
     }
-    let signal = status
-        .terminating_signal()
-        .ok_or_else(|| io::Error::other("invalid target status"))?;
-    Ok(signal | if status.dumped() { 0x80 } else { 0 })
+    let signal = status.terminating_signal()?;
+    Some(signal | if status.dumped() { 0x80 } else { 0 })
 }
