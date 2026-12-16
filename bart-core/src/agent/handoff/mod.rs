@@ -7,7 +7,7 @@ use crate::{
     provider,
 };
 
-const MAX_SUMMARY_BYTES: usize = 32_000;
+const MAX_SUMMARY_BYTES: usize = 65_536;
 const MIN_OUTPUT_TOKENS: u64 = 128;
 const CHECKPOINT_OVERHEAD: u64 = 512;
 const PROMPT_BASE: &str = "\
@@ -256,7 +256,7 @@ impl Preflight {
         let overhead = compact::base(input.instructions)
             + ((crate::history::encoded_len(&prompt)
                 + tool_bytes
-                + "\nOutput budget: 8192 tokens.".len()) as u64)
+                + "\nOutput budget: 16384 tokens.".len()) as u64)
                 .div_ceil(4)
             + CHECKPOINT_OVERHEAD;
         let fixed = part
@@ -266,7 +266,7 @@ impl Preflight {
             .map(compact::estimate)
             .fold(compact::base(input.instructions), u64::saturating_add);
         let available = self.window.saturating_sub(overhead);
-        let planned_output = (available / 4).min(self.window / 8).min(8192).min(
+        let planned_output = (available / 4).min(self.window / 8).min(16_384).min(
             self.budget
                 .saturating_sub(fixed)
                 .saturating_sub(CHECKPOINT_OVERHEAD),
