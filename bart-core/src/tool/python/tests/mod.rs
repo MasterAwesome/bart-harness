@@ -1500,6 +1500,101 @@ async fn edit_replaces_exactly_or_fails_without_writing() {
 }
 
 #[tokio::test]
+async fn edit_ranges_select_exactly_one_match_and_preserve_surrounding_bytes() {
+    let dir = TempDir::new("edit-ranges");
+    let context = files(dir.path());
+    text(
+        &context,
+        r"
+for original, old, expected in [
+    (b'x\nx\nx\n', 'x', [(1, 1), (2, 2), (3, 3)]),
+    (b'h\r\na\r\nb\r\na\r\nb\r\nend', 'a\nb\n', [(2, 3), (4, 5)]),
+    (b'a\na\na\n', 'a\na', [(1, 2), (2, 3)]),
+    (b'x x', 'x', []),
+    (b'ababa', 'aba', []),
+    (b'x\n' * 30, 'x', []),
+]:
+    path = Path('input')
+    path.write_bytes(original)
+    try:
+        edit(path, old, 'new')
+    except BartError as e:
+        ranges = [tuple(map(int, pair)) for pair in re.findall(r'within=\((\d+),(\d+)\)', str(e))]
+        if original == b'a\na\na\n':
+            assert 'replace_all=True' not in str(e)
+    else:
+        raise AssertionError('ambiguous edit succeeded')
+    assert path.read_bytes() == original and ranges == expected
+    for first, last in ranges:
+        path.write_bytes(original)
+        edit(path, old, 'new', within=(first, last))
+        lines = original.splitlines(keepends=True)
+        needle = old.encode().replace(b'\n', b'\r\n') if b'\r\n' in original else old.encode()
+        selected = b''.join(lines[first-1:last]).replace(needle, b'new')
+        assert path.read_bytes() == b''.join(lines[:first-1] + [selected] + lines[last:])
+write('scoped', 'x\nx\nx\nx')
+try:
+    edit('scoped', 'x', 'y', within=(2, 3))
+except BartError as e:
+    assert 'replace_all=True, within=(2,3)' in str(e)
+else:
+    raise AssertionError('ambiguous scoped edit succeeded')
+edit('scoped', 'x', 'y', replace_all=True, within=(2, 3))
+assert Path('scoped').read_text() == 'x\ny\ny\nx\n'
+print('ok')
+",
+        "ok",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn edit_failures_keep_batch_scope_prior_effects_and_nested_tracebacks() {
+    let dir = TempDir::new("edit-feedback");
+    let context = files(dir.path());
+    let path = dir.path().join("settings");
+    let before = "title\u{2028}continued\r\ncount = 1\r\ncount = 3\r\n";
+    fs::write(&path, before).unwrap();
+    let failure = cell(
+        &context,
+        "write('receipt', 'paid')\nedit('settings', [('title', 'name'), ('count = 2', 'count = 4', (3, 3))])",
+    )
+    .await;
+    assert!(failure.is_error());
+    for detail in [
+        "cell[1].code:2",
+        "edit #2",
+        "settings",
+        "closest line 3: 'count = 3'",
+        "receipt",
+        "not rolled back",
+    ] {
+        assert!(failure.text.contains(detail), "{}", failure.text);
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("receipt")).unwrap(),
+        "paid\n"
+    );
+    let nested = cell(
+        &context,
+        "def apply():\n    edit('settings', 'count', 'size')\napply()",
+    )
+    .await;
+    for detail in ["in apply", "apply()", "BartError"] {
+        assert!(nested.text.contains(detail), "{}", nested.text);
+    }
+    let chained = cell(
+        &context,
+        "try: raise LookupError('prior failure')\nexcept LookupError: edit('settings', 'count', 'size')",
+    )
+    .await;
+    for detail in ["LookupError: prior failure", "BartError"] {
+        assert!(chained.text.contains(detail), "{}", chained.text);
+    }
+}
+
+#[tokio::test]
 async fn edit_batches_match_the_original_and_report_where_they_fail() {
     let dir = TempDir::new("helper-edit-batch");
     let context = files(dir.path());

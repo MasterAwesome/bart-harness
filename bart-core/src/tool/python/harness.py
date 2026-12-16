@@ -79,6 +79,10 @@ def _diagnostic(text=""):
 class BartError(Exception):
     """A helper Bart refused or could not carry out."""
 
+    def __init__(self, *args, concise=False):
+        super().__init__(*args)
+        self.concise = concise
+
 
 _channel = threading.Lock()
 _in_cell = False
@@ -1535,21 +1539,43 @@ def _line_range(text, first, last):
     return (len(text) if begin is None else begin), len(text)
 
 
-def _place(items, index, path):
-    entry = f"edit #{index + 1}: " if len(items) > 1 else ""
+def _edit_mismatch(items, index, path, reason):
+    batch = f" #{index + 1}" if len(items) > 1 else ""
     within = items[index][3]
-    where = f"lines {within[0]}..={within[1]} of {path}" if within else path
-    return f"{entry}old text in {where}"
+    scope = f" lines {within[0]}–{within[1]}" if within else ""
+    return BartError(f"edit{batch} {path}{scope} unchanged. {reason}", concise=True)
+
+
+def _ambiguous(text, old, found, begin, end, within):
+    count = len(found)
+    if count > MAX_REPLACEMENTS:
+        count = sum(1 for _ in _matches(text, old, False, begin, end))
+    lines = [text.count("\n", 0, at) + 1 for at in found[:MAX_MATCH_LINES]]
+    labels = ("first", "second", "third", "fourth")
+    if count > len(labels) or len(set(lines)) != count:
+        where = ", ".join(map(str, lines)) + (", …" if count > len(lines) else "")
+        return f"{count} matches at lines {where}; include unique context"
+    span = old.removesuffix("\n").count("\n")
+    choices = ["Choose one:"]
+    for label, n in zip(labels, lines):
+        if n == lines[-1]:
+            label += " (last)"
+        choices.append(f"{label}: within=({n},{n + span})")
+    if all(b - a >= len(old) for a, b in itertools.pairwise(found)):
+        scope = f", within=({within[0]},{within[1]})" if within else ""
+        choices.append(f"all: replace_all=True{scope}")
+    return "\n".join(choices)
 
 
 def _closest_line_hint(text, old, begin, end):
-    probe = next((line.strip() for line in old.splitlines() if line.strip()), "")
+    probe = next((line.strip() for line in old.split("\n") if line.strip()), "")
     if not probe:
         return ""
     import difflib
     base_line = text.count("\n", 0, begin) + 1
     best_ratio, best_no, best_line = 0.6, 0, ""
-    for offset, line in enumerate(text[begin:end].splitlines()[:5000]):
+    for offset, line in enumerate(text[begin:end].split("\n", 5000)[:5000]):
+        line = line.removesuffix("\r")
         stripped = line.strip()
         if not stripped:
             continue
@@ -1559,7 +1585,7 @@ def _closest_line_hint(text, old, begin, end):
     if not best_no:
         return ""
     snippet = best_line if len(best_line) <= 120 else best_line[:119] + "…"
-    return f" (closest line {best_no}: {snippet!r})"
+    return f"; closest line {best_no}: {snippet!r}"
 
 
 def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
@@ -1598,16 +1624,10 @@ def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None)
             found = list(itertools.islice(_matches(text, old, every, begin, end), MAX_REPLACEMENTS + 1))
             if not found:
                 hint = _closest_line_hint(text, old, begin, end)
-                raise BartError(f"{_place(items, index, path)} not found{hint}; inspect the current file and copy exact text "
-                                "without line-number prefixes (for literal escapes, inspect repr of Python file I/O). "
-                                "Batch entries match the original file, not earlier replacements. No changes from this edit call")
+                raise _edit_mismatch(items, index, path, f"No match{hint}")
             if not every and len(found) > 1:
-                lines = ", ".join(str(text.count("\n", 0, at) + 1) for at in found[:MAX_MATCH_LINES])
-                count = sum(1 for _ in _matches(text, old, False, begin, end))
-                more = ", …" if count > MAX_MATCH_LINES else ""
-                raise BartError(f"{_place(items, index, path)} occurs {count} times, at lines {lines}{more}; "
-                                "include unique context or use within=(start, end) for one location; "
-                                "use replace_all=True only if every occurrence should change. No changes from this edit call")
+                hint = _ambiguous(text, old, found, begin, end, within)
+                raise _edit_mismatch(items, index, path, hint)
             regions.extend((at, at + len(old), index) for at in found)
             if len(regions) > MAX_REPLACEMENTS:
                 raise BartError(f"Call edit with at most {MAX_REPLACEMENTS} replacements. No changes from this edit call")
@@ -2053,7 +2073,7 @@ def execute_cell(code, diffs, cell_number):
                     _track_file(path)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", ".*invalid escape sequence", SyntaxWarning)
-            tree = ast.parse(code, filename, "exec")
+            tree = compile(code, filename, "exec", ast.PyCF_ONLY_AST)
         compile(tree, filename, "exec")
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
         tree = ast.fix_missing_locations(_ExpressionDisplay().visit(tree))
@@ -2096,7 +2116,12 @@ def execute_cell(code, diffs, cell_number):
                            or getattr(current, "filename", None) == filename)
             pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
             pending.extend(getattr(current, "exceptions", None) or [])
-        text = "".join(report.format())
+        if (type(failure) is BartError and getattr(failure, "concise", False) and len(report.stack) == 1
+                and report.stack[0].filename == filename and report.stack[0].name == "<module>"
+                and report.__cause__ is None and report.__context__ is None):
+            text = f"{filename}:{report.stack[0].lineno} " + "".join(report.format_exception_only())
+        else:
+            text = "".join(report.format())
         if (sys.version_info < (3, 12) and isinstance(failure, NameError)
                 and failure.name in sys.stdlib_module_names):
             text = f"{text.rstrip()}. Did you forget to import '{failure.name}'?\n"

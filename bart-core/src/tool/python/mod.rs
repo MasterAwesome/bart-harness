@@ -118,25 +118,11 @@ def {}(prompt: str{references}) -> list[Path]:
 }
 
 fn header(surface: &Surface) -> String {
-    let (returned_media, inline_media) = if surface.mcp && surface.modalities.any_input() {
-        (" and any returned media", " and skips inline media")
-    } else {
-        ("", "")
-    };
     let wait_note = if surface.mode.one_turn() {
         " or job.wait()"
     } else {
         ""
     };
-    let mut builtin_names = vec!["read", "edit", "write", "run", "bg_run"];
-    if surface.web_search {
-        builtin_names.push("web_search");
-    }
-    if surface.mcp {
-        builtin_names.push("mcp");
-    }
-    builtin_names.extend(surface.generators.iter().map(|(kind, _)| kind.helper()));
-    let builtin_list = builtin_names.join(", ");
     let intro = match surface.modalities.turn_output {
         Some(crate::provider::Generation::Image) => {
             "Use the image generation capability for requested images. Your Python tool is"
@@ -149,41 +135,15 @@ fn header(surface: &Surface) -> String {
         }
         None => "Your only tool is",
     };
-    let web_example = if surface.web_search {
-        "\n    web_search(\"RFC 7636 PKCE requirements\")"
-    } else {
-        ""
-    };
-    let mcp_example = if surface.mcp {
-        "\n    mcp.batch([(\"weather/get\", {\"city\": \"Oslo\"}), (\"weather/get\", {\"city\": \"Lyon\"})])"
-    } else {
-        ""
-    };
     format!(
-        r#"{intro} a persistent Python 3 interpreter. Call {builtin_list} directly.
-Use synchronous Python without IPython syntax or top-level await. Variables, functions and imports persist until the interpreter restarts.
-Already available: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
-
-Call @auto_display helpers bare as standalone statements not (not `r=fn(); print(r)` or `print(fn())`): Bart prints their formatted view{returned_media} automatically, including inside loops. Assigning suprresses the view{inline_media}. Assign only when Python processes the value. Use print() for computed values
-
-Group independent work when practical. Inspect results before dependent steps.
-Batch relevant source reads including tests and callers. For a repair, check a failing example through the public interface and a nearby case that should not change.
-
-    read("SPEC.md", limit=80)
-    for path in sorted(Path("src").rglob("*.py"))[:3]: read(path, limit=30){web_example}{mcp_example}
-
-For unfamiliar data, inspect sizes, keys and a small sample first. Check results against an independent example or an input constraint.
-
-Use Python directly for computation and parsing; run project commands with literal argv. Check dependencies with shutil.which or importlib.util.find_spec. After editing an imported module, importlib.reload(m) or test with run([sys.executable, ...], check=True).
-
-Earlier effects survive runtime errors. Pass paths or cwd= instead of changing directory. Avoid shadowing cell, media, paste or history.
-When output is clipped, follow the continuation notice or use the saved files directly, e.g. read(cell[N].output, offset=-30).
-The {cell_secs}s cell timer pauses during run(){wait_note} up to the call's timeout. If a cell is still running after timeout, the next call waits for it unless you restart the interpreter.
-
-The stub below documents built-ins. Call them directly.
+        r"{intro} persistent Python 3. Synchronous; no IPython or top-level await. Preloaded: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
+Call built-ins directly. Bare read(...), run(...) and @auto_display calls show results even in loops. Assign only to process results (skips the view and inline media); print computed values.
+Batch independent reads including tests and callers. Inspect before dependent steps. For repairs check the failing case via the public interface and a nearby unaffected case. Reload edited modules or test in a fresh process. Sample unfamiliar data; verify against an independent example or constraint. Check dependencies with shutil.which or importlib.util.find_spec.
+Bindings persist until restart. Earlier effects survive runtime errors. The {cell_secs}s cell timer pauses during run(){wait_note} up to its timeout. The next call waits for a running cell unless restarted.
+Keep job, cell, media, paste and history unshadowed. paste[N] and history[N] are paths to user text and prior JSON messages.
 
 ```python
-"#,
+",
         cell_secs = CELL_TIMEOUT.as_secs(),
     )
 }
@@ -202,35 +162,16 @@ fn files(modes: crate::provider::Modalities) -> String {
         &supported
     };
     format!(
-        r#"@auto_display
-def read(path: str | PathLike[str], offset: int = 1, limit: int | None = None) -> Text | PathLike[str] | None:
-    """Numbered UTF-8 lines (≤{data_mib} MiB), returns original text. Negative offset counts from the end.
-    read("src/main.rs", offset=59, limit=20) shows lines 59–78. Long lines shorten only in the view.
-    Missing file prints nearby entries and returns None. Line ranges require text.
-    Bare read(media[1]) sends supported media (≤32 MiB). Assign to keep .data bytes local.
-    Available media inputs: {supported}."""
+        r#"def read(path, offset=1, limit=None):
+    """Numbered view, long lines shortened. Returns original UTF-8 (≤{data_mib} MiB). Negative offset from end. Missing: nearby names and None.
+    Bare read(media[1]) shows media ≤32 MiB; assign for .data bytes. Line ranges require text. Available media inputs: {supported}."""
 
-@overload
-def edit(path: str | PathLike[str], old: str, new: str, replace_all: bool = False,
-         within: tuple[int, int] | None = None) -> None: ...
-@overload
-def edit(path: str | PathLike[str],
-         edits: list[tuple[str, str] | tuple[str, str, tuple[int, int]] | Edit]) -> None:
-    """Replace exact text in an existing UTF-8 file. Silent on success.
+def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
+    """edit(path, old, new): unique literal including whitespace, no line numbers. within=(first,last) inclusive; replace_all=True for all.
+    Batch: edit(path, [(old,new), (a,b,(4,8))]) or dicts with old,new and optional within,replace_all. All match original. Missing, ambiguous or overlapping: BartError, no edit; inspect and retry."""
 
-        edit("settings.py", "RETRIES = 2", "RETRIES = 3")
-        edit("settings.py", [("RETRIES = 2", "RETRIES = 3"), ("TIMEOUT = 10", "TIMEOUT = 20")])
-
-    old is matched literally, whitespace included and without read()'s line-number prefixes.
-    It must occur exactly once: narrow it with within=(first_line, last_line), or pass
-    replace_all=True to change every occurrence. Batch entries all match the original file.
-    A missing, ambiguous or overlapping match raises BartError and leaves the file unchanged;
-    re-read the text and correct the match."""
-
-def write(path: str | PathLike[str], content: str) -> None:
-    """Create a file, or replace all of an existing one; makes missing directories. Silent.
-    Use edit to change part of an existing file. Line endings and the final newline follow
-    the existing file; a new file always ends with a newline."""
+def write(path, content: str):
+    """Create or replace a whole UTF-8 file, making parents. Preserves line endings and final newline status; new files end in LF. write and edit succeed silently."""
 
 "#,
         data_mib = FILE_BYTES / (1024 * 1024),
@@ -241,46 +182,33 @@ fn commands(escape: bool, mode: super::TurnMode) -> String {
     use super::{BackgroundJobs, TurnMode};
     let ending = match mode {
         TurnMode::Prompt(BackgroundJobs::Stop) => {
-            "This session ends with your turn and stops its jobs: when you need a job's result, call\n    build.wait() instead of ending the turn."
+            "Ending the turn stops its jobs. Call build.wait() first if you need the result."
         }
         TurnMode::Prompt(BackgroundJobs::Keep) => {
-            "This session ends with your turn. Background jobs survive successful completion; the caller owns cleanup.\n    When you need a job's result, call build.wait() instead of ending the turn."
+            "Jobs survive successful completion; caller owns cleanup. Call build.wait() before ending the turn if you need the result."
         }
         TurnMode::Session => {
-            "When only the job remains, end the turn with a one-line status; the message resumes you."
+            "When only the job remains, end with a one-line status; the notification resumes you."
         }
     };
     let default = super::execution::DEFAULT_SECONDS;
-    let (run_escape, run_doc, bg_escape, bg_doc) = if escape {
+    let (options, approval) = if escape {
         (
-            ", sandbox: bool = True,\n       reason: str | None = None",
-            "\n    Commands run in a sandbox. When an authorized command needs access outside it, pass\n    sandbox=False and reason=\"why\"; this asks for approval and runs once approved. A refusal\n    is not permission to get around the sandbox another way.",
-            ", sandbox: bool = True,\n          reason: str | None = None",
-            " sandbox and reason as in run.",
+            ", sandbox: bool = True, reason: str | None = None",
+            "\n    run and bg_run are sandboxed. If a command needs outside access, pass sandbox=False and reason=\"why\" to request approval. It runs only if approved. Never bypass a refusal.",
         )
     } else {
-        ("", "", "", "")
+        ("", "")
     };
     format!(
-        r#"@auto_display
-def run(argv: Sequence[str | PathLike[str]], *, check: bool, timeout: float = {default},
-        head: int | None = None, tail: int | None = None,
-        cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None,
-        input: str | bytes | None = None{run_escape}) -> Result:
-    """Literal argv, no shell or globbing. Pass input= for stdin: UTF-8 or bytes ≤4 MiB then EOF, no added newline. Session defaults only.
-    run(["make", "test"], check=True, tail=20) shows exit and last 20 lines; by default long logs show both ends.
-    r = run(["git", "diff", "--quiet"], check=False) returns silently for inspection (failures noted after cell).
-    check is required. True raises RunError with .result on failure. False allows nonzero, including 127 not found and 126 cannot execute. Timeout ({min}..{max} seconds) or unknown outcome always raises.
-    cwd and env override session defaults for this call only. os.chdir and os.environ do not affect commands.
-    Surviving processes become a job at r.retained_job.{run_doc}"""
+        r#"def run(argv, *, check: bool, timeout={default}, cwd=None, env=None, head=None, tail=None, input=None{options}) -> Result:
+    """run(["make", "test"], check=True, tail=20) shows exit and last 20 lines. Default: both ends of long logs.
+    Literal argv, no shell/glob. Per-call cwd/env, not os.chdir/os.environ. Pass input= for stdin: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
+    check required: True raises RunError with .result on failure; False allows nonzero (127 missing, 126 not executable). Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Surviving processes: job[r.retained_job].{approval}"""
 
-def bg_run(argv: Sequence[str | PathLike[str]], *, notify: str | None = None,
-           cwd: str | PathLike[str] | None = None, env: Mapping[str, str] | None = None{bg_escape}) -> Job:
-    """Start without waiting. Same argv, cwd and env as run. No time limit.
-    build = bg_run(["make"]); build.id names job[ID] even after interpreter restart.
-    Bart notifies on completion and once on the first line matching notify (Rust regex, no look-around or backreferences).
-    Work independently meanwhile; do not poll or sleep. {ending}
-    Use build or read(job[ID], offset=-50) for progress. Result streams require completion. build.kill() stops it.{bg_doc}"""
+def bg_run(argv, *, notify=None, cwd=None, env=None{options}) -> Job:
+    """build = bg_run(["make"]). Same command rules, no timeout. job[build.id] survives restart. read(build, offset=-50) for progress. Streams require completion.
+    Notifies on completion and first notify match (Rust regex, no look-around/backreferences). Work independently; don't poll or sleep. {ending}"""
 
 "#,
         min = super::execution::MIN_SECONDS,
@@ -299,49 +227,37 @@ fn types(one_turn: bool) -> String {
     };
     format!(
         r#"class Result:
-    return_code: int | None      # negative for a signal; None while a Job is running
-    output: str                  # combined stdout and stderr; raises BartError if incomplete or not UTF-8
-    stdout: str                  # complete text; raises BartError if capture is incomplete or not UTF-8
+    """Negative return_code for signals. outcome: {{"exit": n}}, {{"signal": n}}, "killed" or "unknown". Both None while running. bool(result) tests exit 0, raises while running.
+    Text streams raise BartError if incomplete or not UTF-8. output combines both. Raw streams: .path for bytes, .incomplete is None or a reason."""
+    return_code: int | None
+    stdout: str
     stderr: str
-    stdout_file: SavedStream     # exact bytes at .path; .incomplete is None or the reason
-    output_file: SavedStream     # raw bytes in capture order
+    output: str
+    stdout_file: SavedStream
     stderr_file: SavedStream
-    outcome: dict | str | None   # {{"exit": n}}, {{"signal": n}}, "killed" or "unknown"; None while running
+    output_file: SavedStream
+    outcome: dict | str | None
     timed_out: bool
     retained_job: int | None
     cleanup_error: str | None
-    def __bool__(self) -> bool: ...  # exit 0; raises while a Job is running
 
 class Job(Result):
     id: int
     command: str
-{wait}    def kill(self) -> None: ...
+{wait}    def kill(self): ...
 
-class Cell:
-    @auto_display
-    def remaining(self) -> Text:
-        """Call with no arguments when this cell's notice names it and you need the rest.
-        Each call shows the next part. To re-read, use read(cell[N].output); do not compute offsets."""
-
-class BartError(Exception): ...  # a helper refused or failed; the message says why
+class BartError(Exception): ...
 class RunError(BartError):
     result: Result
-class Text(str): ...             # a str with a display view
-class Edit(TypedDict, total=False):
-    old: str
-    new: str
-    replace_all: bool
-    within: tuple[int, int]
 
-# Saved artifacts by the number shown for them; the paths work with read() and run().
-job: Mapping[int, Job]
-cell: Mapping[int, Cell]     # Path objects: .code, .output, .status (JSONL process outcomes) and, per run number M,
-                             # .run[M] (display log), .combined[M], .stdout[M], .stderr[M] (raw bytes)
-media: Mapping[int, Path]
-paste: Mapping[int, Path]    # text the user attached, by the N in "paste[N]"
-history: Mapping[int, Path]  # earlier context saved as JSON messages: json.loads(read(history[N]))
+class Text(str): ...
+class Cell:
+    """Paths: cell[N].code, .output, .status (JSONL), .run[M] (display log), .stdout[M], .stderr[M], .combined[M] (raw). E.g. cell[2].stderr[1].read_bytes()."""
+    def remaining(self) -> Text:
+        """Clipped? Filter cell[N].output.read_text() or call cell[N].remaining() bare for the next page when offered."""
 
-def whoami() -> dict: ...    # the current provider, model and reasoning_effort
+def whoami() -> dict:
+    """Current provider, model and reasoning_effort."""
 "#,
     )
 }
