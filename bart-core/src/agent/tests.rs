@@ -391,20 +391,7 @@ async fn reviewer_requests_are_isolated_from_session_bytes_and_compaction() {
             );
         }
     }
-    let footer =
-        regex::bytes::Regex::new(r"\\n\\n\[Bart cell: [0-9]+(?:\.[0-9]+)? (?:ms|s|min|h|d)\]")
-            .unwrap();
-    let strip_timing = |requests: &[Vec<u8>]| {
-        requests
-            .iter()
-            .map(|request| footer.replace_all(request, &b""[..]).into_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        strip_timing(&captured[0]),
-        strip_timing(&captured[1]),
-        "all session request bytes other than measured time stay identical"
-    );
+    assert_eq!(captured[0], captured[1], "session request bytes differ");
 }
 
 #[tokio::test]
@@ -1232,9 +1219,7 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
         "original transcript entries are unchanged"
     );
     turn(&mut session, "Continue.").await;
-    let value = regex::Regex::new(r"\A42\n\n\[Bart cell: [0-9]+(?:\.[0-9]+)? (?:ms|s|min|h|d)\]\z")
-        .unwrap();
-    assert!(session.journal().history().iter().any(|message| matches!(message, Message::ToolResult(result) if result.call_id == "continue" && value.is_match(&result.output))), "Python state survives");
+    assert!(session.journal().history().iter().any(|message| matches!(message, Message::ToolResult(result) if result.call_id == "continue" && result.output.as_ref() == "42")), "Python state survives");
     let next = requests.lock().unwrap()[sent + 1].to_string();
     assert!(
         !next.contains(&"x".repeat(1000)),
@@ -1803,18 +1788,8 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
     }
 }
 
-#[test]
-fn duration_text_uses_readable_units() {
-    let render = super::tools::duration_text;
-    assert_eq!(render(Duration::from_millis(43)), "43 ms");
-    assert_eq!(render(Duration::from_millis(2400)), "2.4 s");
-    assert_eq!(render(Duration::from_secs(90)), "1.5 min");
-    assert_eq!(render(Duration::from_mins(90)), "1.5 h");
-    assert_eq!(render(Duration::from_hours(36)), "1.5 d");
-}
-
 #[tokio::test]
-async fn delivered_cell_timing_preserves_the_bounded_output_body() {
+async fn cell_events_history_and_requests_share_the_bounded_output() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("tool-event-delivery");
     let code = json!({"code":"print('x' * 80000)"});
@@ -1836,14 +1811,8 @@ async fn delivered_cell_timing_preserves_the_bounded_output_body() {
     let mut displayed = Vec::new();
     session
         .turn("run twice".to_owned().into(), |event: Event<'_>| {
-            if let Event::ToolFinished {
-                call,
-                text,
-                elapsed,
-                ..
-            } = event
-            {
-                displayed.push((call.id.clone(), text.to_owned(), elapsed));
+            if let Event::ToolFinished { call, result } = event {
+                displayed.push((call.id.clone(), result.output.to_string()));
             }
         })
         .await
@@ -1860,18 +1829,7 @@ async fn delivered_cell_timing_preserves_the_bounded_output_body() {
             }
         })
         .collect();
-    assert_eq!(displayed.len(), delivered.len());
-    for ((displayed_id, body, elapsed), (delivered_id, text)) in displayed.iter().zip(&delivered) {
-        assert_eq!(displayed_id, delivered_id);
-        let suffix = text.strip_prefix(body).unwrap();
-        assert_eq!(
-            suffix,
-            format!(
-                "\n\n{}",
-                bart!(Cell, "{}", super::tools::duration_text(*elapsed))
-            )
-        );
-    }
+    assert_eq!(displayed, delivered);
     assert!(
         delivered[1].1.len() < 5000,
         "the fixture must exercise delivery shaping"
@@ -3335,7 +3293,7 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
         let summary_request = bodies[1].to_string();
         assert!(summary_request.contains("[Bart mcp: server list]"));
         assert!(summary_request.contains("just-enabled"));
-        assert!(summary_request.contains("class _Mcp"));
+        assert!(summary_request.contains("mcp.find("));
         assert!(
             !bodies[1]
                 .to_string()

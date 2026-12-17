@@ -27,9 +27,9 @@ async fn delivered_text_fits_the_budget_whatever_is_added_late() {
     );
     assert_eq!(&output.text[..999], "界".repeat(333));
     assert!(output.text[999..].starts_with(output::HOST_METADATA_BOUNDARY));
-    assert!(output.notes.contains("cell[4] 999 of 6000 bytes shown"));
+    assert!(output.notes.contains("999/6000 bytes shown"));
     assert!(
-        output.text.contains("rest: cell[4].remaining()"),
+        output.text.contains("cell[4].remaining()"),
         "the full output stays reachable"
     );
     assert!(

@@ -1,7 +1,11 @@
 pub const PREFIX: &str = "[Bart ";
 
 pub fn open(kind: &str, fields: &str) -> String {
-    format!("{PREFIX}{kind}: {}", fields.replace(['\n', '\r'], " "))
+    let separator = if kind.is_empty() { "" } else { ": " };
+    format!(
+        "{PREFIX}{kind}{separator}{}",
+        fields.replace(['\n', '\r'], " ")
+    )
 }
 
 pub fn line(kind: &str, fields: &str) -> String {
@@ -12,6 +16,8 @@ pub fn line(kind: &str, fields: &str) -> String {
 
 #[macro_export]
 macro_rules! bart {
+    (@name Ref) => { "" };
+    (Ref, $($arg:tt)*) => { $crate::marker::line("", &format!($($arg)*)) };
     (@name Cell) => { "cell" };
     (@name History) => { "history" };
     (@name Media) => { "media" };

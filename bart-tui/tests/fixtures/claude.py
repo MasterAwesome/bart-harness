@@ -195,7 +195,7 @@ def fixture():
             assert str(42 if index == 1 else 56) in result["result"]["content"][0]["text"]
             images = [block for block in result["result"]["content"] if block["type"] == "image"]
             assert images == ([{"type": "image", "data": PIXEL, "mimeType": "image/png"}] if index == 2 else []), images
-            notes = [block for block in result["result"]["content"] if block.get("text", "").startswith("[Bart job: job[")]
+            notes = [block for block in result["result"]["content"] if block.get("text", "").startswith("[Bart job[")]
             record("released", call=index, notes=len(notes))
             if index == 1:
                 callback(2)

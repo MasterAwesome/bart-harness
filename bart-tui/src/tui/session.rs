@@ -125,7 +125,6 @@ pub(super) enum UiEvent {
         output: Arc<str>,
         status: Status,
         jobs: Vec<u32>,
-        elapsed: Option<Duration>,
         diffs: Vec<Diff>,
     },
     Compacting,
@@ -602,21 +601,15 @@ fn ui_event(event: AgentEvent<'_>) -> Option<UiEvent> {
             arguments: call.arguments.clone(),
             live: Some(live),
         },
-        AgentEvent::ToolFinished {
-            call,
-            result,
-            text,
-            elapsed,
-        } => UiEvent::ToolFinished {
+        AgentEvent::ToolFinished { call, result } => UiEvent::ToolFinished {
             id: call.id.clone(),
-            output: text.into(),
+            output: result.output.clone(),
             status: if result.is_error {
                 Status::Failed
             } else {
                 Status::Succeeded
             },
             jobs: result.jobs.clone(),
-            elapsed: Some(elapsed),
             diffs: result.diffs.clone(),
         },
         AgentEvent::Compacting => UiEvent::Compacting,

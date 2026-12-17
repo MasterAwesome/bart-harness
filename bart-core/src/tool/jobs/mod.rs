@@ -135,7 +135,7 @@ fn finished(
     Notification {
         text: format!(
             "{}\n{output}",
-            bart!(Job, "job[{id}] {}; {summary}", completion.state(result))
+            bart!(Ref, "job[{id}] {}; {summary}", completion.state(result))
         )
         .into(),
         kind: NotificationKind::JobFinished {
@@ -263,7 +263,7 @@ impl Jobs {
                             let mut state = jobs.state();
                             state.notifications.push(Notification {
                                 text: bart!(
-                                    Job,
+                                    Ref,
                                     "job[{id}] command {}; child processes still run",
                                     outcome.label()
                                 )
@@ -296,7 +296,7 @@ impl Jobs {
             if let Err(error) = saved {
                 output.push_str(&format!(
                     "\n{}",
-                    bart!(Job, "job[{id}] result unavailable; {error}")
+                    bart!(Ref, "job[{id}] result unavailable; {error}")
                 ));
             }
             let mut state = reservation.jobs.state();
@@ -326,7 +326,7 @@ impl Jobs {
         self.state().notifications.push(Notification {
             text: format!(
                 "{}\n{}{rest}",
-                bart!(Job, "job[{id}] matched {:?}", regex.as_str()),
+                bart!(Ref, "job[{id}] matched {:?}", regex.as_str()),
                 &line[..shown]
             )
             .into(),
@@ -552,7 +552,7 @@ impl Jobs {
             match result {
                 HandoffResult::Detached => {
                     self.state().notifications.push(Notification {
-                        text: bart!(Job, "job[{id}] kept running after session exit; caller owns cleanup; subsequent stdout/stderr are discarded").into(),
+                        text: bart!(Ref, "job[{id}] kept running after session exit; caller owns cleanup; subsequent stdout/stderr are discarded").into(),
                         kind: NotificationKind::JobDetached { id },
                     });
                 }

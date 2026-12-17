@@ -21,7 +21,7 @@ async fn a_huge_unicode_line_shows_an_exact_prefix_and_saves_the_whole_capture()
     assert_eq!(text, line[..16 * 1024]);
     assert_eq!(
         notes,
-        "[Bart output: cell[2] 16384 of 65537 bytes shown; rest: cell[2].remaining()]\n"
+        "[Bart output: 16384/65537 bytes shown; cell[2].remaining()]\n"
     );
     assert!(!text.contains("Bart output:"));
     assert_eq!(
@@ -161,7 +161,7 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
     );
     assert_eq!(saved.chars, earlier.chars + 801);
     assert_eq!(text, "z".repeat(100));
-    assert!(notes.contains("cell[1] 100 of 4308 bytes shown"));
+    assert!(notes.contains("100/4308 bytes shown"));
     assert_eq!(saved.bytes, earlier.bytes + 801);
     assert!(notes.contains("cell[1].output, incomplete"), "{notes}");
     assert!(
@@ -259,7 +259,7 @@ fn multiline_prefix_never_resumes_after_an_omitted_unicode_character() {
     collector.line("TAIL");
     let (text, notes, saved) = collector.finish();
     assert_eq!(text, "abc\n");
-    assert!(notes.contains("cell[1] 4 of 18 bytes shown"));
+    assert!(notes.contains("4/18 bytes shown"));
     assert!(saved.is_complete());
     assert_eq!(
         fs::read_to_string(saved.path).unwrap(),
@@ -285,7 +285,7 @@ fn display_omission_and_incomplete_capture_are_distinct_and_not_saved_as_source(
         let (text, notes, saved) = collector.finish();
         assert_eq!(text, "capt");
         assert!(!saved.is_complete());
-        assert!(notes.contains("cell[1] 4 of 9 bytes shown"));
+        assert!(notes.contains("4/9 bytes shown"));
         assert!(notes.contains("saved copy incomplete"));
         assert!(notes.contains("total output size unknown"));
         assert_eq!(fs::read_to_string(saved.path).unwrap(), "captured\n");

@@ -164,8 +164,6 @@ pub enum Event<'a> {
     ToolFinished {
         call: &'a ToolCall,
         result: &'a ToolResult,
-        text: &'a str,
-        elapsed: Duration,
     },
     Responded(Option<Usage>),
     Accounting(Accounting),

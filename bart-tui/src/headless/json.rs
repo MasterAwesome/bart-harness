@@ -75,19 +75,13 @@ impl Writer {
                 self.output
                     .emit(json!({"id": call.id, "code": code}), "tool_started");
             }
-            Event::ToolFinished {
-                call,
-                result,
-                text,
-                elapsed,
-            } => self.output.emit(
+            Event::ToolFinished { call, result } => self.output.emit(
                 json!({
                     "id": call.id,
                     "cell": result.cell,
                     "ok": !result.is_error,
-                    "output": text,
+                    "output": result.output,
                     "jobs_started": result.jobs,
-                    "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 }),
                 "tool_finished",
             ),

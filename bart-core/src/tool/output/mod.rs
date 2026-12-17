@@ -1066,14 +1066,15 @@ pub(super) fn truncation(shown: usize, total: usize, recovery: Recovery) -> Stri
                 "; saved copy incomplete".into()
             };
             if shown < total {
-                let _ = write!(rest, "; rest: cell[{cell}].remaining()");
+                let _ = write!(rest, "; cell[{cell}].remaining()");
+                return bart!(Output, "{shown}/{total} bytes shown{rest}");
             }
             (Some(cell), rest)
         }
         Recovery::Unsaved(cell) => (cell, "; rest not saved".into()),
     };
     let label = cell.map_or_else(String::new, |cell| format!("cell[{cell}] "));
-    bart!(Output, "{label}{shown} of {total} bytes shown{rest}")
+    bart!(Output, "{label}{shown}/{total} bytes shown{rest}")
 }
 
 struct SavedOutput {

@@ -664,7 +664,7 @@ async fn long_output_is_bounded_and_saved() {
         &context,
         &format!("cell[{number}].remaining()"),
         &format!(
-            "[Bart output: cell[{number}] {} of {} bytes shown]",
+            "[Bart output: cell[{number}] {}/{} bytes shown]",
             full.len(),
             full.len()
         ),
@@ -1740,7 +1740,7 @@ async fn background_notifications_match_once_and_complete() {
         assert!(
             notes[0]
                 .text
-                .starts_with(&format!("[Bart job: job[{}] exit 0 after ", output.jobs[0]))
+                .starts_with(&format!("[Bart job[{}] exit 0 after ", output.jobs[0]))
                 && notes[0].text.contains("s; bash -c "),
             "{}",
             notes[0].text
@@ -1784,6 +1784,45 @@ async fn compile_invalid_cells_never_execute_the_prefix() {
 }
 
 #[test]
+fn description_distinguishes_readable_media_from_generation_routes() {
+    use crate::provider::{Capability, Generation, GenerationMethod, Modalities};
+
+    let mut surface = Surface {
+        escape: false,
+        mcp: true,
+        web_search: false,
+        generators: vec![
+            (Generation::Image, GenerationMethod::Images),
+            (Generation::Audio, GenerationMethod::Speech),
+        ],
+        modalities: Modalities::default(),
+        mode: crate::tool::TurnMode::Session,
+    };
+    surface.modalities.set(Capability::Image, false);
+    let text = definition(&surface).description;
+    assert!(text.contains("media inputs: none"));
+    assert!(!text.contains("read(media["));
+    assert!(!text.contains("returned media"));
+    assert!(!text.contains("video_gen("));
+    let signature = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
+    assert!(signature("image_gen(").contains("references"));
+    assert!(!signature("audio_gen(").contains("references"));
+
+    for input in [
+        Capability::Audio,
+        Capability::Video,
+        Capability::Pdf,
+        Capability::Document,
+    ] {
+        surface.modalities.set(input, true);
+    }
+    let text = definition(&surface).description;
+    assert!(text.contains("media inputs: Audio, Video, PDF, Document."));
+    assert!(text.contains("read(media["));
+    assert!(text.contains("returned media"));
+}
+
+#[test]
 fn the_description_names_only_what_the_session_has_and_its_interface_is_python() {
     for escape in [false, true] {
         for web_search in [false, true] {
@@ -1811,14 +1850,16 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         "escape={escape} web_search={web_search} display={display} mcp={mcp}"
                     );
                     assert_eq!(text.contains("sandbox: bool"), escape, "{case}");
+                    assert_eq!(text.contains("sandbox=False"), escape, "{case}");
+                    assert_eq!(text.contains("media inputs: Image."), display, "{case}");
                     assert_eq!(text.contains(".wait("), one_turn, "{case}");
                     assert_eq!(text.contains("def wait(self"), one_turn, "{case}");
                     assert!(!text.contains("def display("), "{case}");
                     assert_eq!(text.contains("returned media"), display && mcp, "{case}");
                     assert_eq!(text.contains("web_search"), web_search, "{case}");
                     assert_eq!(text.contains("mcp."), mcp, "{case}");
-                    assert_eq!(text.contains("def find("), mcp, "{case}");
-                    assert_eq!(text.contains("def batch("), mcp, "{case}");
+                    assert_eq!(text.contains("mcp.find("), mcp, "{case}");
+                    assert_eq!(text.contains("mcp("), mcp, "{case}");
                     assert_eq!(text.contains("mcp.batch("), mcp, "{case}");
                     let (intro, block) = text.split_once("```python\n").expect("Python stub");
                     let examples = intro
@@ -1869,7 +1910,7 @@ async fn job_wait_exists_only_in_one_turn_sessions() {
         if one_turn {
             assert_eq!(
                 output.text,
-                "[Bart job: job[1] started]\n[Bart job: job[1] exit 0]\nwaited"
+                "[Bart job[1] started]\n[Bart job[1] exit 0]\nwaited"
             );
             assert_eq!(output.waited_jobs, [1]);
             assert!(context.jobs.has_notifications());
@@ -2572,7 +2613,7 @@ async fn root_exit_wakes_the_model_without_finishing_or_releasing_inherited_desc
         assert_eq!(
             notes[0].text.as_ref(),
             format!(
-                "[Bart job: job[{}] command {}; child processes still run]",
+                "[Bart job[{}] command {}; child processes still run]",
                 output.jobs[0],
                 expected.label()
             )
@@ -2815,7 +2856,7 @@ run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
         assert_eq!(output.text.matches(&reference).count(), 1);
         assert!(output.text.find(&reference).unwrap() < output.text.find(word).unwrap());
     }
-    assert!(output.text.contains("[Bart run: cell[1].run[7] exit 7]"));
+    assert!(output.text.contains("[Bart cell[1].run[7] exit 7]"));
     let mixed = cell(&context, "run(['bash', '-c', 'echo out-success; echo err-success >&2'], check=True)\nrun(['bash', '-c', 'echo out-failure; echo err-failure >&2; exit 2'], check=False)").await;
     assert!(!mixed.is_error(), "{}", mixed.text);
     for marker in ["out-success", "err-success", "out-failure", "err-failure"] {
@@ -2824,7 +2865,7 @@ run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
     let later = cell(&context, "held").await;
     assert!(later.text.contains("cell[1].run[1]") && later.text.contains("held-output"));
     let empty = cell(&context, "run(['true'], check=True)").await;
-    assert!(empty.text.starts_with("[Bart run: cell[4].run[1] exit 0]"));
+    assert!(empty.text.starts_with("[Bart cell[4].run[1] exit 0]"));
     assert!(!empty.text.contains("full") && !empty.text.contains("[no output]"));
 }
 
@@ -2846,7 +2887,7 @@ else:
 "#).await;
     assert!(!output.is_error(), "{}", output.text);
     assert!(
-        output.text.contains("[Bart run: cell[1].run[1] exit 0]"),
+        output.text.contains("[Bart cell[1].run[1] exit 0]"),
         "{}",
         &output.text[..output.text.len().min(300)]
     );
@@ -3195,7 +3236,7 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     let end = full[..full.floor_char_boundary(32768)].rfind('\n').unwrap() + 1;
     assert_eq!(&full[..end], &output.text[..end]);
     assert!(output.text[end..].starts_with("[Bart output:"));
-    assert!(output.notes.contains("rest: cell[1].remaining()"));
+    assert!(output.notes.contains("cell[1].remaining()"));
     assert!(full.ends_with("5001|LAST_SENTINEL\n"));
     text(&context, "data = read('many.txt')\nassert data.endswith('LAST_SENTINEL\\n')\nassert len(data.splitlines()) == 5001\nprint('raw intact')", "raw intact").await;
 }
@@ -3449,19 +3490,19 @@ async fn background_launches_report_their_handles_once_even_when_assigned() {
         assert_eq!(output.text.lines().count(), 1, "{}", output.text);
         assert_eq!(
             output.text,
-            format!("[Bart job: job[{}] started]", output.jobs[0])
+            format!("[Bart job[{}] started]", output.jobs[0])
         );
         context.jobs.settled().await;
         context.jobs.take_notifications();
     }
     let printed = cell(&context, "print(j)").await;
-    assert_eq!(printed.text, "[Bart job: job[2] exit 0]\nhello");
+    assert_eq!(printed.text, "[Bart job[2] exit 0]\nhello");
     let bare = cell(&context, "j").await;
-    assert_eq!(bare.text, "[Bart job: job[2] exit 0]\nhello");
+    assert_eq!(bare.text, "[Bart job[2] exit 0]\nhello");
     let indexed = cell(&context, "job[2]").await;
-    assert_eq!(indexed.text, "[Bart job: job[2] exit 0]\nhello");
+    assert_eq!(indexed.text, "[Bart job[2] exit 0]\nhello");
     let looped = cell(&context, "for _ in range(1): job[3]").await;
-    assert_eq!(looped.text, "[Bart job: job[3] exit 0]");
+    assert_eq!(looped.text, "[Bart job[3] exit 0]");
     let refused = cell(&context, "bg_run(['true'], cwd='no-such-cwd')").await;
     assert!(
         refused.is_error() && !refused.text.contains("started]"),
@@ -3562,7 +3603,7 @@ print(j)
     .await;
     assert!(!finished.is_error(), "{}", finished.text);
     assert!(
-        finished.text.contains("[Bart job: job[1] signal 15]"),
+        finished.text.contains("[Bart job[1] signal 15]"),
         "{}",
         &finished.text[..finished.text.len().min(300)]
     );
@@ -3724,8 +3765,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     );
     assert!(!failed.text.contains("first "), "{}", failed.text);
     assert!(
-        failed.text.contains("[Bart run: cell[1].run[1] ")
-            && failed.text.contains("bytes omitted]"),
+        failed.text.contains("[Bart cell[1].run[1] ") && failed.text.contains("bytes omitted"),
         "{}",
         failed.text
     );
@@ -3738,8 +3778,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     .await;
     assert!(utf8_boundary.is_error());
     assert!(
-        utf8_boundary.text.contains("[Bart run: cell[2].run[1] ")
-            && !utf8_boundary.text.contains("\\x"),
+        utf8_boundary.text.contains("[Bart cell[2].run[1] ") && !utf8_boundary.text.contains("\\x"),
         "{}",
         utf8_boundary.text
     );
@@ -3751,7 +3790,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     .await;
     assert!(head_at_half.is_error());
     assert!(
-        !head_at_half.text.contains("BBBB") && head_at_half.text.contains("bytes omitted]"),
+        !head_at_half.text.contains("BBBB") && head_at_half.text.contains("bytes omitted"),
         "{}",
         head_at_half.text
     );
@@ -3925,6 +3964,32 @@ run(['cat', Path('lines.txt')], head=1, tail=2, check=True)"#,
         sliced.text
     );
 
+    let edges = cell(
+        &context,
+        r"run(['cat', 'lines.txt'], tail=1, check=True)
+run(['cat', 'lines.txt'], head=0, check=True)
+run(['cat', 'lines.txt'], head=3, tail=3, check=True)
+run(['sh', '-c', 'echo hidden; echo visible; exit 7'], tail=1, check=False)",
+    )
+    .await;
+    assert!(
+        edges.text.contains("first 4 lines omitted]\nfive"),
+        "{}",
+        edges.text
+    );
+    assert!(edges.text.contains("5 lines omitted]"), "{}", edges.text);
+    assert!(
+        edges.text.contains("one\ntwo\nthree\nfour\nfive"),
+        "{}",
+        edges.text
+    );
+    assert_eq!(edges.text.matches("exit 7").count(), 1, "{}", edges.text);
+    assert!(
+        edges.text.contains("first 1 line omitted]\nvisible"),
+        "{}",
+        edges.text
+    );
+
     let combined = cell(
         &context,
         r"r = run(['bash', '-c', 'echo out1; echo err1 >&2; echo out2'], tail=1, check=True)
@@ -3952,12 +4017,13 @@ print('verified')",
 
     let blank = cell(
         &context,
-        r"run(['printf', 'first\n\nthird\n'], head=2, check=True)",
+        r"run(['printf', 'first\n\nthird\n'], head=2, check=True)
+print('end')",
     )
     .await;
     assert!(!blank.is_error(), "{}", blank.text);
     assert!(
-        blank.text.contains("first\n\n[Bart run:") && blank.text.contains("1 lines omitted]"),
+        blank.text.contains("last 1 line omitted]\nfirst\n\nend"),
         "{}",
         blank.text
     );

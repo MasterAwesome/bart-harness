@@ -354,8 +354,8 @@ impl ProcessSummary {
         let reference = self.reference.reference();
         let state = &self.state;
         match &self.details {
-            Some(details) => bart!(Run, "{reference} {state}; {details}"),
-            None => bart!(Run, "{reference} {state}"),
+            Some(details) => bart!(Ref, "{reference} {state}; {details}"),
+            None => bart!(Ref, "{reference} {state}"),
         }
     }
 }
@@ -405,7 +405,7 @@ impl ProcessSummaries {
         for summary in self.lines {
             let reference = summary.reference.reference();
             let header =
-                crate::marker::open(bart!(@name Run), &format!("{reference} {}", summary.state));
+                crate::marker::open(bart!(@name Ref), &format!("{reference} {}", summary.state));
             if summary.details.is_none() && shown(text, &header) {
                 continue;
             }

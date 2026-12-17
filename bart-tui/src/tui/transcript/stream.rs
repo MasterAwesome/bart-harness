@@ -103,7 +103,6 @@ impl Transcript {
                         },
                         jobs: result.jobs.clone(),
                         diffs: result.diffs.clone(),
-                        elapsed: None,
                     },
                     width,
                 ));
@@ -266,7 +265,7 @@ mod tests {
             &mut live,
             [UiEvent::Retrying {
                 message: "connection lost".into(),
-                delay: Duration::ZERO,
+                delay: std::time::Duration::ZERO,
                 discarded: true,
             }],
         );

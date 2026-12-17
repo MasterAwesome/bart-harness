@@ -15,11 +15,7 @@ use block::{JobRow, Kind};
 pub(super) use stream::{project, project_rewind};
 use tools::{Subject, diff_style, tools};
 
-use std::{
-    ops::Range,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, sync::Arc};
 
 use ratatui::{
     style::{Modifier, Style},
@@ -75,7 +71,6 @@ struct DisplayDiff {
 struct Finished {
     output: Arc<Clean>,
     status: Status,
-    elapsed: Option<Duration>,
 }
 
 struct Call {
@@ -83,7 +78,6 @@ struct Call {
     detail: DetailSequence,
     subject: Subject,
     live: Option<u64>,
-    started: Instant,
     result: Option<Finished>,
     jobs: Vec<u32>,
     diffs: Vec<DisplayDiff>,
@@ -551,7 +545,6 @@ impl Transcript {
                     detail,
                     subject,
                     live,
-                    started: Instant::now(),
                     result: None,
                     jobs: Vec::new(),
                     diffs: Vec::new(),
@@ -562,11 +555,8 @@ impl Transcript {
                 output,
                 status,
                 jobs,
-                elapsed,
                 diffs,
-            } => {
-                done.extend(self.finish_call(&id, output, (status, elapsed), (jobs, diffs), width))
-            }
+            } => done.extend(self.finish_call(&id, output, status, jobs, diffs, width)),
             UiEvent::Notification(notification) => self.notify(notification, &mut done, width),
             UiEvent::Steered(input) => {
                 self.flush_text(&mut done);
@@ -619,8 +609,9 @@ impl Transcript {
         &mut self,
         id: &str,
         output: Arc<str>,
-        (status, elapsed): (Status, Option<Duration>),
-        (jobs, diffs): (Vec<u32>, Vec<Diff>),
+        status: Status,
+        jobs: Vec<u32>,
+        diffs: Vec<Diff>,
         width: u16,
     ) -> Vec<Block> {
         let output = Arc::new(Clean::new(&output));
@@ -665,11 +656,7 @@ impl Transcript {
                 detail.output = Clean::new(&body);
             }
             call.diffs = diffs;
-            call.result = Some(Finished {
-                output,
-                status,
-                elapsed,
-            });
+            call.result = Some(Finished { output, status });
         }
         self.bound_details();
         if self.calls.iter().all(|call| call.result.is_some()) {
@@ -835,7 +822,6 @@ impl Transcript {
                 call.result.get_or_insert_with(|| Finished {
                     output: Arc::new(Clean::literal("interrupted; effects unknown")),
                     status: Status::Failed,
-                    elapsed: Some(call.started.elapsed()),
                 });
             }
             done.extend(self.finish_tools(width));

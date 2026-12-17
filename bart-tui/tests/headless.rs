@@ -291,7 +291,9 @@ async fn a_json_session_reports_turns_and_jobs_and_eof_stops_outstanding_jobs() 
     session.user("run").await;
     let started = session.until("tool_started").await;
     assert_eq!(started["code"], job);
-    assert_eq!(session.until("tool_finished").await["id"], started["id"]);
+    let finished = session.until("tool_finished").await;
+    assert_eq!(finished["id"], started["id"]);
+    assert!(finished.get("elapsed_ms").is_none());
     let done = session.until("turn_done").await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["message"], "later input answered");

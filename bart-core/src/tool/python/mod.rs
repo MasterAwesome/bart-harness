@@ -119,7 +119,7 @@ def {}(prompt: str{references}) -> list[Path]:
 
 fn header(surface: &Surface) -> String {
     let wait_note = if surface.mode.one_turn() {
-        " or job.wait()"
+        " or build.wait()"
     } else {
         ""
     };
@@ -136,45 +136,60 @@ fn header(surface: &Surface) -> String {
         None => "Your only tool is",
     };
     format!(
-        r"{intro} persistent Python 3. Synchronous; no IPython or top-level await. Preloaded: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time.
-Call built-ins directly. Bare read(...), run(...) and @auto_display calls show results even in loops. Assign only to process results (skips the view and inline media); print computed values.
-Batch independent reads including tests and callers. Inspect before dependent steps. For repairs check the failing case via the public interface and a nearby unaffected case. Reload edited modules or test in a fresh process. Sample unfamiliar data; verify against an independent example or constraint. Check dependencies with shutil.which or importlib.util.find_spec.
-Bindings persist until restart. Earlier effects survive runtime errors. The {cell_secs}s cell timer pauses during run(){wait_note} up to its timeout. The next call waits for a running cell unless restarted.
-Keep job, cell, media, paste and history unshadowed. paste[N] and history[N] are paths to user text and prior JSON messages.
+        r#"{intro} a persistent Python 3 interpreter. Cells run one at a time. Variables survive until restart; errors don't undo earlier work.
+
+If you know which files or commands to check, inspect them together. End the cell when you need the results to choose the next step.
+
+Call built-ins directly for a preview, even in loops:
+
+    read("src/main.rs")
+    read("tests/main.rs")
+    run(["cargo", "test"], check=True, tail=20)
+
+Bart shows numbered source, command output and exit status without print(). Assign a result to skip the preview and reuse it in later cells. For large results, let Python filter or compare them and print only what matters. head and tail limit the preview, not the saved result.
+
+Check callers and tests before editing. Verify repairs through the public API on the failing case and a nearby unaffected case. Reload edited modules or test in a fresh process. Sample unfamiliar data and cross-check independently.
+
+Synchronous, no IPython or top-level await. The {cell_secs}s cell timer pauses during run(){wait_note} until timeout.
+Preloaded: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time. Check dependencies with shutil.which or importlib.util.find_spec.
+Reserve job, cell, media, paste and history for lookups. For background work, build = bg_run(...) gives you a handle; job[build.id] retrieves it. paste[N] and history[N] are paths to user text and prior JSON messages.
 
 ```python
-",
+"#,
         cell_secs = CELL_TIMEOUT.as_secs(),
     )
 }
 
 fn files(modes: crate::provider::Modalities) -> String {
-    use crate::provider::Capability::{Audio, Document, Image, Pdf, Video};
-    let supported = [Image, Audio, Video, Pdf, Document]
+    let supported = crate::provider::Capability::INPUTS
         .into_iter()
         .filter(|&key| modes.get(key) == Some(true))
         .map(|key| key.label().trim_end_matches(" input"))
         .collect::<Vec<_>>()
         .join(", ");
-    let supported = if supported.is_empty() {
-        "none"
+    let (inputs, preview) = if supported.is_empty() {
+        ("none", "")
     } else {
-        &supported
+        (
+            supported.as_str(),
+            "Bare read(media[1]) previews supported media. ",
+        )
     };
     format!(
         r#"def read(path, offset=1, limit=None):
-    """Numbered view, long lines shortened. Returns original UTF-8 (≤{data_mib} MiB). Negative offset from end. Missing: nearby names and None.
-    Bare read(media[1]) shows media ≤32 MiB; assign for .data bytes. Line ranges require text. Available media inputs: {supported}."""
+    """Numbered preview clips long lines; returns original UTF-8 (≤{data_mib} MiB). Negative offset from end. Missing: nearby names and None.
+    Available media inputs: {inputs}. {preview}Assign for .data bytes (≤{media_mib} MiB). Ranges require text."""
 
 def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
-    """edit(path, old, new): unique literal including whitespace, no line numbers. within=(first,last) inclusive; replace_all=True for all.
-    Batch: edit(path, [(old,new), (a,b,(4,8))]) or dicts with old,new and optional within,replace_all. All match original. Missing, ambiguous or overlapping: BartError, no edit; inspect and retry."""
+    """Unique literal including whitespace, no line numbers. within=(first,last) inclusive; replace_all=True for all.
+    edit(path, [(old,new), (a,b,(4,8))]) or dicts: old,new, optional within,replace_all. Match original; missing, ambiguous or overlapping: BartError, no edits."""
 
 def write(path, content: str):
-    """Create or replace a whole UTF-8 file, making parents. Preserves line endings and final newline status; new files end in LF. write and edit succeed silently."""
+    """Create/replace UTF-8 file and make parents. Preserve line endings and final newline status (new: LF). edit/write succeed silently."""
 
 "#,
         data_mib = FILE_BYTES / (1024 * 1024),
+        media_mib = crate::history::MAX_MEDIA_BYTES / (1024 * 1024),
     )
 }
 
@@ -182,32 +197,33 @@ fn commands(escape: bool, mode: super::TurnMode) -> String {
     use super::{BackgroundJobs, TurnMode};
     let ending = match mode {
         TurnMode::Prompt(BackgroundJobs::Stop) => {
-            "Ending the turn stops its jobs. Call build.wait() first if you need the result."
+            "Ending the turn stops its jobs; build.wait() first for results."
         }
         TurnMode::Prompt(BackgroundJobs::Keep) => {
-            "Jobs survive successful completion; caller owns cleanup. Call build.wait() before ending the turn if you need the result."
+            "Jobs survive successful completion; caller handles cleanup. Use build.wait() before answering for results."
         }
         TurnMode::Session => {
-            "When only the job remains, end with a one-line status; the notification resumes you."
+            "If only waiting, end with a one-line status; notification resumes you."
         }
     };
     let default = super::execution::DEFAULT_SECONDS;
     let (options, approval) = if escape {
         (
             ", sandbox: bool = True, reason: str | None = None",
-            "\n    run and bg_run are sandboxed. If a command needs outside access, pass sandbox=False and reason=\"why\" to request approval. It runs only if approved. Never bypass a refusal.",
+            "\n    run/bg_run are sandboxed. Outside access requires approval: sandbox=False, reason=\"why\". Never bypass refusal.",
         )
     } else {
         ("", "")
     };
     format!(
         r#"def run(argv, *, check: bool, timeout={default}, cwd=None, env=None, head=None, tail=None, input=None{options}) -> Result:
-    """run(["make", "test"], check=True, tail=20) shows exit and last 20 lines. Default: both ends of long logs.
-    Literal argv, no shell/glob. Per-call cwd/env, not os.chdir/os.environ. Pass input= for stdin: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
-    check required: True raises RunError with .result on failure; False allows nonzero (127 missing, 126 not executable). Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Surviving processes: job[r.retained_job].{approval}"""
+    """Use head or tail to preview that many lines. By default long logs show both ends.
+    Literal argv, no shell/glob. Use cwd/env, not os.chdir/os.environ. input: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
+    Required check: False allows nonzero (127 missing, 126 not executable); True raises RunError with .result on failure.
+    Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Survivors: job[r.retained_job].{approval}"""
 
 def bg_run(argv, *, notify=None, cwd=None, env=None{options}) -> Job:
-    """build = bg_run(["make"]). Same command rules, no timeout. job[build.id] survives restart. read(build, offset=-50) for progress. Streams require completion.
+    """build = bg_run(["make"]): same rules, no timeout. job[build.id] survives restart. Progress: read(build, offset=-50); streams require completion.
     Notifies on completion and first notify match (Rust regex, no look-around/backreferences). Work independently; don't poll or sleep. {ending}"""
 
 "#,
@@ -226,35 +242,18 @@ fn types(one_turn: bool) -> String {
         String::new()
     };
     format!(
-        r#"class Result:
-    """Negative return_code for signals. outcome: {{"exit": n}}, {{"signal": n}}, "killed" or "unknown". Both None while running. bool(result) tests exit 0, raises while running.
-    Text streams raise BartError if incomplete or not UTF-8. output combines both. Raw streams: .path for bytes, .incomplete is None or a reason."""
-    return_code: int | None
-    stdout: str
-    stderr: str
-    output: str
-    stdout_file: SavedStream
-    stderr_file: SavedStream
-    output_file: SavedStream
-    outcome: dict | str | None
-    timed_out: bool
-    retained_job: int | None
-    cleanup_error: str | None
+        r#""""For r = run(...), r.stdout and r.stderr are text; r.output combines both. Incomplete or invalid UTF-8 raises BartError.
+For raw bytes use r.output_file.path.read_bytes(). stdout_file, stderr_file and output_file each have .path and .incomplete (reason or None).
+r.return_code is negative for signals. r.outcome is {{"exit": n}}, {{"signal": n}}, "killed" or "unknown". Both are None while running. bool(r) tests exit 0 and raises while running.
+Also: r.timed_out (bool), r.retained_job (id or None), r.cleanup_error (str or None). RunError is a BartError with .result."""
 
 class Job(Result):
     id: int
     command: str
 {wait}    def kill(self): ...
 
-class BartError(Exception): ...
-class RunError(BartError):
-    result: Result
-
-class Text(str): ...
-class Cell:
-    """Paths: cell[N].code, .output, .status (JSONL), .run[M] (display log), .stdout[M], .stderr[M], .combined[M] (raw). E.g. cell[2].stderr[1].read_bytes()."""
-    def remaining(self) -> Text:
-        """Clipped? Filter cell[N].output.read_text() or call cell[N].remaining() bare for the next page when offered."""
+"""cell[N] paths: .code, .output, .status (JSONL), .run[M] (display), .stdout[M], .stderr[M], .combined[M] (raw).
+Example: cell[2].stderr[1].read_bytes(). If clipped, filter cell[N].output.read_text() or call cell[N].remaining() directly for the next page of text when offered."""
 
 def whoami() -> dict:
     """Current provider, model and reasoning_effort."""
@@ -265,70 +264,18 @@ def whoami() -> dict:
 const WEB_SEARCH: &str = r#"
 @auto_display
 def web_search(*queries: str) -> list[str]:
-    """Prints when called bare or returns web resources for each query as a separate string, in
-    input order.
-
-    web_search("WHATWG SSE event framing", "RFC 7636 PKCE requirements")
-
-    In auto_display mode, each query is automatically shown to you with delimiters `[Bart
-    web_search: query]`. One failed query does not fail the others, batch multiple. Only assign
-    `web_search` calls into a variable if you need to parse it in the python interpreter, you will
-    almost never need this since it's freeform text and just need the output, use bare unless good
-    reason not to"""
+    """Batch queries: web_search("SSE framing", "RFC 7636"). Call bare for [Bart web_search: query] sections.
+    Returns one string per query in order; failures independent. Assign only for Python processing."""
 "#;
 
 fn mcp(display: bool) -> String {
-    let bare_media = if display { " and returned media" } else { "" };
-    let capture_reason = if display {
-        " or to keep returned media out of view"
-    } else {
-        ""
-    };
-    let captured_media = if display {
-        " (use read(media[N]) only if you want to view one)"
-    } else {
-        ""
-    };
+    let media = if display { " and returned media" } else { "" };
     format!(
         r#"
-class _Mcp:
-    def find(self, scope: str | None = None, *, query: str | None = None) -> None:
-        """Search by action first: mcp.find(query="search issues") displays call-ready
-        matches. Scope to a server you know with mcp.find("github", query="search issues").
-        Browse with mcp.find("github") only if you don't know what to search for.
-        Check unfamiliar tools with mcp.find("github", query=...) instead of guessing arguments;
-        mcp.find("github/search_issues") requires a known exact tool name (raises BartError if absent), and mcp.find() lists servers.
-        All forms print results and return None. In contracts, ? marks optional keys,
-        = shows a default, format is a hint, extra keys are allowed unless restricted,
-        and omitted -> means Any (inspect result before indexing).
-        & means all branches; OneOf means exactly one. A tuple shape is a fixed-length JSON array.
-        list(prefix=[...], rest=...) constrains positions, not length. rules is exact JSON Schema."""
-    @auto_display
-    def batch(self, entries: list[tuple[str, dict[str, Any]] | list[Any]], /) -> list[dict[str, Any]]:
-        """Run 2+ independent MCP calls concurrently (prefer over a loop of mcp() calls; one error will not abort siblings). Call bare:
-            mcp.batch([("weather/get", {{"city": "Oslo"}}), ("weather/get", {{"city": "Lyon"}})])
-
-        Bart shows a compact JSON array{bare_media}: one row per input, in input order,
-        including failures. Each row has target, status, and either value (ok) or
-        error (not_sent, tool_error, unknown). No print, loop, or custom headings needed.
-        Assign only when Python filters or passes values to a later call{capture_reason}.
-        Assigning skips the JSON view{bare_media};
-        notes still appear, and media are saved as media[N]{captured_media}.
-
-        Use {{}} for empty arguments. Invalid entry shapes reject the batch before dispatch.
-        Invalid targets or arguments can be not_sent while siblings run. Don’t replay a whole
-        batch; check remote state before retrying a call that may have taken effect."""
-    @auto_display
-    def __call__(self, target: str, arguments: dict[str, Any], /) -> Any:
-        """Call bare — mcp("github/search_issues", {{"query": "login"}}) — to see the result as compact JSON{bare_media}.
-        Returns structured data when the tool provides it, otherwise a str (parse with json.loads if the text is JSON).
-        Assign only when Python parses or branches on it{capture_reason}; assigning skips the JSON view{bare_media},
-        while notes still appear and media are saved as media[N]{captured_media}.
-        Use mcp("server/tool", {{}}) for empty arguments, and mcp.batch([...]) for 2+ independent calls.
-        A tool error raises BartError. If a call that changes something fails midway, check the remote state before repeating it."""
-
-mcp: _Mcp
-
+"""Python only. Call bare to read Bart's compact JSON{media}. Bart handles truncation. Assign only to feed other code, never for display.
+mcp.find(query="list issues") prints signatures.
+mcp("server/tool", {{}}) returns data or raises BartError.
+mcp.batch([("server/a", {{}}), ("server/b", {{}})]) runs independent calls in parallel. Check each status before value; don't replay successes."""
 "#
     )
 }

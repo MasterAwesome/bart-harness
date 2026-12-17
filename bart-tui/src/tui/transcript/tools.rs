@@ -9,7 +9,6 @@ use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
-use std::time::Duration;
 
 const MAX_DIFF_ROWS: usize = 12;
 const MAX_DIFF_LINE_BYTES: usize = 384;
@@ -91,45 +90,35 @@ pub(super) fn tools(
     for call in calls {
         let row = |line| RenderRow::detail(line, call.detail);
         let t = theme();
-        let (glyph, color, summary, elapsed) = match &call.result {
+        let (glyph, color, summary) = match &call.result {
             None => (
                 SPIN[tick % SPIN.len()],
                 t.prism(tick),
                 "running…".to_owned(),
-                Some(Duration::from_secs(call.started.elapsed().as_secs())),
             ),
-            Some(Finished {
-                output,
-                status,
-                elapsed,
-            }) => {
+            Some(Finished { output, status }) => {
                 let (glyph, color) = match status {
                     Status::Succeeded => ("✓", t.color(Ink::Success)),
                     Status::Failed => ("✗", t.color(Ink::Error)),
                 };
-                (glyph, color, summary(output, &call.jobs), *elapsed)
+                (glyph, color, summary(output, &call.jobs))
             }
         };
-        let duration = elapsed.map_or_else(String::new, |elapsed| {
-            format!("  {:.1}s", elapsed.as_secs_f64())
-        });
         let width = usize::from(width);
         let summary = clip_end(&summary, width / 2);
-        let right = format!("{summary}{duration}");
+        let summary_width = text::width(&summary);
         let Subject { name, rest } = &call.subject;
-        let room = width.saturating_sub(lead_w + text::width(&right) + 5 + text::width(name));
+        let room = width.saturating_sub(lead_w + summary_width + 5 + text::width(name));
         let clipped = clip_end(rest, room);
         let left_w = lead_w + text::width(glyph) + 1 + text::width(name) + text::width(&clipped);
-        let gap = width
-            .saturating_sub(left_w + text::width(&right) + 1)
-            .max(2);
+        let gap = width.saturating_sub(left_w + summary_width + 1).max(2);
         let quiet = t.style(Ink::Secondary);
         let name_style = if name.is_empty() {
             t.style(Ink::Primary).bold()
         } else {
             Style::new().fg(helper_color(name, t)).bold()
         };
-        let mut spans = Vec::with_capacity(8);
+        let mut spans = Vec::with_capacity(7);
         if nested {
             spans.push(Span::styled("  ↳ ", t.style(Ink::Decoration)));
         }
@@ -139,11 +128,7 @@ pub(super) fn tools(
             Span::styled(name.clone(), name_style),
         ]);
         spans.extend(crate::tui::links::clipped(rest, clipped, quiet));
-        spans.extend([
-            Span::raw(" ".repeat(gap)),
-            Span::styled(summary, quiet),
-            Span::styled(duration, t.style(Ink::Secondary)),
-        ]);
+        spans.extend([Span::raw(" ".repeat(gap)), Span::styled(summary, quiet)]);
         lines.push(row(Line::from(spans)));
         if call.result.is_none()
             && let Some(activities) = live_activities(call, live)

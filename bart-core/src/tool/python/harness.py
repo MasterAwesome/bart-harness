@@ -318,7 +318,7 @@ _DIAGNOSTIC = re.compile(rb"(?im)\berror(?:\[[A-Z]\d+\])?:|^FAILED |^Traceback \
 
 def _bart(kind, fields):
     fields = str(fields).replace("\n", " ").replace("\r", " ")
-    return f"[Bart {kind}: {fields}]"
+    return f"[Bart {kind}: {fields}]" if kind else f"[Bart {fields}]"
 
 
 def _line_preview(line, kind, access):
@@ -401,7 +401,7 @@ class Result:
         if (self._output["completeness"] != "complete"
                 or self.stdout_file.incomplete is not None or self.stderr_file.incomplete is not None):
             flags = [*flags, "incomplete capture; partial output"]
-        return _bart(self._kind(), "; ".join([f"{self._reference} {self._state}", *flags]))
+        return _bart(None, "; ".join([f"{self._reference} {self._state}", *flags]))
 
     def _open_display(self):
         if self._display_view is not None:
@@ -417,12 +417,13 @@ class Result:
             yield result._heading(["output unavailable"]) + "\n" + _reason(error)
             return
         with file:
-            yield result._heading()
             if head is not None or tail is not None:
-                text = self._slice_view(file, result, head, tail)
+                text, flags = self._slice_view(file, result, head, tail)
+                yield result._heading(flags)
                 if text is not None:
                     yield "\n" + text
                 return
+            yield result._heading()
             remaining = (os.fstat(file.fileno()).st_size if result._display_size is None
                          else result._display_size)
             limit, edge = _JOB_PREVIEW if result._kind() == "job" else _RUN_PREVIEW
@@ -452,7 +453,7 @@ class Result:
             if tail_lines is not None:
                 tail_lines.append(raw)
         if not total:
-            return None
+            return None, ()
 
         def decode(rows):
             kind = result._kind()
@@ -465,28 +466,19 @@ class Result:
                 return text[:-1]
             return text
 
-        if head is not None and tail is not None:
-            if head + tail >= total:
-                extra = total - len(head_lines)
-                tail_part = list(tail_lines)[-extra:] if extra > 0 else []
-                return decode(head_lines + tail_part)
-            omitted = total - head - tail
-            marker = _bart(result._kind(), f"{result._reference} {omitted} lines omitted")
-            parts = [
-                *([] if not head_lines else [decode(head_lines)]),
-                marker,
-                *([] if not tail_lines else [decode(list(tail_lines))]),
-            ]
-            return "\n".join(parts)
-        if head is not None:
-            if head >= total:
-                return decode(head_lines)
-            marker = _bart(result._kind(), f"{result._reference} {total - head} lines omitted")
-            return "\n".join([*([] if not head_lines else [decode(head_lines)]), marker])
-        if tail >= total:
-            return decode(list(tail_lines))
-        marker = _bart(result._kind(), f"{result._reference} {total - tail} lines omitted")
-        return "\n".join([marker, *([] if not tail_lines else [decode(list(tail_lines))])])
+        extra = total - len(head_lines)
+        tail_part = list(tail_lines or ())[-extra:] if extra else []
+        omitted = extra - len(tail_part)
+        if not omitted:
+            return decode(head_lines + tail_part), ()
+        gap = f"{omitted} {'line' if omitted == 1 else 'lines'} omitted"
+        if head_lines and tail_part:
+            return "\n".join([decode(head_lines), _bart(None, gap), decode(tail_part)]), ()
+        if head_lines:
+            return decode(head_lines), [f"last {gap}"]
+        if tail_part:
+            return decode(tail_part), [f"first {gap}"]
+        return None, [gap]
 
     def _display(self):
         for part in self._view_parts():
@@ -516,9 +508,13 @@ class Result:
         tail_txt = tail_raw.decode("utf-8", errors="backslashreplace").strip("\n")
         parts = [head_txt]
 
+        access = f"; {self._log_access()}"
+
         def omit(count):
+            nonlocal access
             if count:
-                parts.append(_bart(self._kind(), f"{self._log_access()} for full log, {count} bytes omitted"))
+                parts.append(_bart(None, f"{count} bytes omitted{access}"))
+                access = ""
 
         if self.return_code not in (None, 0):
             file.seek(head_end)
@@ -810,7 +806,7 @@ def whoami():
 def _background(argv, notify, env, **options):
     result = Job(**_call("background", argv=_argv(argv), notify=notify,
                         env={} if env is None else dict(env), **options), launch_cell=_activity_cell)
-    _diagnostic(_bart("job", f"job[{result.id}] started"))
+    _diagnostic(_bart(None, f"job[{result.id}] started"))
     return result
 
 

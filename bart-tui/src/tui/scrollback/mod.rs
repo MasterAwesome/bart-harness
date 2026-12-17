@@ -1047,7 +1047,6 @@ mod tests {
                 id: "t1".into(),
                 output: "ok".into(),
                 status: crate::tool::Status::Succeeded,
-                elapsed: None,
                 jobs: Vec::new(),
                 diffs: Vec::new(),
             },
