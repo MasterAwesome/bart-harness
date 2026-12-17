@@ -923,6 +923,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bang_runs_a_local_shell_command_and_shows_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, requests) = crate::provider::mock::serve(dir.path(), vec![]).await;
+        let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+        let enter = |app: &mut App| {
+            app.update(Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                Modifiers::NONE,
+            )))))
+        };
+
+        app.insert("!");
+        assert!(enter(&mut app).is_empty());
+        assert_eq!(app.status.text(), Some("type a command after !"));
+        assert_eq!(app.drafts.composer.text(), "!");
+        app.drafts.composer.clear();
+
+        app.insert("!  echo hi  ");
+        let effects = enter(&mut app);
+        let [Effect::Spawn(ticket, Task::Shell { command, cwd })] = effects.as_slice() else {
+            panic!("expected a single shell task");
+        };
+        assert_eq!((ticket.kind, command.as_str()), (Kind::Shell, "echo hi"));
+        assert_eq!(cwd, &app.shared.cwd);
+        assert!(app.drafts.composer.is_empty());
+        assert!(app.turn.is_none(), "a shell command is not a turn");
+        assert_eq!(app.drafts.sent.last().map(String::as_str), Some("!echo hi"));
+
+        app.insert("!echo again");
+        assert!(enter(&mut app).is_empty());
+        assert_eq!(app.status.text(), Some("a shell command is still running"));
+        assert_eq!(app.drafts.composer.text(), "!echo again");
+
+        let ticket = *ticket;
+        app.update(Msg::Done(Done {
+            ticket,
+            result: TaskResult::Shell(Box::new(crate::tui::shell::Run {
+                command: "echo hi".into(),
+                output: "bang-output-marker\n".into(),
+                truncated: false,
+                outcome: crate::tui::shell::Outcome::Exited(3),
+            })),
+        }));
+        assert_eq!(transcript_copies(&app, "bang-output-marker"), 1);
+        assert_eq!(transcript_copies(&app, "exit 3"), 1);
+        assert!(requests.lock().unwrap().is_empty());
+        runtime.running.take().unwrap().driver.stop().await.unwrap();
+    }
+
     fn transcript_copies(app: &App, text: &str) -> usize {
         app.transcript
             .blocks()

@@ -413,6 +413,55 @@ impl Transcript {
         self.append([block], None);
     }
 
+    /// A locally run `!command` with its output; shown only, never part of the conversation.
+    pub(super) fn shell(&mut self, run: &super::shell::Run) -> Block {
+        use super::shell::Outcome;
+        let command = Clean::new(&run.command);
+        let mut lines: Vec<Line<'static>> = command
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                Line::from(vec![
+                    Span::styled(
+                        if index == 0 { "! " } else { "  " },
+                        theme().style(Ink::Accent).bold(),
+                    ),
+                    Span::styled(line.to_owned(), Style::new().bold()),
+                ])
+            })
+            .collect();
+        let output = Clean::new(&run.output);
+        let quiet = theme().style(Ink::Secondary);
+        lines.extend(
+            output
+                .lines()
+                .map(|line| Line::styled(format!("  {line}"), theme().style(Ink::Primary))),
+        );
+        if output.trim().is_empty() {
+            lines.push(Line::styled("  (no output)", quiet));
+        }
+        if run.truncated {
+            lines.push(Line::styled("  … output truncated", quiet));
+        }
+        let failure = match &run.outcome {
+            Outcome::Success => None,
+            Outcome::Exited(code) => Some(format!("exit {code}")),
+            Outcome::Signaled => Some("terminated by signal".to_owned()),
+            Outcome::TimedOut => Some(format!(
+                "timed out after {}s and was killed",
+                super::shell::TIMEOUT.as_secs()
+            )),
+            Outcome::Failed(error) => Some(Clean::new(error).to_string()),
+        };
+        if let Some(failure) = failure {
+            lines.push(Line::styled(
+                format!("  {failure}"),
+                theme().style(Ink::Error),
+            ));
+        }
+        self.notice(Text::from(lines))
+    }
+
     pub(super) fn notice(&mut self, text: Text<'static>) -> Block {
         Block::new(
             Kind::Notice,

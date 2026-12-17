@@ -135,6 +135,7 @@ pub(super) enum Kind {
     Mcp,
     Prepare,
     Delete,
+    Shell,
     Preferences,
     Remember,
     Copy,
@@ -152,6 +153,7 @@ impl Kind {
             | Self::Files
             | Self::Skills
             | Self::Prepare
+            | Self::Shell
             | Self::Copy => true,
             Self::Open
             | Self::Mcp
@@ -199,6 +201,7 @@ pub(super) enum TaskResult {
     SkillsLoaded(Vec<crate::agent::SkillSummary>),
     McpToggled(String, Result<(bool, Option<String>), String>),
     Deleted(String, Result<(), String>),
+    Shell(Box<super::shell::Run>),
 }
 pub(super) struct Opened {
     pub(super) session: Session,
@@ -334,6 +337,10 @@ pub(super) enum Task {
         delivery: Delivery,
     },
     Delete(Sessions, String),
+    Shell {
+        command: String,
+        cwd: PathBuf,
+    },
 }
 
 pub(super) async fn delete_if_empty(sessions: Sessions, id: &str) -> Result<bool, String> {
@@ -374,6 +381,7 @@ impl Task {
             Self::Mcp { .. } => Kind::Mcp,
             Self::Prepare { .. } => Kind::Prepare,
             Self::Delete(..) => Kind::Delete,
+            Self::Shell { .. } => Kind::Shell,
         }
     }
     async fn run(self) -> TaskResult {
@@ -526,6 +534,9 @@ impl Task {
                 let deleted = id.clone();
                 let result = blocking(move || sessions.locate(&id)?.delete(&id)).await;
                 TaskResult::Deleted(deleted, result)
+            }
+            Self::Shell { command, cwd } => {
+                TaskResult::Shell(Box::new(super::shell::run(command, cwd).await))
             }
         }
     }

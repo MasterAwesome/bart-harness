@@ -36,6 +36,7 @@ mod scrollback;
 mod search;
 mod selection;
 mod session;
+mod shell;
 mod status;
 mod tasks;
 mod text;

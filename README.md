@@ -120,6 +120,7 @@ bart --approval manual --jail --no-network
 | `@` | Insert a workspace file path |
 | `Ctrl+V` | Paste a clipboard screenshot |
 | `/resume`, `/rewind` | Resume a session; undo conversation back to an earlier message (files untouched) |
+| `!command` | Run a shell command in the working directory and show its output; the model doesn't see it, and it runs without approval or `--jail` isolation |
 | `/compact` | Compact context and continue |
 | `/settings` | Configure approval mode, sandbox and preferences |
 

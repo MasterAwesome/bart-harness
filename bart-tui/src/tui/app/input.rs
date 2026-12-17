@@ -28,6 +28,10 @@ impl App {
             self.start_task(Task::Attach(path));
             return;
         }
+        if let Some(command) = self.drafts.composer.text().strip_prefix('!') {
+            let command = command.trim().to_owned();
+            return self.run_shell(command);
+        }
         if self.drafts.composer.text().starts_with('/')
             || paste::references(self.drafts.composer.text())
                 .next()
@@ -45,6 +49,27 @@ impl App {
             },
             delivery,
         );
+    }
+
+    /// `!command`: run it locally and show the output in the transcript. The model never sees it.
+    fn run_shell(&mut self, command: String) {
+        if command.is_empty() {
+            self.set_status(StatusKind::Info, "type a command after !");
+        } else if self.turn.is_some() {
+            self.set_status(StatusKind::Info, "finish or interrupt the turn first");
+        } else if self.active_task(Kind::Shell) {
+            self.set_status(StatusKind::Info, "a shell command is still running");
+        } else {
+            self.status.clear();
+            self.drafts.composer.clear();
+            self.drafts.browsing = None;
+            self.remember_input(format!("!{command}"));
+            self.set_status(StatusKind::Info, format!("running: {command}"));
+            self.start_task(Task::Shell {
+                command,
+                cwd: self.shared.cwd.clone(),
+            });
+        }
     }
 
     fn prepare_input(&mut self, delivery: Delivery) {

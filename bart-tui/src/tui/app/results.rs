@@ -112,6 +112,12 @@ impl App {
             TaskResult::SkillsLoaded(skills) => self.skills_loaded(skills),
             TaskResult::McpToggled(name, result) => self.mcp_done(&name, result),
             TaskResult::Deleted(id, result) => self.deleted(&id, result),
+            TaskResult::Shell(run) => {
+                let width = self.geometry.size.width;
+                let mut blocks = self.transcript.apply(UiEvent::MessageBoundary, width);
+                blocks.push(self.transcript.shell(&run));
+                self.append_display(blocks);
+            }
         }
     }
 
