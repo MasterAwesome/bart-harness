@@ -430,6 +430,7 @@ pub(super) fn data_models(list: &Value) -> Result<impl Iterator<Item = (&Value, 
             .as_u64()
             .or(model.context_window)
             .or_else(|| row["max_input_tokens"].as_u64())
+            .or_else(|| row["max_model_len"].as_u64())
             .or_else(|| row["meta"]["n_ctx"].as_u64());
         Some((row, model))
     }))

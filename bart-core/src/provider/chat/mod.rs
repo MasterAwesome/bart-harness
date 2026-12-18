@@ -242,7 +242,7 @@ impl ChoiceDelta<'_> {
 
 #[derive(Deserialize)]
 struct CallFragment {
-    index: u64,
+    index: Option<u64>,
     id: Option<String>,
     #[serde(rename = "type")]
     _kind: Option<CallKind>,
@@ -343,7 +343,7 @@ pub(super) struct Stream {
 }
 
 struct Call {
-    index: u64,
+    index: Option<u64>,
     id: Option<String>,
     name: Option<String>,
     arguments: Option<String>,
@@ -523,7 +523,9 @@ impl Stream {
             }
             self.annotations.push(annotation);
         }
-        for fragment in delta.tool_calls.into_iter().flatten() {
+        let fragments = delta.tool_calls.unwrap_or_default();
+        let single = fragments.len() == 1;
+        for fragment in fragments {
             if let Some(arguments) = fragment
                 .function
                 .as_ref()
@@ -531,7 +533,7 @@ impl Stream {
             {
                 on_delta(Delta::ToolBytes(arguments.len()));
             }
-            self.fragment(fragment)?;
+            self.fragment(fragment, single)?;
         }
         Ok(())
     }
@@ -627,7 +629,41 @@ impl Stream {
         Ok(())
     }
 
-    fn fragment(&mut self, fragment: CallFragment) -> Result<(), Error> {
+    fn call_position(
+        &self,
+        index: Option<u64>,
+        id: Option<&str>,
+        single: bool,
+    ) -> Result<Option<usize>, Error> {
+        let by_index = index.and_then(|i| self.calls.iter().position(|call| call.index == Some(i)));
+        let by_id = id.and_then(|s| {
+            self.calls
+                .iter()
+                .position(|call| call.id.as_deref() == Some(s))
+        });
+        if matches!((by_index, by_id), (Some(a), Some(b)) if a != b) {
+            return Err(Error::Invalid("tool call index conflicts with id".into()));
+        }
+        if let Some(at) = by_index.or(by_id) {
+            return Ok(Some(at));
+        }
+        if single
+            && let [call] = self.calls.as_slice()
+            && (index.is_none() || call.index.is_none())
+            && (id.is_none() || call.id.is_none())
+        {
+            return Ok(Some(0));
+        }
+        if index.is_some()
+            || (single && self.calls.is_empty())
+            || (id.is_some() && self.calls.iter().all(|call| call.id.is_some()))
+        {
+            return Ok(None);
+        }
+        Err(Error::Invalid("ambiguous tool call without index".into()))
+    }
+
+    fn fragment(&mut self, fragment: CallFragment, single: bool) -> Result<(), Error> {
         let CallFragment {
             index,
             id,
@@ -635,7 +671,8 @@ impl Stream {
             function,
             extra_content,
         } = fragment;
-        let position = match self.calls.iter().position(|call| call.index == index) {
+        let id = id.filter(|id| !id.is_empty());
+        let position = match self.call_position(index, id.as_deref(), single)? {
             Some(position) => position,
             None if self.calls.len() == MAX_CALLS => {
                 return Err(Error::Limit(format!("more than {MAX_CALLS} tool calls")));
@@ -652,6 +689,12 @@ impl Stream {
             }
         };
         let call = &mut self.calls[position];
+        if let Some(index) = index {
+            if call.index.is_some_and(|known| known != index) {
+                return Err(Error::Invalid("tool call changed its index".into()));
+            }
+            call.index = Some(index);
+        }
         let (name, arguments) =
             function.map_or((None, None), |function| (function.name, function.arguments));
         if let Some(arguments) = arguments {
@@ -667,7 +710,7 @@ impl Stream {
                 (Some(known), Some(value)) if known == value => {}
                 (Some(_), Some(_)) => {
                     return Err(Error::Invalid(format!(
-                        "tool call {index} changed its id or name"
+                        "tool call {position} changed its id or name"
                     )));
                 }
             }
@@ -745,15 +788,16 @@ impl Stream {
             });
         }
         let output_limit = self.finish == Some(FinishReason::Length);
-        self.calls.sort_by_key(|call| call.index);
-        for call in std::mem::take(&mut self.calls) {
+        if self.calls.iter().all(|call| call.index.is_some()) {
+            self.calls.sort_by_key(|call| call.index);
+        }
+        for (position, call) in std::mem::take(&mut self.calls).into_iter().enumerate() {
             let (Some(id), Some(name)) = (call.id, call.name) else {
                 if output_limit {
                     return Err(Error::Incomplete("length".into()));
                 }
                 return Err(Error::Invalid(format!(
-                    "tool call {} without id or name",
-                    call.index
+                    "tool call {position} without id or name"
                 )));
             };
             let Some(raw) = call.arguments else {

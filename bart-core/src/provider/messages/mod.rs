@@ -25,7 +25,7 @@ pub(super) fn authorize(builder: reqwest::RequestBuilder, key: &str) -> reqwest:
 
 #[derive(Deserialize)]
 struct Paged {
-    has_more: bool,
+    has_more: Option<bool>,
     last_id: Option<String>,
 }
 
@@ -34,14 +34,17 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
         .map_err(|error| Error::Invalid(format!("invalid model list: {error}")))?;
     let next = match paged {
         Paged {
-            has_more: true,
-            last_id: None,
-        } => {
-            return Err(Error::Invalid(
-                "the model list has more pages but no cursor".into(),
-            ));
-        }
-        Paged { has_more, last_id } => last_id.filter(|_| has_more),
+            has_more: Some(true),
+            last_id,
+        } => match last_id.filter(|id| !id.is_empty()) {
+            Some(cursor) => Some(cursor),
+            None => {
+                return Err(Error::Invalid(
+                    "the model list has more pages but no cursor".into(),
+                ));
+            }
+        },
+        Paged { .. } => None,
     };
     let models = super::data_models(list)?
         .map(|(row, mut model)| {
@@ -169,6 +172,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
             ),
             Message::Assistant(assistant) => {
                 let same = request.same_model(assistant);
+                let official = request.provider.at("https://api.anthropic.com/v1");
                 for part in &assistant.parts {
                     match (&part.content, part.replay.as_deref().filter(|_| same)) {
                         (
@@ -178,6 +182,12 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                             | Content::Other,
                             Some(replay),
                         ) => {
+                            if official
+                                && replay["type"] == "thinking"
+                                && !replay["signature"].is_string()
+                            {
+                                continue;
+                            }
                             push("assistant", Value::clone(replay));
                         }
                         (Content::Text(text), _) if !text.is_empty() => {
@@ -344,12 +354,12 @@ enum BlockDelta {
 enum Kind {
     Text {
         #[serde(rename = "text")]
-        _text: String,
+        _text: Option<String>,
         citations: Option<Vec<Citation>>,
     },
     Thinking {
         #[serde(rename = "thinking")]
-        _thinking: String,
+        _thinking: Option<String>,
     },
     RedactedThinking {
         #[serde(rename = "data")]
@@ -731,15 +741,10 @@ impl Block {
                 Some(text) if !text.is_empty() => Content::Text(text.to_owned().into()),
                 _ => Content::Other,
             },
-            Kind::Thinking { .. } => {
-                if !value["signature"].is_string() {
-                    return Err(Error::Invalid("thinking block without signature".into()));
-                }
-                match value["thinking"].as_str() {
-                    Some(text) if !text.is_empty() => Content::Reasoning(text.to_owned().into()),
-                    _ => Content::Other,
-                }
-            }
+            Kind::Thinking { .. } => match value["thinking"].as_str() {
+                Some(text) if !text.is_empty() => Content::Reasoning(text.to_owned().into()),
+                _ => Content::Other,
+            },
             Kind::Unknown => {
                 return Err(Error::Invalid("unknown Messages content block type".into()));
             }
@@ -751,7 +756,15 @@ impl Block {
                 Content::Other
             }
             Kind::ToolUse { id, name } => {
-                let arguments = Arguments::from_wire(raw_input);
+                let arguments = if self.input.as_deref().is_none_or(str::is_empty)
+                    && value["input"]
+                        .as_object()
+                        .is_some_and(|input| !input.is_empty())
+                {
+                    Arguments::from(value["input"].take())
+                } else {
+                    Arguments::from_wire(raw_input)
+                };
                 if arguments.as_object().is_none() {
                     return Err(Error::Invalid("tool input is not a JSON object".into()));
                 }

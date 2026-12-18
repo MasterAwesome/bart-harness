@@ -305,12 +305,7 @@ fn rebuild(content: &Content) -> Option<Input<'_>> {
 #[serde(tag = "type")]
 pub(super) enum Event<P> {
     #[serde(rename = "response.output_item.added")]
-    Added {
-        #[serde(rename = "sequence_number")]
-        _sequence_number: u64,
-        output_index: u64,
-        item: ItemHead,
-    },
+    Added { output_index: u64, item: ItemHead },
     #[serde(rename = "response.output_text.delta")]
     TextDelta { delta: String },
     #[serde(rename = "response.reasoning_summary_part.added")]
@@ -325,18 +320,9 @@ pub(super) enum Event<P> {
     #[serde(rename = "response.custom_tool_call_input.delta")]
     CustomInputDelta { delta: String },
     #[serde(rename = "response.output_item.done")]
-    Done {
-        #[serde(rename = "sequence_number")]
-        _sequence_number: u64,
-        output_index: u64,
-        item: Value,
-    },
+    Done { output_index: u64, item: Value },
     #[serde(rename = "response.completed")]
-    Completed {
-        #[serde(rename = "sequence_number")]
-        _sequence_number: u64,
-        response: Box<Terminal<P>>,
-    },
+    Completed { response: Box<Terminal<P>> },
     #[serde(rename = "response.incomplete")]
     Incomplete { response: Value },
     #[serde(rename = "response.failed")]
@@ -380,11 +366,11 @@ pub(super) fn failure(error: &Value) -> Error {
 pub(super) struct Terminal<P> {
     id: String,
     object: String,
-    #[serde(rename = "created_at")]
-    _created_at: u64,
     status: String,
     model: String,
+    #[serde(default)]
     error: Value,
+    #[serde(default)]
     incomplete_details: Value,
     output: Vec<Value>,
     usage: Option<ResponsesUsage>,
@@ -436,11 +422,11 @@ impl ResponsesUsage {
 enum Item {
     Message {
         role: String,
-        status: String,
+        status: Option<String>,
         content: Vec<MessageContent>,
     },
     Reasoning {
-        summary: Vec<ReasoningText>,
+        summary: Option<Vec<ReasoningText>>,
         content: Option<Vec<ReasoningText>>,
     },
     FunctionCall {
@@ -823,7 +809,9 @@ fn part(
             content,
         } => {
             if role != "assistant"
-                || (status != "completed" && !(allow_incomplete && status == "incomplete"))
+                || status
+                    .as_deref()
+                    .is_some_and(|s| s != "completed" && !(allow_incomplete && s == "incomplete"))
             {
                 return Err(Error::Invalid(
                     "completed assistant message requires role assistant and status completed"
@@ -851,7 +839,7 @@ fn part(
                     .join("\n\n")
             };
             Content::Reasoning(
-                match joined(&summary, "summary_text") {
+                match joined(summary.as_deref().unwrap_or_default(), "summary_text") {
                     summary if summary.is_empty() => {
                         joined(content.as_deref().unwrap_or_default(), "reasoning_text")
                     }
