@@ -116,7 +116,7 @@ async fn dropped_mcp_refresh(proactive: bool) {
     let store = Store::new(dir.path().join("auth.json"));
     store.update(async |all| {
         all.mcp.insert("docs".into(), auth::SecretValue(serde_json::json!({
-            "client_id":"fixture", "token_response": {
+            "client_id": "fixture", "issuer": server.url, "token_response": {
                 "access_token":"access-A", "refresh_token":"A", "token_type":"Bearer", "expires_in":3600
             }, "token_received_at": if proactive {0} else {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()}
         })));
@@ -287,6 +287,7 @@ async fn refresh_holds_store_lock_until_rotated_credentials_are_persisted() {
                 "docs".into(),
                 auth::SecretValue(serde_json::json!({
                     "client_id": "fixture",
+                    "issuer": endpoint,
                     "token_response": {
                         "access_token": "access-A",
                         "refresh_token": "A",
