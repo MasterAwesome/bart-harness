@@ -552,7 +552,11 @@ impl Artifacts {
             path,
             media_type: file.media_type().into(),
             byte_len: file.bytes().len(),
-            label: file.label,
+            label: if file.label.is_empty() {
+                bart!(Media, "media[{number}]")
+            } else {
+                file.label
+            },
         })
     }
 

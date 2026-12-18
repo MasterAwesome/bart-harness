@@ -726,7 +726,11 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
         let messages = requests[0]["messages"].as_array().unwrap();
         let last_two = &messages[messages.len() - 2..];
         assert_eq!(
-            last_two[1]["content"][0]["image_url"]["url"],
+            last_two[1]["content"][0],
+            json!({ "type": "text", "text": "[Bart media: media[1]]" })
+        );
+        assert_eq!(
+            last_two[1]["content"][1]["image_url"]["url"],
             format!(
                 "data:image/png;base64,{}",
                 crate::history::test_support::PNG_BASE64

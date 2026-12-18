@@ -1657,7 +1657,8 @@ class _ImageBuffer(io.BytesIO):
 def _show_image(image):
     with _ImageBuffer() as data:
         image.save(data, format="PNG")
-        _call("media", label="", data=base64.b64encode(data.getvalue()).decode("ascii"))
+        name = getattr(image, "filename", None) or f"cell[{_activity_cell}] image"
+        _ReadMedia(os.fsdecode(name), data.getvalue())._display()
 
 
 def _is_image(value):
