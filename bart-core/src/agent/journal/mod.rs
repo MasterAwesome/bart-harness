@@ -147,12 +147,13 @@ impl Journal {
         };
     }
 
+    #[cfg(test)]
     pub(super) async fn append(&mut self, messages: Vec<Message>) -> &[Message] {
         self.settle_recording().await;
         self.stage_append(messages)
     }
 
-    fn stage_append(&mut self, messages: Vec<Message>) -> &[Message] {
+    pub(super) fn stage_append(&mut self, messages: Vec<Message>) -> &[Message] {
         let start = self.history().len();
         if !messages.is_empty() {
             self.stage(|recorder| recorder.append_batch(messages.clone()));

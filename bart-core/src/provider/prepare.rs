@@ -1,7 +1,55 @@
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 use tokio::sync::Mutex;
 
 use super::{Cache, Error, Provider, Request, Tools};
-use crate::history::{Message, ToolDefinition as Definition};
+use crate::history::{Message, Notification, NotificationKind, ToolDefinition as Definition};
+
+fn job_event(message: &Message) -> Option<&Notification> {
+    match message {
+        Message::Notification(note) if note.kind != NotificationKind::Recovery => Some(note),
+        _ => None,
+    }
+}
+
+pub(super) fn input_text(history: &[Message], at: usize) -> Option<Cow<'_, str>> {
+    let message = history.get(at)?;
+    let Some(first) = job_event(message) else {
+        return Some(message.model_text());
+    };
+    if at > 0 && job_event(&history[at - 1]).is_some() {
+        return None;
+    }
+    if history.get(at + 1).and_then(job_event).is_none() {
+        return Some(Cow::Borrowed(&first.text));
+    }
+    let events = history[at..].iter().map_while(job_event);
+    let finished: HashSet<_> = events
+        .clone()
+        .filter_map(Notification::terminal_job)
+        .collect();
+    let mut matches = HashMap::new();
+    let mut parts = Vec::new();
+    for note in events {
+        match note.kind {
+            NotificationKind::JobMatched { id } if finished.contains(&id) => {
+                matches.insert(id, note.text.as_ref());
+            }
+            NotificationKind::JobCommandExited { id, .. } if finished.contains(&id) => (),
+            _ => {
+                parts.push(note.text.as_ref());
+                if let Some(id) = note.terminal_job()
+                    && let Some(evidence) = matches.remove(&id)
+                {
+                    parts.push(evidence);
+                }
+            }
+        }
+    }
+    Some(Cow::Owned(parts.join("\n")))
+}
 
 pub(super) async fn run<I: Send + 'static, T: Send + 'static>(
     snapshot: impl FnOnce() -> I,

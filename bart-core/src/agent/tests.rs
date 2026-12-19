@@ -583,7 +583,7 @@ fn user_messages(request: &serde_json::Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn steers_join_at_the_next_request_even_after_the_last_one() {
+async fn steers_join_the_tool_followup_but_late_input_starts_a_new_turn() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("agent-steer");
     let replies = vec![
@@ -626,7 +626,11 @@ async fn steers_join_at_the_next_request_even_after_the_last_one() {
         })
         .await
         .unwrap();
-    assert_eq!(steered, ["mid-command", "during the answer"]);
+    assert_eq!(steered, ["mid-command"]);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let next = session.next_turn().expect("late input is still queued");
+    assert_eq!(next.submission().text, "during the answer");
+    next.run(|_: Event<'_>| {}).await.unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3, "a late steer still gets a response");
     assert_eq!(user_messages(&requests[1]), ["go", "mid-command"]);
@@ -2468,7 +2472,7 @@ fn canceled_admissions_return_reserved_input_but_never_requeue_staged_input_or_j
             inbox.is_empty(),
             "staging synchronously acknowledges the reservation"
         );
-        assert_eq!(session.journal.history().len(), 3);
+        assert!(matches!(session.journal.history(), [Message::User(_), Message::Notification(note), Message::User(_), Message::User(_)] if note.terminal_job() == Some(job)));
         assert_eq!(
             *accepted.lock().unwrap(),
             [
@@ -2491,12 +2495,14 @@ fn canceled_admissions_return_reserved_input_but_never_requeue_staged_input_or_j
         );
         worker.release().await;
         session.settle_recording(&mut report).await;
+        let other = python(&session, "bg_run(['true'])").await.jobs[0];
+        context.jobs.settled().await;
         let worker = blocked_worker().await;
         assert!(session.report_jobs(&mut report).now_or_never().is_none());
         worker.release().await;
         session.report_jobs(&mut report).await;
         assert_eq!(session.finish().await, Default::default());
-        assert_eq!(delivered.iter().filter(|&&id| id == job).count(), 1);
+        assert_eq!(delivered, [job, other]);
         let resumed = sessions.resume(&id).unwrap();
         assert_eq!(resumed.conversation.history(), session.journal.history());
         for input in ["retry before staging", "accepted before persistence"] {
@@ -3495,7 +3501,8 @@ async fn compaction_never_drains_job_notifications_and_reads_fresh_host_facts() 
     let release = dir.path().join("release");
     let jobs = Arc::new(std::sync::OnceLock::<Arc<crate::tool::Jobs>>::new());
     let hook = Arc::clone(&jobs);
-    let (provider, requests) = serve_with(dir.path(), vec![Reply::text("Reviewed.")], move |_| {
+    let replies = vec![Reply::text("Reviewed."), Reply::text("Reports handled.")];
+    let (provider, requests) = serve_with(dir.path(), replies, move |_| {
         let release = release.clone();
         let hook = Arc::clone(&hook);
         async move {
@@ -3525,7 +3532,7 @@ async fn compaction_never_drains_job_notifications_and_reads_fresh_host_facts() 
     assert!(jobs.set(Arc::clone(&session.context.jobs)).is_ok());
     let started = python(
         &session,
-        "bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done'])",
+        "bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done; echo LATER_JOB'])",
     )
     .await;
     assert!(!started.is_error(), "{}", started.text);
@@ -3551,14 +3558,195 @@ async fn compaction_never_drains_job_notifications_and_reads_fresh_host_facts() 
     let fresh = session.host_snapshot();
     assert_ne!(stale, fresh);
     assert_eq!(installed.state.as_ref(), fresh);
-    assert_eq!(session.context.jobs.take_notifications().len(), 2);
+    let mut reported = Vec::new();
+    session
+        .wake(|event: Event<'_>| {
+            if let Event::Notification(note) = event {
+                reported.extend(note.terminal_job());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reported.len(), 2);
+    assert!(!session.jobs().has_notifications());
+    let requests = requests.lock().unwrap();
+    let inputs = user_messages(&requests[1]);
+    let batch = inputs.last().unwrap();
+    assert!(batch.contains("JOB_DONE") && batch.contains("LATER_JOB"));
+}
+
+fn protocol_reply(
+    protocol: crate::provider::HttpProtocol,
+    text: &str,
+) -> crate::provider::mock::Reply {
+    use crate::provider::{
+        HttpProtocol,
+        mock::{Reply, completed},
+    };
+    let chunks = match protocol {
+        HttpProtocol::Chat => return Reply::text(text),
+        HttpProtocol::Responses => {
+            let item = json!({"type":"message","id":"msg","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]});
+            vec![
+                json!({"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":item}),
+                completed("m", &[item]),
+            ]
+        }
+        HttpProtocol::Messages => vec![
+            json!({"type":"message_start","message":{"id":"msg","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}),
+            json!({"type":"message_stop"}),
+        ],
+        HttpProtocol::Gemini => vec![
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP","index":0}],"responseId":"r","modelVersion":"m","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":10}}),
+        ],
+    };
+    Reply {
+        status: 200,
+        authorization: None,
+        delay: Duration::ZERO,
+        chunks,
+        ends: true,
+    }
+}
+
+fn assert_job_wire(protocol: crate::provider::HttpProtocol, request: &serde_json::Value) {
+    use crate::provider::HttpProtocol;
+    let (tool, batch, user) = match protocol {
+        HttpProtocol::Chat => {
+            let messages = request["messages"].as_array().unwrap();
+            let tail = &messages[messages.len() - 3..];
+            (&tail[0], &tail[1]["content"], &tail[2]["content"])
+        }
+        HttpProtocol::Responses => {
+            let messages = request["input"].as_array().unwrap();
+            let tail = &messages[messages.len() - 3..];
+            (
+                &tail[0],
+                &tail[1]["content"][0]["text"],
+                &tail[2]["content"][0]["text"],
+            )
+        }
+        HttpProtocol::Messages => {
+            let blocks = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+            (&blocks[0], &blocks[1]["text"], &blocks[2]["text"])
+        }
+        HttpProtocol::Gemini => {
+            let contents = request["contents"].as_array().unwrap();
+            let tail = &contents[contents.len() - 2..];
+            assert_eq!(tail[0]["parts"].as_array().unwrap().len(), 1);
+            (
+                &tail[0]["parts"][0]["functionResponse"],
+                &tail[1]["parts"][0]["text"],
+                &tail[1]["parts"][1]["text"],
+            )
+        }
+    };
+    assert!(
+        tool.to_string().contains("job-started"),
+        "{protocol:?}: {tool}"
+    );
+    let text = batch.as_str().unwrap();
+    assert!(
+        text.contains("first-match") && text.contains("end-one") && text.contains("end-two"),
+        "{protocol:?}: {text}"
+    );
+    assert!(!text.contains("child processes still run"));
+    assert_eq!(
+        text.lines().filter(|line| *line == "first-match").count(),
+        1
+    );
+    assert_eq!(user, "user-followup");
+}
+
+#[tokio::test]
+async fn providers_receive_one_job_input_after_the_tool_results_before_the_user() {
+    use crate::provider::{Custom, HttpProtocol, mock::serve};
+    for protocol in [
+        HttpProtocol::Chat,
+        HttpProtocol::Responses,
+        HttpProtocol::Messages,
+        HttpProtocol::Gemini,
+    ] {
+        let dir = TempDir::new("job-protocols");
+        let (mock, requests) = serve(dir.path(), vec![protocol_reply(protocol, "Done")]).await;
+        let provider = Provider::custom(
+            "mock",
+            &Custom {
+                protocol,
+                url: mock.endpoint().unwrap().to_string(),
+                key: false,
+            },
+        )
+        .unwrap();
+        let mut session = session_on(provider, dir.path());
+        let parent = python(&session, "b = bg_run(['bash', '-c', '(while [ ! -f release ]; do sleep .01; done; echo end-two) &'])").await;
+        assert!(!parent.is_error(), "{}", parent.text);
+        tokio::time::timeout(Duration::from_secs(5), session.jobs().wake_ready())
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let jobs = python(
+            &session,
+            r"
+script = 'echo first-$(echo match); for x in 1 2 3 4 5 6 7 8 9; do echo $x; done; echo end-one'
+a = bg_run(['sh', '-c', script], notify='first-')",
+        )
+        .await;
+        assert!(!jobs.is_error(), "{}", jobs.text);
+        assert_eq!(session.jobs().settled().await, tool::Cleanup::Settled);
+        session
+            .journal
+            .append(vec![
+                Message::User("start".into()),
+                assistant(
+                    "mock",
+                    vec![Part {
+                        content: Content::ToolCall(call(
+                            "launch",
+                            "python",
+                            json!({"code":"launch"}),
+                        )),
+                        replay: None,
+                    }],
+                ),
+                tool_result("launch", "job-started", [parent.jobs, jobs.jobs].concat()),
+            ])
+            .await;
+        let mut events = Vec::new();
+        session
+            .turn("user-followup".to_owned().into(), |event: Event<'_>| {
+                if let Event::Notification(note) = event {
+                    events.push(note.kind.clone());
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, NotificationKind::JobCommandExited { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, NotificationKind::JobMatched { .. }))
+        );
+        assert!(!session.jobs().has_notifications());
+        let requests = requests.lock().unwrap();
+        let request = &requests[0];
+        assert_job_wire(protocol, request);
+    }
 }
 
 #[tokio::test]
 async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
     use crate::provider::{
         Custom, HttpProtocol,
-        mock::{Reply, completed, serve},
+        mock::{Reply, serve},
     };
     for protocol in [
         HttpProtocol::Responses,
@@ -3566,35 +3754,7 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
         HttpProtocol::Messages,
         HttpProtocol::Gemini,
     ] {
-        let reply = |text: &str| {
-            let chunks = match protocol {
-                HttpProtocol::Chat => return Reply::text(text),
-                HttpProtocol::Responses => {
-                    let item = json!({"type":"message","id":"msg","role":"assistant","status":"completed","content":[{"type":"output_text","text":text}]});
-                    vec![
-                        json!({"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":item}),
-                        completed("m", &[item]),
-                    ]
-                }
-                HttpProtocol::Messages => vec![
-                    json!({"type":"message_start","message":{"id":"msg","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
-                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}),
-                    json!({"type":"content_block_stop","index":0}),
-                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10}}),
-                    json!({"type":"message_stop"}),
-                ],
-                HttpProtocol::Gemini => vec![
-                    json!({"candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP","index":0}],"responseId":"r","modelVersion":"m","usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":10}}),
-                ],
-            };
-            Reply {
-                status: 200,
-                authorization: None,
-                delay: Duration::ZERO,
-                chunks,
-                ends: true,
-            }
-        };
+        let reply = |text: &str| protocol_reply(protocol, text);
         let dir = TempDir::new("checkpoint-protocols");
         std::fs::write(
             dir.path().join("AGENTS.md"),
@@ -4011,38 +4171,36 @@ async fn small_windows_compact_with_reserves_based_on_the_actual_request() {
     }
 }
 
+fn messages_reply(reason: &str, text: &str, input_tokens: u64) -> crate::provider::mock::Reply {
+    crate::provider::mock::Reply {
+        status: 200,
+        authorization: None,
+        delay: Duration::ZERO,
+        ends: false,
+        chunks: vec![
+            json!({"type":"message_start","message":{"id":"m","model":"m","usage":{"input_tokens":input_tokens,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ],
+    }
+}
+
 #[tokio::test]
 async fn native_pauses_cross_the_proactive_threshold_and_refusals_are_retained_not_compacted() {
-    use crate::provider::{
-        Custom,
-        mock::{Reply, serve},
-    };
-    fn reply(reason: &str, text: &str, input_tokens: u64) -> Reply {
-        Reply {
-            status: 200,
-            authorization: None,
-            delay: Duration::ZERO,
-            ends: false,
-            chunks: vec![
-                json!({"type":"message_start","message":{"id":"m","model":"m","usage":{"input_tokens":input_tokens,"output_tokens":1}}}),
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}),
-                json!({"type":"content_block_stop","index":0}),
-                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":5}}),
-                json!({"type":"message_stop"}),
-            ],
-        }
-    }
+    use crate::provider::{Custom, mock::serve};
     for refusal in [false, true] {
         let dir = TempDir::new("messages-terminal-outcome");
         let responses = if refusal {
             vec![
-                reply("refusal", "I cannot do that.", 100),
-                reply("refusal", "I cannot checkpoint this.", 100),
+                messages_reply("refusal", "I cannot do that.", 100),
+                messages_reply("refusal", "I cannot checkpoint this.", 100),
             ]
         } else {
             vec![
-                reply("pause_turn", "Working.", 24_100),
-                reply("end_turn", "Done.", 24_200),
+                messages_reply("pause_turn", "Working.", 24_100),
+                messages_reply("end_turn", "Done.", 24_200),
             ]
         };
         let (server, requests) = serve(dir.path(), responses).await;
@@ -4093,45 +4251,22 @@ async fn native_pauses_cross_the_proactive_threshold_and_refusals_are_retained_n
     }
 }
 
-async fn assert_in_flight_job_notification(refusal: bool) {
-    use crate::provider::mock::{Reply, serve_with};
-    use crate::provider::{Custom, HttpProtocol};
-    fn text_reply(reason: &str, text: &str) -> Reply {
-        Reply {
-            status: 200,
-            authorization: None,
-            delay: Duration::ZERO,
-            ends: false,
-            chunks: vec![
-                json!({"type":"message_start","message":{"id":"m","model":"m","usage":{"input_tokens":50,"output_tokens":1}}}),
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":text}}),
-                json!({"type":"content_block_stop","index":0}),
-                json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":5}}),
-                json!({"type":"message_stop"}),
-            ],
-        }
-    }
-    let dir = TempDir::new("turn-in-flight-job-notification");
-    let release = dir.path().join("release");
-    let jobs_slot = Arc::new(std::sync::OnceLock::<Arc<crate::tool::Jobs>>::new());
-    let hook_jobs = Arc::clone(&jobs_slot);
-    let responses = if refusal {
-        vec![text_reply("refusal", "I cannot continue.")]
-    } else {
-        vec![
-            text_reply("end_turn", "Initial response."),
-            text_reply("end_turn", "Handled job notification."),
-        ]
-    };
-    let expected_requests = responses.len();
-    let (server, seen) = serve_with(dir.path(), responses, move |index| {
+async fn session_releasing_job_on_first_request(
+    dir: &Path,
+    protocol: crate::provider::HttpProtocol,
+    responses: Vec<crate::provider::mock::Reply>,
+) -> (Session, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use crate::provider::{Custom, mock::serve_with};
+    let release = dir.join("release");
+    let jobs = Arc::new(std::sync::OnceLock::<Arc<tool::Jobs>>::new());
+    let hook = Arc::clone(&jobs);
+    let (server, requests) = serve_with(dir, responses, move |index| {
+        let hook = Arc::clone(&hook);
         let release = release.clone();
-        let hook_jobs = Arc::clone(&hook_jobs);
         async move {
             if index == Some(0) {
-                std::fs::write(&release, b"").unwrap();
-                let jobs = hook_jobs.get().expect("jobs slot initialized");
-                tokio::time::timeout(Duration::from_secs(5), jobs.wake_ready())
+                std::fs::write(release, "").unwrap();
+                tokio::time::timeout(Duration::from_secs(5), hook.get().unwrap().wake_ready())
                     .await
                     .unwrap();
             }
@@ -4139,13 +4274,81 @@ async fn assert_in_flight_job_notification(refusal: bool) {
     })
     .await;
     let custom = Custom {
-        protocol: HttpProtocol::Messages,
+        protocol,
         url: server.endpoint().unwrap().to_string(),
         key: false,
     };
-    let mut session = session_on(Provider::custom("mock", &custom).unwrap(), dir.path());
+    let session = session_on(Provider::custom("mock", &custom).unwrap(), dir);
+    assert!(jobs.set(session.jobs()).is_ok());
+    (session, requests)
+}
+
+#[tokio::test]
+async fn watcher_joins_the_followup_after_all_tools_and_before_steering() {
+    use crate::provider::{HttpProtocol, mock::Reply};
+    let dir = TempDir::new("watcher-followup");
+    let (mut session, requests) = session_releasing_job_on_first_request(
+        dir.path(),
+        HttpProtocol::Chat,
+        vec![
+            Reply::python_calls([("one", json!({"code":"1"})), ("two", json!({"code":"2"}))]),
+            Reply::text("Ready."),
+            Reply::text("Stopped."),
+        ],
+    )
+    .await;
+    let started = python(&session, r"w = bg_run(['sh', '-c', 'while [ ! -f release ]; do sleep .01; done; echo LISTENING_1; echo LISTENING_2; sleep 30'], notify='LISTENING')").await;
+    assert!(!started.is_error(), "{}", started.text);
+    assert!(!session.jobs().has_notifications());
+    let inbox = session.inbox();
+    let mut events = vec![];
+    session
+        .turn("start".to_owned().into(), |event: Event<'_>| match event {
+            Event::ToolStarted { call, .. } if call.id == "one" => {
+                inbox.push("check port".to_owned().into()).unwrap();
+            }
+            Event::ToolFinished { .. } => events.push("result"),
+            Event::Notification(_) => events.push("notice"),
+            Event::Steered(_) => events.push("steer"),
+            _ => (),
+        })
+        .await
+        .unwrap();
+    assert_eq!(events, ["result", "result", "notice", "steer"]);
+    assert!(!session.jobs().has_notifications());
+    session.jobs().stop_all();
+    assert_eq!(session.jobs().settled().await, tool::Cleanup::Settled);
+    session.wake(|_: Event<'_>| {}).await.unwrap();
+    let requests = requests.lock().unwrap();
+    let [_, followup, wake] = requests.as_slice() else {
+        panic!("unexpected requests")
+    };
+    let inputs = user_messages(followup);
+    assert_eq!(inputs.len(), 3);
+    assert!(inputs[1].contains("LISTENING_1") && !inputs[1].contains("LISTENING_2"));
+    assert_eq!(inputs[2], "check port");
+    let messages = followup["messages"].as_array().unwrap();
+    let last = &messages[messages.len() - 4..];
+    assert_eq!(last[0]["tool_call_id"], "one");
+    assert_eq!(last[1]["tool_call_id"], "two");
+    assert_eq!(user_messages(wake).len(), 4);
+}
+
+async fn assert_in_flight_job_notification(reason: &str) {
+    use crate::provider::HttpProtocol;
+    let dir = TempDir::new("turn-in-flight-job-notification");
+    let refusal = reason == "refusal";
+    let mut responses = vec![messages_reply(reason, "Initial response.", 50)];
+    if reason == "pause_turn" {
+        responses.push(messages_reply("end_turn", "End of response.", 50));
+    }
+    let initial = responses.len();
+    if !refusal {
+        responses.push(messages_reply("end_turn", "Handled job notification.", 50));
+    }
+    let (mut session, seen) =
+        session_releasing_job_on_first_request(dir.path(), HttpProtocol::Messages, responses).await;
     session.routing.assume(Some(model(32_000)));
-    assert!(jobs_slot.set(Arc::clone(&session.context.jobs)).is_ok());
     let started = python(
         &session,
         r"bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done; printf IN_FLIGHT_JOB'])",
@@ -4165,19 +4368,35 @@ async fn assert_in_flight_job_notification(refusal: bool) {
     } else {
         result.unwrap();
     }
-    let captured = seen.lock().unwrap().clone();
     assert_eq!(
-        (captured.len(), responded),
-        (expected_requests, expected_requests)
+        (seen.lock().unwrap().len(), responded, notifications),
+        (initial, initial, 0)
     );
+    assert!(session.context.jobs.has_notifications());
     if refusal {
-        assert_eq!(notifications, 0);
-        assert!(session.context.jobs.has_notifications());
         assert!(futures_util::FutureExt::now_or_never(session.jobs_ready()).is_none());
     } else {
+        session.jobs_ready().await;
+        session
+            .wake(|event: Event<'_>| {
+                notifications += usize::from(matches!(event, Event::Notification(_)));
+            })
+            .await
+            .unwrap();
+        session
+            .wake(|_: Event<'_>| panic!("stale wake"))
+            .await
+            .unwrap();
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured.len(), initial + 1);
+        assert!(
+            captured[..initial]
+                .iter()
+                .all(|request| !request.to_string().contains("IN_FLIGHT_JOB"))
+        );
         assert_eq!(notifications, 1);
         assert!(!session.context.jobs.has_notifications());
-        assert!(captured[1].to_string().contains("IN_FLIGHT_JOB"));
+        assert!(captured[initial].to_string().contains("IN_FLIGHT_JOB"));
         let history = session.journal().history();
         assert!(matches!(
             &history[history.len() - 2],
@@ -4195,9 +4414,10 @@ async fn assert_in_flight_job_notification(refusal: bool) {
 }
 
 #[tokio::test]
-async fn turn_delivers_job_notifications_arriving_during_final_reply_unless_refused() {
-    assert_in_flight_job_notification(false).await;
-    assert_in_flight_job_notification(true).await;
+async fn jobs_arriving_during_final_reply_wait_for_a_new_turn_unless_refused() {
+    for reason in ["end_turn", "pause_turn", "refusal"] {
+        assert_in_flight_job_notification(reason).await;
+    }
 }
 
 #[tokio::test]

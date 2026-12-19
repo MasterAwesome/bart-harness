@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU32, Ordering},
@@ -25,7 +25,8 @@ use super::{
     process::Process,
 };
 
-const MAX_OUTSTANDING: usize = 16;
+const MAX_PROCESSES: usize = 16;
+const MAX_OUTSTANDING_JOBS: usize = 2 * MAX_PROCESSES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cleanup {
@@ -54,6 +55,25 @@ struct State {
     notifications: Vec<Pending>,
 }
 
+impl State {
+    fn at_capacity(&self, limit: usize) -> bool {
+        if self.running.len() + self.notifications.len() < limit {
+            return false;
+        }
+        self.running
+            .keys()
+            .copied()
+            .chain(self.notifications.iter().filter_map(|event| match event {
+                Pending::Matched { id, .. } => Some(*id),
+                Pending::Finished(job) => Some(job.id),
+                Pending::Plain(note) => note.terminal_job(),
+            }))
+            .collect::<HashSet<_>>()
+            .len()
+            >= limit
+    }
+}
+
 enum Pending {
     Plain(Notification),
     Matched {
@@ -66,14 +86,6 @@ enum Pending {
 }
 
 impl Pending {
-    fn terminal(&self) -> bool {
-        match self {
-            Self::Plain(note) => note.terminal_job().is_some(),
-            Self::Matched { .. } => false,
-            Self::Finished(_) => true,
-        }
-    }
-
     fn render(self, grant: usize) -> Notification {
         match self {
             Self::Plain(note) => note,
@@ -254,18 +266,24 @@ impl Jobs {
         self: &Arc<Self>,
         command: &super::execution::Argv,
     ) -> Result<Reservation, String> {
+        self.reserve_with_limit(command, MAX_OUTSTANDING_JOBS + MAX_PROCESSES)
+    }
+
+    fn reserve_with_limit(
+        self: &Arc<Self>,
+        command: &super::execution::Argv,
+        backlog_limit: usize,
+    ) -> Result<Reservation, String> {
         let mut state = self.state();
-        if state.running.len()
-            + state
-                .notifications
-                .iter()
-                .filter(|note| note.terminal())
-                .count()
-            >= MAX_OUTSTANDING
-        {
+        if state.running.len() >= MAX_PROCESSES {
             return Err(format!(
-                "{MAX_OUTSTANDING} background jobs are running or waiting to report; finish this cell before starting more"
+                "{MAX_PROCESSES} background jobs are running; stop one or wait before starting more"
             ));
+        }
+        if state.at_capacity(backlog_limit) {
+            return Err(
+                "job reports are waiting; finish this cell before starting more commands".into(),
+            );
         }
         let id = self
             .next_id
@@ -437,7 +455,7 @@ impl Jobs {
         let Request {
             command, pattern, ..
         } = request;
-        let reservation = self.reserve(&command)?;
+        let reservation = self.reserve_with_limit(&command, MAX_OUTSTANDING_JOBS)?;
         let id = reservation.id;
         let collector = CommandOutput::open_job(context.output_budget, &context.artifacts, id)
             .await
@@ -615,11 +633,14 @@ impl Jobs {
         if ids.is_empty() {
             return;
         }
-        self.state().notifications.retain(|notice| {
-            !matches!(
-                notice,
-                Pending::Finished(job) if ids.contains(&job.id)
-            )
+        self.state().notifications.retain(|notice| match notice {
+            Pending::Finished(job) => !ids.contains(&job.id),
+            Pending::Matched { id, .. }
+            | Pending::Plain(Notification {
+                kind: NotificationKind::JobCommandExited { id, .. },
+                ..
+            }) => !ids.contains(id),
+            _ => true,
         });
     }
 

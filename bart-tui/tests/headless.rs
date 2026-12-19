@@ -270,6 +270,107 @@ async fn stdout_holds_only_kept_responses_and_a_closed_stdout_ends_the_run() {
 }
 
 #[tokio::test]
+async fn a_job_and_a_user_can_each_start_the_next_json_turn_without_joining_answers() {
+    for user in [false, true] {
+        let dir = tempdir().unwrap();
+        let release = dir.path().join("release");
+        let code =
+            "j = bg_run(['sh', '-c', 'while [ ! -f release ]; do sleep .01; done; echo FINISHED'])";
+        let (_, requests) = mock::serve_with(
+            &dir.path().join("config/bart"),
+            vec![
+                Reply::python("start", &json!({"code":code})),
+                Reply {
+                    delay: Duration::from_millis(400),
+                    ..Reply::text("First.")
+                },
+                Reply::text("Second."),
+            ],
+            move |index| {
+                let release = release.clone();
+                async move {
+                    if index == Some(1) {
+                        fs::write(release, "").unwrap();
+                    }
+                }
+            },
+        )
+        .await;
+        let chat = Chat { dir, requests };
+        let mut session = chat.session().await;
+        session.user("start").await;
+        assert_eq!(session.until("turn_started").await["cause"], "user");
+        assert_eq!(session.until("turn_done").await["message"], "First.");
+        if user {
+            session.user("review").await;
+        }
+        assert_eq!(
+            session.until("turn_started").await["cause"],
+            if user { "user" } else { "job" }
+        );
+        assert_eq!(session.until("job_finished").await["id"], 1);
+        assert_eq!(session.until("turn_done").await["message"], "Second.");
+        session.eof().await;
+        let requests = chat.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let messages = requests[2]["messages"].as_array().unwrap();
+        let index = messages.len() - 1 - usize::from(user);
+        assert!(
+            messages[index]["content"]
+                .as_str()
+                .unwrap()
+                .contains("FINISHED")
+        );
+        if user {
+            assert_eq!(messages[index + 1]["content"], "review");
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_turn_wait_consumes_matches_and_exits_but_not_a_timeout() {
+    let code = r"success = bg_run(['echo', 'success-ready'], notify='ready')
+failed = bg_run(['sh', '-c', 'echo failure-ready; exit 7'], notify='ready')
+print(success.wait().return_code, failed.wait().return_code)
+script = 'echo slow-$1; while [ ! -f release ]; do sleep .01; done; printf %4096d 0; echo expired'
+slow = bg_run(['sh', '-c', script, 'sh', 'ready'], notify='ready')
+try:
+    slow.wait(timeout=1)
+except BartError as error:
+    print(error)
+Path('release').touch()
+import time
+while slow.outcome is None:
+    time.sleep(.01)";
+    let chat = Chat::new(vec![
+        Reply::python("wait", &json!({"code":code})),
+        Reply::text("Finished."),
+    ])
+    .await;
+    let output = run(chat.command().args(["-p", "start"])).await;
+    assert!(output.status.success(), "{output:?}");
+    let requests = chat.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let tool = &messages[messages.len() - 2];
+    assert_eq!(tool["role"], "tool");
+    let text = tool["content"].as_str().unwrap();
+    assert!(
+        text.lines().any(|line| line == "0 7") && text.contains("still running"),
+        "{text}"
+    );
+    let notification = messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(
+        notification.contains("expired")
+            && notification.contains("slow-ready")
+            && !notification.contains("success-ready")
+            && !notification.contains("failure-ready")
+            && !notification.contains("exit 7"),
+        "{notification}"
+    );
+}
+
+#[tokio::test]
 async fn a_json_session_reports_turns_and_jobs_and_eof_stops_outstanding_jobs() {
     let job = r#"bg_run([sys.executable, "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.connect('job.sock'); s.recv(1)"])"#;
     let chat = Chat::new(vec![

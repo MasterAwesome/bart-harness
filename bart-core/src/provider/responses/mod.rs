@@ -111,7 +111,11 @@ impl Options {
                 | Message::Instruction(_)
                 | Message::Skill(_)
                 | Message::Notification(_) => {
-                    let text = message.model_text();
+                    let Some(text) =
+                        super::prepare::input_text(&request.history[start..], index - start)
+                    else {
+                        continue;
+                    };
                     items.push(Input::Message(json!({
                         "type": "message",
                         "role": "user",

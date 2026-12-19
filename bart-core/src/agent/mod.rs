@@ -500,6 +500,7 @@ impl Session {
         on_event.event(Event::Accounting(self.accounting()));
         self.context.jobs.stop_all();
         let cleanup = self.context.jobs.settled().await;
+        self.wakes_paused |= cleanup == tool::Cleanup::Unconfirmed;
         self.report_jobs(&mut on_event).await;
         self.context.reset_python();
         self.push(Message::Notification(Notification {
@@ -591,6 +592,7 @@ impl Session {
         let mcp_only = self.context.confinement() == confinement && self.context.mcp_pending();
         let (cleanup, restart) = self.context.reconfine(confinement, mcp).await;
         if !mcp_only {
+            self.wakes_paused |= cleanup == tool::Cleanup::Unconfirmed;
             self.report_jobs(on_event).await;
         }
         if let Err(error) = &restart {
@@ -707,7 +709,7 @@ impl Session {
         steered: bool,
         on_event: &mut impl Reporter,
     ) -> Result<(), Error> {
-        let messages = match self.prepare_input(held.input()).await {
+        let mut messages = match self.prepare_input(held.input()).await {
             Ok(prepared) => prepared,
             Err(error) => {
                 let rejected = held.release();
@@ -716,8 +718,17 @@ impl Session {
                 return Err(error);
             }
         };
-        let appended = self.append(messages).await;
+        self.settle_recording_with(on_event).await;
+        if !steered {
+            messages.splice(..0, self.take_jobs());
+        }
+        let appended = self.stage_append(messages);
         let input = held.release();
+        for message in appended {
+            if let Message::Notification(note) = message {
+                on_event.event(Event::Notification(note));
+            }
+        }
         on_event.event(if steered {
             Event::Steered(&input)
         } else {
@@ -896,13 +907,15 @@ impl Session {
             return std::future::pending().await;
         }
         self.context.jobs.wake_ready().await;
+        tokio::time::sleep(WAKE_COALESCING).await;
     }
 
     pub async fn wake(&mut self, mut on_event: impl Reporter) -> Result<(), Error> {
-        if self.wakes_paused {
+        if self.wakes_paused || !self.context.jobs.has_notifications() {
             return Ok(());
         }
-        tokio::time::sleep(WAKE_COALESCING).await;
+        self.recover(&mut on_event).await;
+        self.report_jobs(&mut on_event).await;
         self.respond(&mut on_event).await
     }
 
@@ -940,18 +953,18 @@ impl Session {
             .map_err(Error::Model)?;
         let mut recovered = false;
         loop {
-            self.recover(on_event).await;
-            self.report_jobs(on_event).await;
             self.refresh_model(on_event).await;
             self.routing.validate_effort()?;
-            while let Some(held) = self.inbox.next() {
-                self.add_input(held, true, on_event).await?;
+            let continuing = handoff::continuing(self.journal.model_context().messages());
+            if !continuing {
+                while let Some(held) = self.inbox.next() {
+                    self.add_input(held, true, on_event).await?;
+                }
             }
             self.refresh_instructions();
             Self::check_history_size(self.journal.bytes())?;
             let accounting = self.accounting();
             on_event.event(Event::Accounting(accounting));
-            let continuing = handoff::continuing(self.journal.model_context().messages());
             let budget = self.routing.context_budget()?;
             if !continuing
                 && self.compaction.should_trigger(
@@ -1008,16 +1021,15 @@ impl Session {
                 self.wakes_paused = true;
                 return Err(Error::Refused);
             }
-            if !self.journal.calls_pending()
-                && !continues
-                && self.inbox.is_empty()
-                && !self.context.jobs.has_notifications()
-            {
+            if !self.journal.calls_pending() && !continues {
                 return Ok(());
             }
             Self::check_history_size(self.journal.bytes())?;
             on_event.flush().await;
             self.run_calls(require_receipts, on_event).await?;
+            if !continues {
+                self.report_jobs(on_event).await;
+            }
         }
     }
 
@@ -1034,21 +1046,25 @@ impl Session {
         }
     }
 
+    fn take_jobs(&self) -> impl Iterator<Item = Message> + use<> {
+        self.context
+            .jobs
+            .take_notifications()
+            .into_iter()
+            .map(Message::Notification)
+    }
+
     async fn report_jobs(&mut self, on_event: &mut impl Reporter) {
         self.settle_recording_with(on_event).await;
-        let jobs = self.context.jobs.take_notifications();
+        let jobs: Vec<_> = self.take_jobs().collect();
         if !jobs.is_empty() {
-            self.publish(
-                jobs.into_iter().map(Message::Notification).collect(),
-                None,
-                on_event,
-            )
-            .await;
+            self.stage_publication(jobs, None);
+            self.settle_recording_with(on_event).await;
         }
     }
 
-    async fn append(&mut self, messages: Vec<Message>) -> &[Message] {
-        let appended = self.journal.append(messages).await;
+    fn stage_append(&mut self, messages: Vec<Message>) -> &[Message] {
+        let appended = self.journal.stage_append(messages);
         compact::appended(&mut self.context_tokens, appended);
         for message in appended {
             if let Message::ToolResult(result) = message {
@@ -1069,10 +1085,14 @@ impl Session {
         on_event: &mut impl Reporter,
     ) {
         self.settle_recording_with(on_event).await;
-        let start = self.journal.history().len();
-        self.append(messages).await;
-        self.publication = Some(Publication { start, completed });
+        self.stage_publication(messages, completed);
         self.settle_recording_with(on_event).await;
+    }
+
+    fn stage_publication(&mut self, messages: Vec<Message>, completed: Option<tools::Receipt>) {
+        let start = self.journal.history().len();
+        self.stage_append(messages);
+        self.publication = Some(Publication { start, completed });
     }
 
     fn publish_since(&self, start: usize, on_event: &mut impl Reporter) {

@@ -109,7 +109,16 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         })
         .collect();
     let mut contents: Vec<Value> = Vec::new();
-    let mut push = |role: &str, part| super::media::append(&mut contents, role, "parts", part);
+    let mut functions = false;
+    let mut push = |role: &str, part: Value| {
+        let response = part.get("functionResponse").is_some();
+        if response == functions {
+            super::media::append(&mut contents, role, "parts", part);
+        } else {
+            contents.push(super::media::message(role, "parts", vec![part]));
+        }
+        functions = response;
+    };
     let turn = turn_start(&request.history);
     for (at, message) in request.history.iter().enumerate() {
         match message {
@@ -119,7 +128,9 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
-                let text = message.model_text();
+                let Some(text) = super::prepare::input_text(&request.history, at) else {
+                    continue;
+                };
                 if !text.is_empty() {
                     push("user", json!({ "text": text }));
                 }

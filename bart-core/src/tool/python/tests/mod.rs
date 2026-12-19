@@ -2017,6 +2017,52 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
 }
 
 #[tokio::test]
+async fn completed_jobs_leave_room_for_foreground_commands_and_limit_launches_before_spawn() {
+    let dir = TempDir::new("job-backlog");
+    let context = session(dir.path(), Confinement::Unrestricted, 10000);
+    let first = cell(&context, "batch = [bg_run(['true']) for _ in range(16)]").await;
+    assert!(!first.is_error(), "{}", first.text);
+    context.jobs.settled().await;
+    text(
+        &context,
+        "print(run(['echo', 'foreground'], check=True).stdout.strip())",
+        "foreground",
+    )
+    .await;
+    let saturated = cell(
+        &context,
+        r"import time
+for n in range(100):
+    job_handle = bg_run(['touch', 'ran-' + str(n)])
+    while job_handle.outcome is None:
+        time.sleep(.01)",
+    )
+    .await;
+    assert!(
+        saturated.is_error() && saturated.text.contains("reports are waiting"),
+        "{}",
+        saturated.text
+    );
+    assert!(
+        !dir.path()
+            .join(format!("ran-{}", saturated.jobs.len()))
+            .exists()
+    );
+    text(
+        &context,
+        "print(run(['echo', 'at-capacity'], check=True).stdout.strip())",
+        "at-capacity",
+    )
+    .await;
+    assert_eq!(
+        context.jobs.take_notifications().len(),
+        first.jobs.len() + saturated.jobs.len()
+    );
+    assert!(!cell(&context, "bg_run(['true'])").await.is_error());
+    context.jobs.settled().await;
+}
+
+#[tokio::test]
 async fn full_job_registry_refuses_foreground_before_spawning_and_recovers() {
     let dir = TempDir::new("python-full-jobs");
     let context = session(dir.path(), Confinement::Unrestricted, 10000);

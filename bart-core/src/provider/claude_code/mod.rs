@@ -394,8 +394,11 @@ impl Connection {
             .collect();
         let notes = suffix
             .iter()
-            .filter_map(|message| match message {
-                Message::Notification(note) => Some(note.text.to_string()),
+            .enumerate()
+            .filter_map(|(at, message)| match message {
+                Message::Notification(_) => {
+                    prepare::input_text(suffix, at).map(std::borrow::Cow::into_owned)
+                }
                 _ => None,
             })
             .collect();
@@ -536,14 +539,19 @@ fn result_attachment(message: &Message) -> bool {
 
 fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
     let mut blocks = Vec::new();
-    for message in history {
+    for (at, message) in history.iter().enumerate() {
         let text = match message {
             Message::User(_)
             | Message::UserSource(_)
             | Message::Checkpoint(_)
             | Message::Instruction(_)
             | Message::Skill(_)
-            | Message::Notification(_) => message.model_text().into_owned(),
+            | Message::Notification(_) => {
+                let Some(text) = prepare::input_text(history, at) else {
+                    continue;
+                };
+                text.into_owned()
+            }
             Message::Assistant(assistant) => {
                 let parts: Vec<_> = assistant
                     .parts

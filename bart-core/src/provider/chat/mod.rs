@@ -33,7 +33,9 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
-                let text = message.model_text();
+                let Some(text) = super::prepare::input_text(&request.history, at) else {
+                    continue;
+                };
                 messages.push(json!({ "role": "user", "content": text }));
             }
             Message::Media(image) => {

@@ -192,6 +192,9 @@ pub(super) async fn session(
             Work::Turn(input)
         } else {
             tokio::select! {
+                biased;
+                _ = terminations.requested() => return Ok(()),
+                error = output.failed() => return Err(error),
                 line = next(&mut lines) => match line? {
                     Some(Request::User { text, parts }) => {
                         if let Err(error) = submit(&inbox, text, parts) {
@@ -203,8 +206,6 @@ pub(super) async fn session(
                     Some(Request::Interrupt) | None => continue,
                 },
                 () = session.jobs_ready() => Work::Wake(session),
-                _ = terminations.requested() => return Ok(()),
-                error = output.failed() => return Err(error),
             }
         };
         let cause = match work {

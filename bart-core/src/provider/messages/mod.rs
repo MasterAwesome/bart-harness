@@ -134,7 +134,7 @@ pub(super) fn body(request: &Request, max_tokens: u64) -> std::io::Result<Value>
 fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
     let mut messages: Vec<Value> = Vec::new();
     let mut push = |role: &str, block| super::media::append(&mut messages, role, "content", block);
-    for message in request.history.iter() {
+    for (at, message) in request.history.iter().enumerate() {
         match message {
             Message::User(_)
             | Message::UserSource(_)
@@ -142,7 +142,9 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
-                let text = message.model_text();
+                let Some(text) = super::prepare::input_text(&request.history, at) else {
+                    continue;
+                };
                 if !text.is_empty() {
                     push("user", json!({ "type": "text", "text": text }));
                 }

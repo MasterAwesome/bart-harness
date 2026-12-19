@@ -42,7 +42,6 @@ impl Session {
                     if !skipped.is_empty() {
                         self.publish(skipped, None, on_event).await;
                     }
-                    self.report_jobs(on_event).await;
                     return Err(Error::Model(error));
                 }
             }
@@ -53,7 +52,6 @@ impl Session {
                 .unstarted(bart!(const NotRun, "recording stopped during this group of calls"));
             self.publish(skipped, None, on_event).await;
         }
-        self.report_jobs(on_event).await;
         if stopped {
             self.wakes_paused = true;
             return Err(Error::NotApproved);
