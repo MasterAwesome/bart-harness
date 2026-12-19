@@ -109,6 +109,14 @@ impl App {
                 return;
             }
         }
+        if matches!(event, Event::Key(_) | Event::Paste(_))
+            && self.surface.is_none()
+            && let Some(files) = &mut self.drafts.files
+            && !files.deferred.is_empty()
+        {
+            files.deferred.push(event);
+            return;
+        }
         match event {
             Event::Key(mut key) if key.kind == KeyEventKind::Press => {
                 if key.code == KeyCode::Char('[') && key.modifiers.contains(Modifiers::CONTROL) {
@@ -188,18 +196,14 @@ impl App {
                     self.sync_file_completions();
                 }
             }
-            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Mouse(mouse) => {
+                self.mouse(mouse);
+                if self.drafts.files.is_some() {
+                    self.sync_file_completions();
+                }
+            }
             Event::FocusIn => self.refresh_screen(),
             _ => {}
-        }
-    }
-
-    fn sync_file_completions(&mut self) {
-        if self.wants_files()
-            && !self.active_task(Kind::Files)
-            && let Some(session) = &self.session
-        {
-            self.start_task(Task::Files(session.context.cwd.clone()));
         }
     }
 
@@ -420,38 +424,41 @@ impl App {
             self.command(command, argument);
             return true;
         }
-        let found = self.mentions();
-        if !found.is_empty() {
-            match key.code {
-                KeyCode::Up => {
-                    self.drafts.menu = self.drafts.menu.min(found.len() - 1).saturating_sub(1);
-                    return true;
-                }
-                KeyCode::Down => {
-                    self.drafts.menu = (self.drafts.menu + 1).min(found.len() - 1);
-                    return true;
-                }
-                KeyCode::Enter | KeyCode::Tab
-                    if !alt && !key.modifiers.contains(Modifiers::SHIFT) =>
-                {
-                    let path = found[self.drafts.menu.min(found.len() - 1)].path.clone();
-                    if !self.drafts.composer.complete_mention(&path) {
-                        self.set_status(
-                            StatusKind::Info,
-                            "draft limit is 1 MiB; completion refused",
-                        );
-                    }
-                    self.drafts.menu = 0;
-                    return true;
-                }
-                KeyCode::Escape => {
-                    self.drafts.mention_closed = true;
-                    return true;
-                }
-                _ => {}
-            }
+        self.mention_key(key)
+    }
+
+    fn mention_key(&mut self, key: KeyEvent) -> bool {
+        let complete = matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            && !key.modifiers.intersects(Modifiers::ALT | Modifiers::SHIFT);
+        if self.drafts.mention_closed
+            || (!complete && !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Escape))
+        {
+            return false;
         }
-        false
+        if let Some(files) = &mut self.drafts.files
+            && files.index.is_none()
+        {
+            files.deferred.push(Event::Key(key));
+            return true;
+        }
+        let found = self.mentions();
+        let Some(last) = found.len().checked_sub(1) else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Up => self.drafts.menu = self.drafts.menu.min(last).saturating_sub(1),
+            KeyCode::Down => self.drafts.menu = (self.drafts.menu + 1).min(last),
+            KeyCode::Escape => self.drafts.mention_closed = true,
+            KeyCode::Enter | KeyCode::Tab => {
+                let path = found[self.drafts.menu.min(last)].path.clone();
+                if !self.drafts.composer.complete_mention(&path) {
+                    self.set_status(StatusKind::Info, "draft limit is 1 MiB; completion refused");
+                }
+                self.drafts.menu = 0;
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn composer_key(&mut self, key: KeyEvent) {

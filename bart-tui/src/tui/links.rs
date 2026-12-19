@@ -405,23 +405,31 @@ pub(super) fn paint(buf: &mut Buffer) {
     if targets.urls.is_empty() {
         return;
     }
+    let mut prefix = None;
+    let mut symbol = String::new();
     for cell in &mut buf.content {
         let Color::Rgb(MARKER_TAG, hi, lo) = cell.underline_color else {
             continue;
         };
         cell.underline_color = Color::Reset;
         let id = u16::from_be_bytes([hi, lo]);
-        if let Some(url) = targets.get(id)
-            && let Some(width) = NonZeroU16::new(cell.cell_width())
+        let Some(width) = NonZeroU16::new(cell.cell_width()) else {
+            continue;
+        };
+        if let Some((target, len)) = prefix
+            && target == id
         {
-            let symbol = format!(
-                "\x1b]8;id=bart{id};{url}\x1b\\{}\x1b]8;;\x1b\\",
-                cell.symbol()
-            );
-            cell.modifier.insert(Modifier::UNDERLINED);
-            cell.set_symbol(&symbol)
-                .set_diff_option(CellDiffOption::ForcedWidth(width));
+            symbol.truncate(len);
+        } else {
+            let Some(url) = targets.get(id) else { continue };
+            symbol = format!("\x1b]8;id=bart{id};{url}\x1b\\");
+            prefix = Some((id, symbol.len()));
         }
+        symbol.push_str(cell.symbol());
+        symbol.push_str("\x1b]8;;\x1b\\");
+        cell.modifier.insert(Modifier::UNDERLINED);
+        cell.set_symbol(&symbol)
+            .set_diff_option(CellDiffOption::ForcedWidth(width));
     }
 }
 

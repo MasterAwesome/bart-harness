@@ -366,35 +366,74 @@ impl App {
         }
     }
 
-    pub(super) fn mentions(&self) -> Vec<crate::tui::mention::Found> {
+    pub(super) fn mentions(&self) -> &[mention::Found] {
         if !self.drafts.mention_closed
             && !matches!(self.surface, Some(Surface::Picker(_)))
-            && let Some(files) = &self.drafts.files
-            && let Some(query) = self.drafts.composer.mention()
+            && let Some(index) = self
+                .drafts
+                .files
+                .as_ref()
+                .and_then(|files| files.index.as_ref())
+            && self.drafts.composer.mention() == Some(index.query.as_str())
         {
-            return files.matches(query);
+            return &index.found;
         }
-        Vec::new()
+        &[]
     }
 
-    pub(super) fn wants_files(&mut self) -> bool {
-        if self.drafts.composer.mention().is_none() {
-            self.drafts.files = None;
+    pub(super) fn sync_file_completions(&mut self) {
+        let Some(query) = self.drafts.composer.mention() else {
             self.drafts.mention_closed = false;
-            return false;
+            if self.drafts.files.take().is_some() {
+                self.cancel_task(Kind::Files);
+            }
+            return;
+        };
+        if self.drafts.mention_closed || matches!(self.surface, Some(Surface::Picker(_))) {
+            return;
         }
-        self.drafts.files.is_none()
+        if let Some(files) = &mut self.drafts.files {
+            if *files.query.borrow() != query {
+                files.deferred.clear();
+                files.query.send_replace(query.to_owned());
+            }
+            if let Some(index) = files.index.take_if(|index| index.query != query) {
+                let latest = files.query.subscribe();
+                self.start_task(Task::SearchFiles(index, latest));
+            }
+        } else if !self.active_task(Kind::Files)
+            && let Some(session) = &self.session
+        {
+            self.start_task(Task::Files(session.context.cwd.clone()));
+        }
     }
 
-    pub(super) fn files_indexed(&mut self, files: crate::tui::mention::Index) {
-        if files.truncated {
-            self.set_status(
-                StatusKind::Info,
-                "file suggestions cover the first 200,000 files",
-            );
+    pub(super) fn files_indexed(&mut self, index: Box<mention::Index>) {
+        if let Some(files) = &mut self.drafts.files {
+            files.index = Some(index);
+        } else {
+            if index.truncated {
+                self.set_status(
+                    StatusKind::Info,
+                    "file suggestions cover the first 200,000 files",
+                );
+            }
+            self.drafts.files = Some(FileMenu {
+                index: Some(index),
+                query: tokio::sync::watch::Sender::new(String::new()),
+                deferred: Vec::new(),
+            });
         }
-        if self.drafts.composer.mention().is_some() {
-            self.drafts.files = Some(files);
+        self.sync_file_completions();
+        if let Some(files) = &mut self.drafts.files
+            && files.index.is_some()
+        {
+            for event in std::mem::take(&mut files.deferred) {
+                if self.surface.is_some() || self.scrollback.search().in_mode() {
+                    break;
+                }
+                self.input(event);
+            }
         }
     }
 

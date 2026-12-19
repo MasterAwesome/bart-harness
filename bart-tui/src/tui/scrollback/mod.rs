@@ -29,9 +29,12 @@ struct PendingScroll {
     delta: NonZeroIsize,
 }
 
+const MAX_CACHED_ROWS: usize = 8192;
+
 #[derive(Default)]
 pub(super) struct Scrollback {
     heights: BTreeMap<u64, usize>,
+    wrapped: Vec<Row>,
     first: u64,
     next: u64,
     width: u16,
@@ -233,6 +236,7 @@ impl Scrollback {
             self.hovered_row = None;
             self.width = width;
             self.heights.clear();
+            self.wrapped = Vec::new();
         }
     }
     fn revalidate_selection(&mut self, width: u16, transcript: &Transcript) {
@@ -247,6 +251,9 @@ impl Scrollback {
     }
     fn sync_tail(&mut self, width: u16, transcript: &Transcript) {
         self.revalidate_selection(width, transcript);
+        if self.next != transcript.next() || !Arc::ptr_eq(&self.tail, transcript.tail()) {
+            self.invalidate_block(self.next);
+        }
         self.tail = Arc::clone(transcript.tail());
         self.next = transcript.next();
     }
@@ -254,16 +261,18 @@ impl Scrollback {
         self.sync_tail(width, transcript);
         self.resize(width, transcript);
         self.first = transcript.first();
-        while self
-            .heights
-            .first_key_value()
-            .is_some_and(|(&id, _)| id < self.first)
+        while let Some(&id) = self.heights.keys().next()
+            && id < self.first
         {
-            self.heights.pop_first();
+            self.invalidate_block(id);
         }
+        self.sync_reasoning(transcript);
+    }
+    fn sync_reasoning(&mut self, transcript: &Transcript) {
         if self.reasoning != transcript.reasoning_mode() {
             self.cancel_layout_selection(transcript);
             self.heights.clear();
+            self.wrapped = Vec::new();
             self.reasoning = transcript.reasoning_mode();
         }
     }
@@ -335,7 +344,13 @@ impl Scrollback {
             self.seek = false;
         }
         for id in ids {
-            self.heights.remove(id);
+            self.invalidate_block(*id);
+        }
+    }
+    fn invalidate_block(&mut self, id: u64) {
+        self.heights.remove(&id);
+        if self.wrapped.first().is_some_and(|row| row.anchor.0 == id) {
+            self.wrapped = Vec::new();
         }
     }
     fn id(index: usize, transcript: &Transcript) -> u64 {
@@ -344,29 +359,39 @@ impl Scrollback {
             .get(index)
             .map_or(transcript.next(), |entry| entry.id)
     }
-    fn rows(&mut self, index: usize, transcript: &Transcript) -> Vec<Row> {
-        let rows = if let Some(entry) = transcript.blocks().get(index) {
+    fn wrap(&self, index: usize, transcript: &Transcript) -> Vec<Row> {
+        if let Some(entry) = transcript.blocks().get(index) {
             selectable(
                 &entry.block.rows(self.width, self.reasoning),
-                Self::id(index, transcript),
+                entry.id,
                 self.width,
             )
         } else {
-            selectable(transcript.tail(), Self::id(index, transcript), self.width)
-        };
-        if index < transcript.blocks().len() {
-            self.heights.insert(Self::id(index, transcript), rows.len());
+            selectable(transcript.tail(), transcript.next(), self.width)
         }
-        rows
     }
-    fn height(&mut self, index: usize, transcript: &Transcript, tail_height: usize) -> usize {
-        if index == transcript.blocks().len() {
-            return tail_height;
+    fn rows(&mut self, index: usize, transcript: &Transcript) -> Cow<'_, [Row]> {
+        let id = Self::id(index, transcript);
+        if self.wrapped.first().is_none_or(|row| row.anchor.0 != id) {
+            let rows = self.wrap(index, transcript);
+            self.heights.insert(id, rows.len());
+            if rows.len() <= self.height {
+                return Cow::Owned(rows);
+            }
+            self.wrapped = rows;
         }
+        Cow::Borrowed(&self.wrapped)
+    }
+    fn height(&mut self, index: usize, transcript: &Transcript) -> usize {
         self.heights
             .get(&Self::id(index, transcript))
             .copied()
             .unwrap_or_else(|| self.rows(index, transcript).len())
+    }
+    fn bottom(&mut self, page: isize, transcript: &Transcript) -> (usize, usize) {
+        let last = transcript.blocks().len();
+        let end = self.height(last, transcript);
+        self.move_rows(last, end, -page, transcript)
     }
     fn move_rows(
         &mut self,
@@ -374,7 +399,6 @@ impl Scrollback {
         mut row: usize,
         delta: isize,
         transcript: &Transcript,
-        tail_height: usize,
     ) -> (usize, usize) {
         let mut remaining = delta.unsigned_abs();
         if delta < 0 {
@@ -387,11 +411,11 @@ impl Scrollback {
                     return (0, 0);
                 }
                 block -= 1;
-                row = self.height(block, transcript, tail_height);
+                row = self.height(block, transcript);
             }
         } else {
             loop {
-                let height = self.height(block, transcript, tail_height);
+                let height = self.height(block, transcript);
                 if row + remaining < height {
                     return (block, row + remaining);
                 }
@@ -404,15 +428,11 @@ impl Scrollback {
             }
         }
     }
-    fn locate(&mut self, anchor: Anchor, transcript: &Transcript, tail: &[Row]) -> (usize, usize) {
+    fn locate(&mut self, anchor: Anchor, transcript: &Transcript) -> (usize, usize) {
         let block = transcript
             .blocks()
             .partition_point(|entry| entry.id < anchor.0);
-        let rows = if block == transcript.blocks().len() {
-            tail
-        } else {
-            &self.rows(block, transcript)
-        };
+        let rows = self.rows(block, transcript);
         let row = rows
             .partition_point(|row| row.anchor <= anchor)
             .saturating_sub(1);
@@ -465,68 +485,60 @@ impl Scrollback {
                     && self.shows(hit.anchor))
             })
             .map(|hit| hit.anchor);
-        self.shown.clear();
         let last = transcript.blocks().len();
-        let mut tail = self.rows(last, transcript);
-        let tail_height = tail.len();
         let pending = self.pending.take();
         let origin = pending.and_then(|scroll| scroll.origin).or(self.anchor);
         let (mut block, mut row) = if let Some(target) = target {
-            let (block, row) = self.locate(target, transcript, &tail);
+            let (block, row) = self.locate(target, transcript);
             let context = (page - 1).min(2);
-            let start = self.move_rows(block, row, -context, transcript, tail_height);
-            let bottom = self.move_rows(last, tail_height, -page, transcript, tail_height);
+            let start = self.move_rows(block, row, -context, transcript);
+            let bottom = self.bottom(page, transcript);
             if start >= bottom {
                 self.anchor = None;
                 bottom
             } else {
-                let rows = if start.0 == last {
-                    &tail
-                } else {
-                    &self.rows(start.0, transcript)
-                };
-                self.anchor = rows.get(start.1).map(|row| row.anchor);
+                self.anchor = self
+                    .rows(start.0, transcript)
+                    .get(start.1)
+                    .map(|row| row.anchor);
                 start
             }
         } else if let Some(anchor) = origin {
-            let start = self.locate(anchor, transcript, &tail);
-            if start.0 == last && tail_height == 0 {
+            let start = self.locate(anchor, transcript);
+            if start.0 == last && self.height(last, transcript) == 0 {
                 self.anchor = None;
-                self.move_rows(last, 0, -page, transcript, tail_height)
+                self.move_rows(last, 0, -page, transcript)
             } else {
                 start
             }
         } else {
-            self.move_rows(last, tail_height, -page, transcript, tail_height)
+            self.bottom(page, transcript)
         };
         if let Some(scroll) = pending {
-            (block, row) = self.move_rows(block, row, scroll.delta.get(), transcript, tail_height);
-            let rows = if block == last {
-                &tail
-            } else {
-                &self.rows(block, transcript)
-            };
-            self.anchor = rows.get(row).map(|row| row.anchor);
+            (block, row) = self.move_rows(block, row, scroll.delta.get(), transcript);
+            self.anchor = self.rows(block, transcript).get(row).map(|row| row.anchor);
         }
         if self.anchor.is_some() && pending.is_some_and(|scroll| scroll.delta.get() > 0) {
-            let (end_block, end_row) = self.move_rows(block, row, page, transcript, tail_height);
-            if end_block == last && end_row >= tail_height.saturating_sub(1) {
+            let (end_block, end_row) = self.move_rows(block, row, page, transcript);
+            if end_block == last && end_row >= self.height(last, transcript).saturating_sub(1) {
                 self.anchor = None;
-                let end = tail_height;
-                (block, row) = self.move_rows(last, end, -page, transcript, tail_height);
+                (block, row) = self.bottom(page, transcript);
             }
         }
-        let capacity = height;
-        while block <= transcript.blocks().len() && self.shown.len() < capacity {
-            let rows = if block == last {
-                std::mem::take(&mut tail)
-            } else {
-                self.rows(block, transcript)
-            };
-            self.shown
-                .extend(rows.into_iter().skip(row).take(capacity - self.shown.len()));
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.clear();
+        while block <= last && shown.len() < height {
+            let remaining = height - shown.len();
+            match self.rows(block, transcript) {
+                Cow::Owned(rows) => shown.extend(rows.into_iter().skip(row).take(remaining)),
+                Cow::Borrowed(rows) => shown.extend(rows.iter().skip(row).take(remaining).cloned()),
+            }
             block += 1;
             row = 0;
+        }
+        self.shown = shown;
+        if self.wrapped.len() > MAX_CACHED_ROWS {
+            self.wrapped = Vec::new();
         }
         self.painted_origin = self.shown.first().map(|row| row.anchor);
     }
@@ -668,11 +680,7 @@ impl Scrollback {
             .map(|(a, b, _)| (a.min(b), a.max(b)))
     }
     pub(super) fn selected_text(&mut self, transcript: &mut Transcript) -> Option<String> {
-        if self.reasoning != transcript.reasoning_mode() {
-            self.cancel_layout_selection(transcript);
-            self.heights.clear();
-            self.reasoning = transcript.reasoning_mode();
-        }
+        self.sync_reasoning(transcript);
         if self
             .selection
             .is_some_and(|(a, b, _)| a.0.max(b.0) == self.next)
@@ -688,7 +696,7 @@ impl Scrollback {
             .blocks()
             .partition_point(|entry| entry.id < range.1.0);
         selection::text(
-            (start..=end).flat_map(|index| self.rows(index, transcript)),
+            (start..=end).flat_map(|index| self.wrap(index, transcript)),
             range,
         )
     }

@@ -6,7 +6,7 @@ use ratatui::{
     Frame, Terminal,
     backend::Backend,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
@@ -992,25 +992,34 @@ impl App {
         if !found.is_empty() {
             return (
                 found
-                    .into_iter()
+                    .iter()
                     .map(|found| {
                         let style = crate::tui::links::style(
                             t.style(Ink::Primary),
                             crate::tui::links::file(&self.shared.cwd.join(&found.path)),
                         );
-                        found
-                            .display
-                            .chars()
-                            .enumerate()
-                            .map(|(at, c)| {
-                                let span = Span::styled(c.to_string(), style);
-                                if found.matched.contains(&at) {
-                                    span.fg(t.color(Ink::Accent)).bold()
-                                } else {
-                                    span
-                                }
-                            })
-                            .collect()
+                        let highlight = style.fg(t.color(Ink::Accent)).bold();
+                        let mut matched = found.matched.iter().copied().peekable();
+                        let mut spans = Vec::new();
+                        let mut start = 0;
+                        let mut current = style;
+                        for (at, (byte, _)) in found.display.char_indices().enumerate() {
+                            let next = if matched.next_if_eq(&at).is_some() {
+                                highlight
+                            } else {
+                                style
+                            };
+                            if at == 1 || (at != 0 && next != current) {
+                                spans.push(Span::styled(
+                                    found.display[start..byte].to_owned(),
+                                    current,
+                                ));
+                                start = byte;
+                            }
+                            current = next;
+                        }
+                        spans.push(Span::styled(found.display[start..].to_owned(), current));
+                        spans
                     })
                     .collect(),
                 if parse_slash(self.drafts.composer.text()).is_some() {

@@ -16,7 +16,7 @@ use crate::{
 };
 use reqwest::Client;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tokio::sync::{Mutex, OnceCell, oneshot};
+use tokio::sync::{Mutex, OnceCell, oneshot, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
 async fn blocking<T: Send + 'static, E: std::fmt::Display>(
@@ -195,7 +195,7 @@ pub(super) enum TaskResult {
     Sessions(Purpose, Result<Vec<crate::record::Summary>, String>),
     Providers(Option<picker::Route>, Result<Vec<picker::Entry>, String>),
     ImageRead(Result<Option<InlineMedia>, String>),
-    FilesIndexed(Result<super::mention::Index, String>),
+    FilesIndexed(Result<Box<super::mention::Index>, String>),
     SkillsLoaded(Vec<crate::agent::SkillSummary>),
     McpToggled(String, Result<(bool, Option<String>), String>),
     Deleted(String, Result<(), String>),
@@ -322,6 +322,7 @@ pub(super) enum Task {
     Image,
     Attach(PathBuf),
     Files(PathBuf),
+    SearchFiles(Box<super::mention::Index>, watch::Receiver<String>),
     Skills,
     Mcp {
         name: String,
@@ -369,7 +370,7 @@ impl Task {
             Self::Validate { .. } => Kind::Validate,
             Self::Open(..) => Kind::Open,
             Self::Image | Self::Attach(_) => Kind::Image,
-            Self::Files(..) => Kind::Files,
+            Self::Files(..) | Self::SearchFiles(..) => Kind::Files,
             Self::Skills => Kind::Skills,
             Self::Mcp { .. } => Kind::Mcp,
             Self::Prepare { .. } => Kind::Prepare,
@@ -470,6 +471,14 @@ impl Task {
                 tokio::task::spawn_blocking(move || super::mention::index(&root))
                     .await
                     .map_err(|e| format!("cannot index files: {e}")),
+            ),
+            Self::SearchFiles(mut index, latest) => TaskResult::FilesIndexed(
+                tokio::task::spawn_blocking(move || {
+                    index.search(latest);
+                    index
+                })
+                .await
+                .map_err(|e| format!("cannot search files: {e}")),
             ),
             Self::Skills => TaskResult::SkillsLoaded(
                 tokio::task::spawn_blocking(crate::agent::skill_summaries)

@@ -3,7 +3,7 @@ use super::tasks::{Kind, OpenFrom, Ticket};
 use super::viewer::Viewer;
 use super::{
     composer::Composer,
-    paste,
+    mention, paste,
     picker::{Choice, Picker},
     progress,
     transcript::Transcript,
@@ -140,6 +140,12 @@ impl PendingInput {
             .map_err(|RejectedInput { input, reason }| (Self { input, order }, reason))
     }
 }
+struct FileMenu {
+    index: Option<Box<mention::Index>>,
+    query: tokio::sync::watch::Sender<String>,
+    deferred: Vec<Event>,
+}
+
 struct Drafts {
     composer: Composer,
     queued: Vec<PendingInput>,
@@ -153,7 +159,7 @@ struct Drafts {
     next_paste: usize,
     menu: usize,
     skills: Vec<crate::agent::SkillSummary>,
-    files: Option<super::mention::Index>,
+    files: Option<FileMenu>,
     mention_closed: bool,
 }
 impl Drafts {

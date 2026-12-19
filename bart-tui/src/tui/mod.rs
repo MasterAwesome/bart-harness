@@ -481,7 +481,7 @@ async fn event_loop(
                 pending = Some(Redraw::Input);
             }
             Msg::Done(tasks::Done {
-                result: tasks::TaskResult::Opened(_),
+                result: tasks::TaskResult::Opened(_) | tasks::TaskResult::FilesIndexed(_),
                 ..
             })
             | Msg::Input(ReadEvent::Theme(_)) => {

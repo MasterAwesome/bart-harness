@@ -107,7 +107,10 @@ impl App {
             },
             TaskResult::FilesIndexed(result) => match result {
                 Ok(index) => self.files_indexed(index),
-                Err(error) => self.set_status(StatusKind::Error, error),
+                Err(error) => {
+                    self.drafts.files = None;
+                    self.set_status(StatusKind::Error, error);
+                }
             },
             TaskResult::SkillsLoaded(skills) => self.skills_loaded(skills),
             TaskResult::McpToggled(name, result) => self.mcp_done(&name, result),
