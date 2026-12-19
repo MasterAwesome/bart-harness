@@ -380,11 +380,9 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
                 self.stderr_line(format_args!("[{report}]"));
             }
             Event::CompactionNoop => {
-                self.stderr_line(format_args!("[Context already has sufficient headroom.]"));
+                self.stderr_line(format_args!("[Context unchanged.]"));
             }
-            Event::CompactionStage { .. }
-            | Event::CompactionText(_)
-            | Event::CompactionStageDone
+            Event::CompactionText(_)
             | Event::CompactingBytes(_)
             | Event::Delta(Delta::ToolBytes(_) | Delta::MessageBoundary | Delta::Generating(_))
             | Event::Accounting(_)

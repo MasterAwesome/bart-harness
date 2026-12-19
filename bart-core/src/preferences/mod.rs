@@ -41,47 +41,46 @@ pub enum Python {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
-pub struct CompactionThreshold(u8);
+pub struct CompactionThreshold(Option<u8>);
 
 impl CompactionThreshold {
     pub const MIN: u8 = 40;
-    pub const DEFAULT: Self = Self(80);
+    pub const DEFAULT: Self = Self(None);
     pub const MAX: u8 = 85;
-    pub const MAX_THRESHOLD: Self = Self(Self::MAX);
     pub const STEP: u8 = 5;
+
+    fn is_auto(&self) -> bool {
+        self.0.is_none()
+    }
 
     #[must_use]
     pub const fn new(percent: u8) -> Option<Self> {
         if percent >= Self::MIN && percent <= Self::MAX {
-            Some(Self(percent))
+            Some(Self(Some(percent)))
         } else {
             None
         }
     }
 
     #[must_use]
-    pub const fn percent(self) -> u8 {
+    pub const fn percent(self) -> Option<u8> {
         self.0
     }
 
     #[must_use]
     pub const fn step(self, backwards: bool) -> Self {
-        let next = if backwards {
-            let floored = self.0.saturating_sub(1) / Self::STEP * Self::STEP;
-            if floored < Self::MIN {
-                Self::MIN
-            } else {
-                floored
-            }
-        } else {
-            let ceiled = (self.0 / Self::STEP + 1) * Self::STEP;
-            if ceiled > Self::MAX {
-                Self::MAX
-            } else {
-                ceiled
-            }
+        let Some(percent) = self.0 else {
+            return Self(Some(if backwards { Self::MAX } else { Self::MIN }));
         };
-        Self(next)
+        let next = if backwards {
+            (percent - 1) / Self::STEP * Self::STEP
+        } else {
+            (percent / Self::STEP + 1) * Self::STEP
+        };
+        match Self::new(next) {
+            Some(threshold) => threshold,
+            None => Self::DEFAULT,
+        }
     }
 }
 
@@ -93,7 +92,9 @@ impl Default for CompactionThreshold {
 
 impl<'de> Deserialize<'de> for CompactionThreshold {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = u8::deserialize(deserializer)?;
+        let Some(value) = Option::<u8>::deserialize(deserializer)? else {
+            return Ok(Self::DEFAULT);
+        };
         Self::new(value).ok_or_else(|| {
             serde::de::Error::custom(format!(
                 "compaction_threshold must be between {} and {}",
@@ -114,6 +115,7 @@ pub struct Preferences {
     pub permissions: Permissions,
     #[serde(skip)]
     pub service_tier: Option<String>,
+    #[serde(skip_serializing_if = "CompactionThreshold::is_auto")]
     pub compaction_threshold: CompactionThreshold,
     pub wait_for_reset: bool,
     pub reasoning_summaries: ReasoningText,

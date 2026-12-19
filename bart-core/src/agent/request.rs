@@ -113,7 +113,7 @@ pub(super) async fn respond(
         let error = match result {
             Ok(assistant) => return Ok(assistant),
             Err(error) if generating => return Err(Error::Model(error)),
-            Err(error @ provider::Error::ContextOverflow(_)) => {
+            Err(error) if error.is_size_rejection() => {
                 return Err(Error::Overflow {
                     error,
                     discarded: streamed,

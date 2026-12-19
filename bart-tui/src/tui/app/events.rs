@@ -200,9 +200,7 @@ impl App {
 
         self.info.recording_stopped |= matches!(activity, UiEvent::RecordingStopped(_));
         match &activity {
-            UiEvent::CompactionNoop => {
-                self.set_status(StatusKind::Info, "Context already has sufficient headroom.")
-            }
+            UiEvent::CompactionNoop => self.set_status(StatusKind::Info, "Context unchanged."),
             UiEvent::WaitingForReset { message, .. } => self.set_status(
                 StatusKind::Info,
                 format!("{message} · waiting for reset · Esc cancels"),

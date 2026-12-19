@@ -95,6 +95,35 @@ fn full(id: &str, cell: u64, text: &str) -> Message {
 }
 
 #[test]
+fn resuming_reprices_the_checkpoint_without_the_live_inventory() {
+    let mut conversation = Conversation::default();
+    let checkpoint = Message::Checkpoint(
+        crate::history::Checkpoint {
+            archive: 1,
+            summary: "done".into(),
+            recent: "findings".into(),
+            state: "helper:int, ".repeat(100).into(),
+        }
+        .into(),
+    );
+    let before = base("system") + estimate(&checkpoint);
+    conversation.compact(
+        vec![checkpoint],
+        Estimate {
+            messages: 1,
+            tokens: before,
+        },
+    );
+    conversation.resumed();
+    let after = tokens(conversation.context(), "system");
+    assert!(after < before);
+    assert_eq!(
+        after,
+        base("system") + estimate(&conversation.context().messages()[0])
+    );
+}
+
+#[test]
 fn the_checkpoint_estimate_replaces_stale_usage_until_a_response_reports_again() {
     let mut stalled = step("step", "print(2)", None, None);
     let Message::Assistant(value) = &mut stalled else {

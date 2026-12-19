@@ -1152,10 +1152,14 @@ fn permissions_rows(preferences: &Preferences, setup: Option<Setup>) -> Vec<Row>
 fn compaction_row(preferences: &Preferences) -> Row {
     let mut item = row(
         COMPACTION,
-        &format!("{}%", preferences.compaction_threshold.percent()),
+        &preferences
+            .compaction_threshold
+            .percent()
+            .map_or_else(|| "Auto".into(), |n| format!("{n}%")),
         true,
     );
-    item.detail = Clean::literal("Auto-compact at this share of the context window (40–85%)");
+    item.detail =
+        Clean::literal("Auto reserves the larger of 15% and 16k, capped at 25%. Or set 40–85%.");
     item
 }
 

@@ -45,7 +45,7 @@ pub(super) fn share_payloads(history: &mut [Message], window: &mut [Message]) {
                     }
                 }
             }
-            Message::Media(_) => {}
+            Message::Media(_) | Message::Checkpoint(_) => {}
         }
     }
 }

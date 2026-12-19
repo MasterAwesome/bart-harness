@@ -29,6 +29,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         match message {
             Message::User(_)
             | Message::UserSource(_)
+            | Message::Checkpoint(_)
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
@@ -379,18 +380,13 @@ impl Stream {
         }
         let chunk: Chunk = serde_json::from_str(data).map_err(|error| invalid(&error))?;
         if let Some(error) = chunk.error {
-            if error.code == super::CONTEXT_LENGTH_EXCEEDED {
-                return Err(Error::ContextOverflow(
-                    error.message.unwrap_or_else(|| "no message".into()),
-                ));
-            }
-            return Err(Error::Failed {
-                code: error
+            return Err(Error::api(
+                error
                     .code
                     .as_str()
                     .map_or_else(|| error.code.to_string(), str::to_owned),
-                message: error.message.unwrap_or_else(|| "no message".into()),
-            });
+                error.message.unwrap_or_else(|| "no message".into()),
+            ));
         }
         let has_usage = chunk.usage.is_some();
         if let Some(mut usage) = chunk.usage {

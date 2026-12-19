@@ -141,7 +141,7 @@ impl Transcript {
                     self.rows += 1;
                 }
             }
-            Message::UserSource(_) => {}
+            Message::UserSource(_) | Message::Checkpoint(_) => {}
         }
         done
     }

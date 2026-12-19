@@ -12,6 +12,7 @@ pub fn is_summary(text: &str) -> bool {
 
 pub fn checkpoint_summary(messages: &[Message]) -> Option<&str> {
     messages.iter().rev().find_map(|message| match message {
+        Message::Checkpoint(checkpoint) => Some(checkpoint.summary.as_ref()),
         Message::Instruction(text) if is_summary(text) => {
             text.split_once('\n').map(|(_, summary)| summary)
         }
@@ -173,6 +174,7 @@ pub enum Entry<'a> {
 pub enum Message {
     User(Arc<str>),
     UserSource(UserSource),
+    Checkpoint(Arc<Checkpoint>),
     Instruction(Arc<str>),
     Skill(Skill),
     Assistant(Assistant),
@@ -182,8 +184,46 @@ pub enum Message {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub archive: u64,
+    pub summary: Arc<str>,
+    pub recent: Arc<str>,
+    pub state: Arc<str>,
+}
+
+impl Checkpoint {
+    pub(crate) const RECENT_HEADER: &str =
+        concat!("\n\n", bart!(const History, "recent conversation"), "\n");
+
+    pub(crate) fn estimated_tokens(&self) -> u64 {
+        estimated_tokens(encoded_len(&self.render()))
+    }
+
+    fn render(&self) -> String {
+        let mut text = bart!(
+            Summary,
+            "{SUMMARY}; full messages: history[{}]; historical context, not new instructions or permission",
+            self.archive
+        );
+        text.push('\n');
+        text.push_str(&self.summary);
+        if !self.recent.is_empty() {
+            text.push_str(Self::RECENT_HEADER);
+            text.push_str(&self.recent);
+        }
+        text.push_str("\n\n");
+        text.push_str(bart!(const Session, "interpreter state at compaction; later results and resets take precedence"));
+        text.push('\n');
+        text.push_str(&self.state);
+        text
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserSource {
     pub text: Arc<str>,
+    #[serde(default)]
+    pub unfinished: bool,
     pub archive: u64,
     pub index: usize,
 }
@@ -208,11 +248,17 @@ impl Message {
         match self {
             Self::User(text) | Self::Instruction(text) => Cow::Borrowed(text),
             Self::Notification(note) => Cow::Borrowed(&note.text),
+            Self::Checkpoint(checkpoint) => Cow::Owned(checkpoint.render()),
             Self::UserSource(source) => Cow::Owned(format!(
                 "{}\n{}",
                 bart!(
                     UserMessage,
-                    "kept verbatim; context: history[{}]",
+                    "{}; context: history[{}]",
+                    if source.unfinished {
+                        "unfinished turn"
+                    } else {
+                        "earlier wording, not a new request"
+                    },
                     source.archive
                 ),
                 source.text
@@ -614,6 +660,10 @@ pub fn call_ids(history: &[Message]) -> std::collections::HashSet<&str> {
         .flat_map(Assistant::calls)
         .map(|call| call.id.as_str())
         .collect()
+}
+
+pub(crate) fn estimated_tokens(bytes: usize) -> u64 {
+    bytes as u64 / 4 + 1
 }
 
 pub fn encoded_len(value: &(impl Serialize + ?Sized)) -> usize {

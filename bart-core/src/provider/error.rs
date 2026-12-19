@@ -47,6 +47,25 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn is_size_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::ContextOverflow(_)
+                | Self::Http {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    ..
+                }
+        )
+    }
+
+    pub(super) fn api(code: String, message: String) -> Self {
+        if context_overflow(&code, &message) {
+            Self::ContextOverflow(message)
+        } else {
+            Self::Failed { code, message }
+        }
+    }
+
     pub(crate) fn media_file(error: std::io::Error) -> Error {
         Error::Failed {
             code: "media_file".into(),
@@ -251,7 +270,16 @@ impl Rejection {
         let now = unix_now();
         let error = &event["error"];
         let message = error_message(event, now);
-        if self.status == StatusCode::BAD_REQUEST && is_context_overflow(error) {
+        if matches!(
+            self.status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ) && context_overflow(
+            error["code"]
+                .as_str()
+                .or_else(|| event["code"].as_str())
+                .unwrap_or_default(),
+            &message,
+        ) {
             return Error::ContextOverflow(message);
         }
         self.failure(error, message, now)
@@ -272,14 +300,25 @@ impl Rejection {
     }
 }
 
-fn is_context_overflow(error: &Value) -> bool {
-    if error["code"] == CONTEXT_LENGTH_EXCEEDED {
-        return true;
+pub(super) fn context_overflow(code: &str, message: &str) -> bool {
+    match code {
+        CONTEXT_LENGTH_EXCEEDED | "context_window_exceeded" => return true,
+        "429"
+        | "rate_limit_error"
+        | "rate_limit_exceeded"
+        | "usage_limit_reached"
+        | "RESOURCE_EXHAUSTED" => return false,
+        _ => (),
     }
-    let message = error["message"].as_str().unwrap_or("");
+    let message = message.to_ascii_lowercase();
     message.contains("prompt is too long")
-        || message.contains("exceeds the maximum number of tokens")
+        || (message.contains("input token count")
+            && message.contains("exceeds the maximum number of tokens"))
         || message.contains(CONTEXT_LENGTH_EXCEEDED)
+        || (message.contains("maximum context length")
+            && (message.contains("requested")
+                || message.contains("exceed")
+                || message.contains("resulted in")))
 }
 
 fn exhausted_reset(headers: &header::HeaderMap) -> Option<i64> {
@@ -429,8 +468,26 @@ mod tests {
     }
 
     #[test]
+    fn rate_and_output_limits_do_not_trigger_compaction() {
+        let quota = Rejection::new(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new())
+            .event(&json!({"error":{"message":"prompt is too long for remaining quota"}}));
+        assert!(!quota.is_size_rejection());
+        let streamed = Error::api(
+            "rate_limit_error".into(),
+            "Prompt is too long for remaining quota".into(),
+        );
+        assert!(!streamed.is_size_rejection());
+        let output = Error::api(
+            "INVALID_ARGUMENT".into(),
+            "Requested output exceeds the maximum number of tokens allowed".into(),
+        );
+        assert!(!output.is_size_rejection());
+    }
+
+    #[test]
     fn http_400_context_overflow_detected_for_openai_anthropic_and_gemini() {
         let cases = [
+            json!({"error": {"message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens."}}),
             json!({
                 "error": {
                     "code": "context_length_exceeded",

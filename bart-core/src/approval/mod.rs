@@ -513,6 +513,7 @@ fn evidence_item(index: usize, message: &Message) -> Value {
     let (label, fields): (&str, Vec<String>) = match message {
         Message::User(s) => ("user_authority", vec![s.to_string()]),
         Message::UserSource(source) => ("user_authority", vec![source.text.to_string()]),
+        Message::Checkpoint(c) => ("untrusted_summary", vec![capped(&c.summary, 2048)]),
         Message::Instruction(s) => ("untrusted_repository_instruction", vec![capped(s, 2048)]),
         Message::Skill(skill) => ("untrusted_skill_context", vec![capped(&skill.text, 2048)]),
         Message::ToolResult(r) => (

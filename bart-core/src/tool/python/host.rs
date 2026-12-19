@@ -59,6 +59,62 @@ const REWOUND: &str = "interpreter reset; earlier Python state is gone";
 
 impl Interpreter {
     pub(in crate::tool) fn inventory(&self) -> String {
+        self.with_inventory(|cell, value| format!(
+            "Python namespace at the last settled cell {cell:?} (not restored state; background mutations may occur): {value}"
+        ))
+    }
+
+    pub(in crate::tool) fn snapshot(&self) -> String {
+        self.with_inventory(|cell, value| {
+            let mut text = format!("Python live at cell[{cell}].");
+            let Some(bindings) = value["bindings"].as_array() else {
+                return format!("{text} Inventory unavailable.");
+            };
+            let mut left = 2_000;
+            let mut omitted = value["omitted"].as_u64().unwrap_or_default() > 0;
+            for entry in bindings {
+                let (Some(name), Some(kind)) = (entry["name"].as_str(), entry["kind"].as_str())
+                else {
+                    continue;
+                };
+                if kind == "module"
+                    || name.len() > 40
+                    || kind.len() > 16
+                    || !name
+                        .chars()
+                        .chain(kind.chars())
+                        .all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                let mut item = format!("{name}:{kind}");
+                if kind == "function"
+                    && let Some(cell) = entry["source"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("cell["))
+                        .and_then(|s| s.strip_suffix("].code"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(item, "@cell[{cell}]");
+                }
+                let size = item.chars().count() + 2;
+                if size > left {
+                    omitted = true;
+                    break;
+                }
+                text.push_str(if left == 2_000 { "\n" } else { ", " });
+                text.push_str(&item);
+                left -= size;
+            }
+            if omitted {
+                text.push_str("; other bindings omitted");
+            }
+            text
+        })
+    }
+
+    fn with_inventory(&self, render: impl FnOnce(u64, &serde_json::Value) -> String) -> String {
         if self.is_stopped() || self.reset.load(Ordering::Acquire) {
             return "Python inventory unavailable: interpreter stopped or reset.".into();
         }
@@ -70,16 +126,17 @@ impl Interpreter {
             State::Waiting(..) | State::Interrupting(..) => {
                 return "Python inventory unavailable: a cell is still running.".into();
             }
-            State::Empty | State::Stopped(_) | State::Settled(None, ..) => {
+            State::Stopped(_) => {
+                return "Python inventory unavailable: interpreter reset; previous bindings lost."
+                    .into();
+            }
+            State::Empty | State::Settled(None, ..) => {
                 return "Python inventory unavailable: no live interpreter.".into();
             }
         };
-        match &running.channel.inventory {
-            Some(value) => format!(
-                "Python namespace at the last settled cell {:?} (not restored state; background mutations may occur): {value}",
-                running.inventory_cell
-            ),
-            None => "Python inventory unavailable: no settled cell.".into(),
+        match (running.inventory_cell, &running.channel.inventory) {
+            (Some(cell), Some(value)) => render(cell, value),
+            _ => "Python inventory unavailable: no settled cell.".into(),
         }
     }
 

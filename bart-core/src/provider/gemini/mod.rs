@@ -115,6 +115,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         match message {
             Message::User(_)
             | Message::UserSource(_)
+            | Message::Checkpoint(_)
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
@@ -401,10 +402,10 @@ impl Stream {
     ) -> Result<Option<super::Reply>, Error> {
         let chunk: Chunk = serde_json::from_str(data).map_err(|error| invalid(&error))?;
         if let Some(error) = chunk.error {
-            return Err(Error::Failed {
-                code: error.status.unwrap_or_else(|| "unknown".into()),
-                message: error.message.unwrap_or_else(|| "no message".into()),
-            });
+            return Err(Error::api(
+                error.status.unwrap_or_else(|| "unknown".into()),
+                error.message.unwrap_or_else(|| "no message".into()),
+            ));
         }
         if let Some(reason) = chunk
             .prompt_feedback

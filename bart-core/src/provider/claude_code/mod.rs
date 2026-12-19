@@ -490,7 +490,7 @@ impl Connection {
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .map_or_else(|| frame["errors"].to_string(), str::to_owned);
-        if message.contains("prompt is too long") || message.contains("context_length_exceeded") {
+        if super::error::context_overflow("", &message) {
             return Error::ContextOverflow(message);
         }
         let quota = &self.peer.quota;
@@ -540,6 +540,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
         let text = match message {
             Message::User(_)
             | Message::UserSource(_)
+            | Message::Checkpoint(_)
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => message.model_text().into_owned(),

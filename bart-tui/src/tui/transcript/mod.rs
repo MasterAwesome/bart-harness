@@ -432,26 +432,13 @@ impl Transcript {
                 self.bound_details();
             }
             UiEvent::Compacting => self.start_compaction(),
-            UiEvent::CompactionStage(index, total) => {
-                if let Some(detail) = self.compaction_detail() {
-                    detail.title =
-                        Clean::new(&format!("Compaction · generating stage {index}/{total}"));
-                    append_compaction(detail, &format!("\n\n--- Stage {index}/{total} ---\n"));
-                }
-            }
             UiEvent::CompactionText(text) => {
                 if let Some(detail) = self.compaction_detail() {
                     append_compaction(detail, &text);
                 }
             }
-            UiEvent::CompactionStageDone => {
-                if let Some(detail) = self.compaction_detail() {
-                    detail.title =
-                        Clean::new(&detail.title.replace("generating stage", "stage complete"));
-                }
-            }
             UiEvent::CompactionNoop => {
-                self.finish_compaction("no-op · sufficient headroom");
+                self.finish_compaction("context unchanged");
             }
             UiEvent::Compacted(summary) => {
                 if let Some(detail) = self.compaction_detail() {

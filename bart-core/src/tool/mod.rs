@@ -328,6 +328,10 @@ impl Context {
         self.interpreter.inventory()
     }
 
+    pub(crate) fn python_snapshot(&self) -> String {
+        self.interpreter.snapshot()
+    }
+
     pub(crate) fn set_python(&self, python: &crate::preferences::Python) {
         let mut current = self.python_runtime.lock().expect(crate::NOT_POISONED);
         if *current != *python {
@@ -530,6 +534,18 @@ fn fit(
 #[derive(Clone)]
 pub struct Artifacts(Arc<output::Storage>);
 
+pub(crate) struct HistoryArchive<'a> {
+    storage: &'a Arc<output::Storage>,
+    pub(crate) number: u64,
+}
+
+impl HistoryArchive<'_> {
+    pub(crate) fn save(self, bytes: &[u8]) -> std::io::Result<u64> {
+        output::save(self.storage, output::Name::History(self.number), bytes)?;
+        Ok(self.number)
+    }
+}
+
 impl Artifacts {
     fn save_media(
         &self,
@@ -561,9 +577,14 @@ impl Artifacts {
     }
 
     pub fn save_history(&self, bytes: &[u8]) -> std::io::Result<u64> {
-        let number = self.0.next_history()?;
-        output::save(&self.0, output::Name::History(number), bytes)?;
-        Ok(number)
+        self.reserve_history()?.save(bytes)
+    }
+
+    pub(crate) fn reserve_history(&self) -> std::io::Result<HistoryArchive<'_>> {
+        Ok(HistoryArchive {
+            storage: &self.0,
+            number: self.0.next_history()?,
+        })
     }
 
     pub fn save_paste(&self, id: u64, text: &str) -> std::io::Result<PathBuf> {

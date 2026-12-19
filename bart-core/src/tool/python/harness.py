@@ -1799,12 +1799,15 @@ class Mcp:
 
 
 _inventory_json_dumps = json.dumps
+_INVENTORY_LIMIT = 128
+_recent_names = collections.OrderedDict()
 
 
 def _safe_namespace_inventory():
     try:
         return _namespace_inventory()
     except BaseException:
+        _recent_names.clear()
         return {"unavailable": "namespace inspection failed"}
 
 
@@ -1829,53 +1832,56 @@ def _inventory_entry(name, value, kind):
     return entry
 
 
+def _remember_names(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            name = node.id
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name = node.name
+        else:
+            continue
+        if len(name) > 200 or name.startswith("__") or name in bart_builtins:
+            continue
+        _recent_names[name] = None
+        _recent_names.move_to_end(name)
+
+
 def _namespace_inventory():
-    # Exact-type checks avoid repr, properties and user serialization hooks.
-    chosen = []
-    used = 0
-    omitted = 0
-    low_count = 0
-    total = len(namespace)
-
-    def consider(index, name, value, kind):
-        nonlocal used, omitted
-        if len(chosen) >= 128:
-            omitted += 1
-            return
-        entry = _inventory_entry(name, value, kind)
-        size = len(_inventory_json_dumps(entry, ensure_ascii=True))
-        if used + size > 12000:
-            omitted += 1
-            return
-        used += size
-        chosen.append((index, entry))
-
-    for offset, (name, value) in enumerate(reversed(namespace.items())):
+    recent = {}
+    other = []
+    low = []
+    count = 0
+    for name, value in reversed(namespace.items()):
         if type(name) is not str or name.startswith("__") or name in bart_builtins:
             continue
+        count += 1
         if len(name) > 200:
-            omitted += 1
             continue
         kind = type(value)
-        if len(name) <= 1 or kind is types.ModuleType:
-            low_count += 1
-            continue
-        consider(total - 1 - offset, name, value, kind)
-
-    if low_count:
-        if len(chosen) >= 128:
-            omitted += low_count
+        if name in _recent_names and kind is not types.ModuleType:
+            recent[name] = value
         else:
-            for offset, (name, value) in enumerate(reversed(namespace.items())):
-                if type(name) is not str or name.startswith("__") or name in bart_builtins or len(name) > 200:
-                    continue
-                kind = type(value)
-                if len(name) <= 1 or kind is types.ModuleType:
-                    consider(total - 1 - offset, name, value, kind)
+            bucket = low if len(name) == 1 or kind is types.ModuleType else other
+            if len(bucket) < _INVENTORY_LIMIT:
+                bucket.append((name, value))
 
-    chosen.sort(key=lambda pair: pair[0])
-    entries = [entry for _, entry in chosen]
-    return {"bindings": entries, "omitted": omitted, "scope": "all eligible globals"}
+    live = (name for name in reversed(_recent_names) if name in recent)
+    ranked = [(name, recent[name]) for name in itertools.islice(live, _INVENTORY_LIMIT)]
+    _recent_names.clear()
+    _recent_names.update((name, None) for name, _ in reversed(ranked))
+
+    entries = []
+    used = 0
+    for name, value in ranked + other + low:
+        entry = _inventory_entry(name, value, type(value))
+        size = len(_inventory_json_dumps(entry, ensure_ascii=True))
+        if used + size > 12000:
+            continue
+        used += size
+        entries.append(entry)
+        if len(entries) == _INVENTORY_LIMIT:
+            break
+    return {"bindings": entries, "omitted": count - len(entries), "scope": "all eligible globals"}
 
 
 def _observe_file(function):
@@ -2072,6 +2078,10 @@ def execute_cell(code, diffs, cell_number):
             warnings.filterwarnings("ignore", ".*invalid escape sequence", SyntaxWarning)
             tree = compile(code, filename, "exec", ast.PyCF_ONLY_AST)
         compile(tree, filename, "exec")
+        try:
+            _remember_names(tree)
+        except Exception:
+            _recent_names.clear()
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
         tree = ast.fix_missing_locations(_ExpressionDisplay().visit(tree))
         exec(compile(tree, filename, "exec"), namespace)

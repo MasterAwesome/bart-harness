@@ -571,25 +571,27 @@ impl Jobs {
         if active.is_empty() {
             return None;
         }
-        active.sort_by_key(|(id, _)| *id);
-        let more = active.len().saturating_sub(8);
-        let mut labels: Vec<_> = active
-            .into_iter()
-            .take(8)
-            .map(|(id, command)| {
-                let label = command.label();
-                let end = label.floor_char_boundary(96.min(label.len()));
-                format!(
-                    "job[{id}]: {}{}",
-                    &label[..end],
-                    if end < label.len() { "…" } else { "" }
-                )
-            })
-            .collect();
-        if more > 0 {
-            labels.push(format!("{more} more"));
+        active.sort_unstable_by_key(|(id, _)| *id);
+        let mut text = String::from("Running:");
+        for (id, command) in active {
+            use std::fmt::Write as _;
+            let _ = write!(text, " job[{id}]");
+            if let Some(label) = command
+                .args()
+                .first()
+                .and_then(|arg| std::path::Path::new(arg).file_name())
+                .and_then(|name| name.to_str())
+                .filter(|name| {
+                    name.len() <= 20
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+                })
+            {
+                let _ = write!(text, " {label}");
+            }
         }
-        Some(labels.join(", "))
+        Some(text)
     }
 
     pub async fn wake_ready(&self) {

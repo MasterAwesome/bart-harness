@@ -164,6 +164,26 @@ enum Selected {
 }
 
 impl Selected {
+    fn reset_runtime(&mut self) {
+        if let Self::Compacted {
+            messages,
+            checkpoint,
+            ..
+        } = self
+            && let Some(Message::Checkpoint(saved)) = Arc::make_mut(messages)
+                .iter_mut()
+                .find(|m| matches!(m, Message::Checkpoint(_)))
+        {
+            let before = saved.estimated_tokens();
+            Arc::make_mut(saved).state = "Python reset; bindings gone.".into();
+            checkpoint.estimate.tokens = checkpoint
+                .estimate
+                .tokens
+                .saturating_sub(before)
+                .saturating_add(saved.estimated_tokens());
+        }
+    }
+
     fn repair_window(&mut self, window: Repairs) {
         if let Selected::Compacted {
             messages,
@@ -382,6 +402,7 @@ impl Conversation {
         } else {
             Selected::Original
         };
+        self.selected.reset_runtime();
         let kept = crate::history::call_ids(&self.history);
         self.reviews
             .retain(|review| kept.contains(review.call_id()));
@@ -474,6 +495,7 @@ impl Conversation {
     }
 
     pub(crate) fn resumed(&mut self) -> recovery::Recovered {
+        self.selected.reset_runtime();
         let (repairs, window_repairs) = self.recover(recovery::INTERRUPTED_BY_EXIT);
         recovery::Recovered {
             repairs,

@@ -138,6 +138,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
         match message {
             Message::User(_)
             | Message::UserSource(_)
+            | Message::Checkpoint(_)
             | Message::Instruction(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
@@ -524,10 +525,7 @@ impl Stream {
         match event {
             Event::Ignored => {}
             Event::Error { error } => {
-                return Err(Error::Failed {
-                    code: error.kind,
-                    message: error.message,
-                });
+                return Err(Error::api(error.kind, error.message));
             }
             Event::MessageStart { message } if !started => {
                 self.served = (message.model != self.model).then_some(message.model);

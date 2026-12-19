@@ -3144,12 +3144,52 @@ async fn compaction_inventory_tracks_settled_bindings_without_running_repr() {
     );
     assert!(inventory.contains("last settled cell"));
     assert!(!inventory.contains("repr called"));
+    let snapshot = context.python_snapshot();
+    assert!(snapshot.contains("thing:object") && snapshot.contains("items:list"));
     text(&context, "del helper\nitems = 'new'\nNone", "").await;
     let inventory = context.python_inventory();
     assert!(!inventory.contains("\"name\":\"helper\""), "{inventory}");
     assert!(inventory.contains("\"kind\":\"str\""), "{inventory}");
     context.reset_python();
     assert!(context.python_inventory().contains("unavailable"));
+}
+
+#[tokio::test]
+async fn compaction_snapshot_recovers_reused_helpers_beyond_the_inventory_limit() {
+    let dir = TempDir::new("python-compact-reuse");
+    let context = session(dir.path(), Confinement::Unrestricted, 10_000);
+    let first = cell(
+        &context,
+        "def original(value): return value + 1\nhelper = original",
+    )
+    .await;
+    let definitions = (0..180)
+        .map(|i| format!("intermediate_result_{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text(&context, &definitions, "").await;
+    assert!(!context.python_snapshot().contains("helper:"));
+    text(&context, "secret = 'do not display'\nhelper(41)", "42").await;
+    let snapshot = context.python_snapshot();
+    let helper = format!("helper:function@cell[{}]", first.cell.unwrap());
+    assert!(snapshot.contains(&helper));
+    assert!(!snapshot.contains("do not display"));
+    assert!(!snapshot.contains("original:") && !snapshot.contains("os:module"));
+    assert!(snapshot.chars().count() < 2100);
+
+    let names = (0..160)
+        .map(|i| format!("temp_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for code in [
+        format!("def work():\n    {names} = range(160)"),
+        format!("{names} = [os] * 160"),
+        format!("del {names}"),
+    ] {
+        text(&context, &code, "").await;
+        let snapshot = context.python_snapshot();
+        assert!(snapshot.contains(&helper), "{snapshot}");
+    }
 }
 
 #[tokio::test]

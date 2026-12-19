@@ -121,14 +121,6 @@ impl ContextBudget {
     pub fn compaction_threshold(self) -> u64 {
         compact::threshold(self.window(), self.compaction)
     }
-
-    #[must_use]
-    pub fn max_threshold(self) -> u64 {
-        compact::threshold(
-            self.window(),
-            crate::preferences::CompactionThreshold::MAX_THRESHOLD,
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -146,12 +138,7 @@ pub enum Event<'a> {
     Approval(&'a crate::approval::Answer),
     Compacting,
     CompactingBytes(usize),
-    CompactionStage {
-        index: usize,
-        total: usize,
-    },
     CompactionText(&'a str),
-    CompactionStageDone,
     CompactionNoop,
     Compacted {
         report: &'a str,
@@ -245,11 +232,7 @@ impl CompactionGate {
         if deferred {
             return false;
         }
-        messages
-            .iter()
-            .any(|m| matches!(m, Message::Assistant(_) | Message::ToolResult(_)))
-            || (messages.iter().any(|m| matches!(m, Message::User(_)))
-                && messages.iter().any(|m| matches!(m, Message::UserSource(_))))
+        handoff::boundary(messages).is_some()
     }
 
     fn defer(&mut self, tokens: u64, budget: ContextBudget) {
@@ -753,88 +736,79 @@ impl Session {
     }
 
     pub async fn compact(&mut self, mut on_event: impl Reporter) -> Result<(), Error> {
-        self.compact_with(&mut on_event, 0).await
+        self.compact_with(&mut on_event, false).await
+    }
+
+    fn host_snapshot(&self) -> String {
+        let mut text = self.context.python_snapshot();
+        if let Some(jobs) = self.context.jobs.inventory() {
+            text.push('\n');
+            text.push_str(&jobs);
+        }
+        text
     }
 
     pub(super) async fn compact_with(
         &mut self,
         on_event: &mut impl Reporter,
-        at_least: u64,
+        overflow: bool,
     ) -> Result<(), Error> {
         Self::check_history_size(self.journal.bytes())?;
         on_event.event(Event::Compacting);
         on_event.flush().await;
-        self.recover(on_event).await;
-        self.report_jobs(on_event).await;
-        on_event.flush().await;
+        self.settle_recording_with(on_event).await;
         self.refresh_model(on_event).await;
         self.refresh_instructions();
         let budget = self.routing.context_budget()?;
-        let full_window = budget.window();
         let context = self.route_context();
         let before = compact::tokens(context, self.instructions.as_str());
-        if at_least == 0 && before <= full_window / 3 {
+        if self.journal.calls_pending()
+            || handoff::continuing(context.messages())
+            || handoff::boundary(context.messages()).is_none()
+        {
+            if overflow {
+                return Err(Error::Context("context overflow with no completed work to remove; rewind or start a scoped session".into()));
+            }
             on_event.event(Event::CompactionNoop);
             return Ok(());
         }
+        let use_local_estimate =
+            overflow || matches!(context.anchor(), crate::conversation::Anchor::Unmeasured);
+        let history = Arc::clone(context.shared());
         let measurements: Vec<_> = context.measurements().collect();
-        let history = context.messages().to_vec();
-        let preflight = handoff::Preflight::check(&history, budget, self.instructions.as_str())?;
-        let mut inventory = self.context.python_inventory();
-        if let Some(jobs) = self.context.jobs.inventory() {
-            inventory.push_str("\nActive background jobs: ");
-            inventory.push_str(&jobs);
-        }
-        let mut evidence = history.clone();
-        evidence.push(Message::Instruction(
-            format!(
-                "{}\n{inventory}",
-                bart!(const Summary, "Python state at this point")
-            )
-            .into(),
-        ));
-        let archive = self.archive_context(&evidence).await?;
         let instructions = self.instructions.as_str().to_owned();
         let definitions = tool::definitions(&self.context);
-        let request = self.routing.request(
-            provider::History::Slice(&[]),
-            &definitions,
-            self.instructions.as_str(),
-            Some(self.cache()),
-        );
-        let max_output_tokens = request.max_output_tokens;
-        let summary_definitions = definitions.clone();
-        let epoch = self.journal.compactions().saturating_add(1);
-        let plan = tokio::task::spawn_blocking(move || {
-            preflight.plan(handoff::PlanInput {
-                history: &history,
+        let max_output_tokens = self
+            .routing
+            .cached()
+            .and_then(|model| model.max_output_tokens);
+        let artifacts = self.context.artifacts();
+        let (plan, input, definitions) = tokio::task::spawn_blocking(move || {
+            let archive_error =
+                |error| Error::Context(format!("cannot preserve original history: {error}"));
+            let archive = artifacts.reserve_history().map_err(archive_error)?;
+            let (plan, input) = handoff::Plan::prepare(handoff::PlanInput {
+                history: Arc::clone(&history),
                 measurements: &measurements,
                 max_output_tokens,
                 instructions: &instructions,
-                archive,
-                epoch,
-                inventory: &inventory,
-                definitions: &summary_definitions,
-            })
+                archive: archive.number,
+                overflow,
+                before: (!use_local_estimate).then_some(before),
+                definitions: &definitions,
+                budget,
+            })?;
+            let bytes = serde_json::to_vec(&*history)
+                .map_err(std::io::Error::other)
+                .map_err(archive_error)?;
+            archive.save(&bytes).map_err(archive_error)?;
+            Ok::<_, Error>((plan, input, definitions))
         })
         .await
-        .map_err(|e| Error::Context(format!("summary planning failed: {e}")))??;
-        let summary = handoff::summarize(
-            &self.routing,
-            self.context.diagnostics.as_ref(),
-            &plan,
-            &request,
-            on_event,
-        )
-        .await?;
+        .map_err(|_| Error::Context("unable to prepare checkpoint; context retained".into()))??;
+        let before = plan.before;
         let compact::Reduced { window, estimate } =
-            plan.finish(&summary, archive, self.instructions.as_str())?;
-        if estimate.tokens >= before.max(at_least) {
-            return Err(Error::Context(
-                "summary exceeds the context budget; context retained".into(),
-            ));
-        }
-
+            handoff::summarize(self, plan, input, &definitions, on_event).await?;
         let report = format!(
             "Compacted context: ~{before} → ~{} tokens.",
             estimate.tokens
@@ -847,7 +821,7 @@ impl Session {
         on_event.event(Event::Compacted {
             report: &report,
             summary: checkpoint_summary(self.journal.model_context().messages())
-                .unwrap_or(&summary.text),
+                .unwrap_or_default(),
         });
         Ok(())
     }
@@ -977,22 +951,7 @@ impl Session {
             Self::check_history_size(self.journal.bytes())?;
             let accounting = self.accounting();
             on_event.event(Event::Accounting(accounting));
-            let continuing = self
-                .journal
-                .model_context()
-                .messages()
-                .iter()
-                .rev()
-                .find_map(|m| match m {
-                    Message::Assistant(a) => Some(a.continues),
-                    Message::User(_)
-                    | Message::UserSource(_)
-                    | Message::Media(_)
-                    | Message::Skill(_)
-                    | Message::Instruction(_) => Some(false),
-                    Message::ToolResult(_) | Message::Notification(_) => None,
-                })
-                .unwrap_or(false);
+            let continuing = handoff::continuing(self.journal.model_context().messages());
             let budget = self.routing.context_budget()?;
             if !continuing
                 && self.compaction.should_trigger(
@@ -1001,13 +960,16 @@ impl Session {
                     budget,
                 )
             {
-                match self.compact_with(on_event, 0).await {
+                match self.compact_with(on_event, false).await {
                     Ok(()) => {}
                     Err(Error::Context(_)) if accounting.context_tokens < budget.window() => {
                         self.compaction.defer(accounting.context_tokens, budget);
                         on_event.event(Event::CompactionNoop);
                     }
                     Err(error) => return Err(error),
+                }
+                if !self.inbox.is_empty() {
+                    continue;
                 }
             }
             let definitions = tool::definitions(&self.context);
@@ -1016,20 +978,26 @@ impl Session {
                 .await;
             let request = self.conversation_request(&definitions);
             on_event.flush().await;
-            let assistant =
-                match request::respond(&self.routing, &self.context, &request, on_event).await {
-                    Err(Error::Overflow { error, discarded }) if !recovered && !continuing => {
-                        recovered = true;
-                        on_event.event(Event::Retrying {
-                            error: &error,
-                            delay: Duration::ZERO,
-                            discarded,
-                        });
-                        self.compact_with(on_event, budget.window()).await?;
-                        continue;
+            let assistant = match request::respond(&self.routing, &self.context, &request, on_event)
+                .await
+            {
+                Err(Error::Overflow { error, discarded }) if !recovered && !continuing => {
+                    if handoff::boundary(self.journal.model_context().messages()).is_none() {
+                        return Err(Error::Context(format!(
+                            "{error}; no completed work to remove; rewind or start a scoped session"
+                        )));
                     }
-                    result => result?,
-                };
+                    recovered = true;
+                    on_event.event(Event::Retrying {
+                        error: &error,
+                        delay: Duration::ZERO,
+                        discarded,
+                    });
+                    self.compact_with(on_event, true).await?;
+                    continue;
+                }
+                result => result?,
+            };
             on_event.event(Event::Responded(assistant.usage));
             let continues = assistant.continues;
             let refused = assistant.refused;

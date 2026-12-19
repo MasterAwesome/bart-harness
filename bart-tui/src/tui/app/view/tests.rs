@@ -89,7 +89,7 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
         context_tokens: 32_400,
         context_budget: Some(ContextBudget::new(
             NonZeroU64::new(200_000).unwrap(),
-            crate::preferences::CompactionThreshold::DEFAULT,
+            crate::preferences::CompactionThreshold::new(80).unwrap(),
         )),
         usage: UsageSummary {
             cost: Some(crate::history::Cost::Reported(0.082)),
@@ -273,7 +273,7 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
         UiEvent::RecordingStopped("fixture".into()),
         UiEvent::ToolBytes(5_000),
         UiEvent::Accounting(Accounting {
-            context_tokens: 160_000,
+            context_tokens: 170_000,
             context_budget: Some(ContextBudget::new(
                 NonZeroU64::new(200_000).unwrap(),
                 crate::preferences::CompactionThreshold::DEFAULT,
@@ -287,7 +287,7 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
         app.agent_event(event, 80);
     }
     let left = format!("REC OFF · {} tool", SPIN[app.animation().tick % SPIN.len()]);
-    let right = "sandbox on, network off · ctx 80% · $0.08";
+    let right = "sandbox on, network off · ctx 85% · $0.08";
     let row = paint_status(&mut app, 80, &left, right);
     for cell in &row[.."REC OFF".len()] {
         assert_eq!(cell.fg, theme().color(Ink::Error));
@@ -296,7 +296,7 @@ async fn busy_jailed_status_keeps_recording_and_compaction_warnings() {
     assert_usage_styles(
         &row,
         right,
-        Some(("ctx 80%", theme().color(Ink::Error), true)),
+        Some(("ctx 85%", theme().color(Ink::Error), true)),
     );
 }
 

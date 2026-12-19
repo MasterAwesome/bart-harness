@@ -1122,7 +1122,7 @@ mod tests {
                 .accounting
                 .context_budget
                 .map(|budget| (budget.window(), budget.compaction_threshold())),
-            Some((100_000, 80_000))
+            Some((100_000, 84_000))
         );
 
         app.prepare_or_commit(Delivery::Send);

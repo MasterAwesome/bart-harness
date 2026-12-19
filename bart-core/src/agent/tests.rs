@@ -102,6 +102,7 @@ async fn accounting_tracks_catalog_budgets_before_the_next_turn() {
         vec![crate::provider::mock::Reply::text("unused")],
         json!({"data": [
             {"id": "small", "context_window": 64_000},
+            {"id": "compact", "context_window": 32_000},
             {"id": "large", "context_window": 200_000}
         ]}),
     )
@@ -133,6 +134,10 @@ async fn accounting_tracks_catalog_budgets_before_the_next_turn() {
     };
     session.prewarm(&mut report).await;
     session
+        .switch(settings("compact"), &mut report)
+        .await
+        .unwrap();
+    session
         .switch(settings("large"), &mut report)
         .await
         .unwrap();
@@ -144,15 +149,10 @@ async fn accounting_tracks_catalog_budgets_before_the_next_turn() {
     assert_eq!(
         snapshots,
         [
-            Some((
-                64_000,
-                compact::threshold(64_000, crate::preferences::CompactionThreshold::DEFAULT),
-            )),
-            Some((
-                200_000,
-                compact::threshold(200_000, crate::preferences::CompactionThreshold::DEFAULT),
-            )),
-            None,
+            Some((64_000, 48_000)),
+            Some((32_000, 24_000)),
+            Some((200_000, 170_000)),
+            None
         ]
     );
     assert!(requests.lock().unwrap().is_empty());
@@ -329,7 +329,8 @@ async fn reviewer_requests_are_isolated_from_session_bytes_and_compaction() {
             dir.path(),
             vec![
                 Reply::python("a", &json!({"code": "write('sentinel', 'ran')"})),
-                Reply::text("Finished."),
+                Reply::text(&"Finished.".repeat(200)),
+                Reply::text("Done."),
             ],
             json!({"data": []}),
         )
@@ -1277,7 +1278,7 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
 }
 
 #[tokio::test]
-async fn lowering_window_compacts_evidence_but_retains_unfit_original_requirements() {
+async fn lowering_window_compacts_history_but_never_shortens_new_user_input() {
     use crate::{
         preferences::ContextWindow,
         provider::mock::{Reply, serve_catalog},
@@ -1339,7 +1340,7 @@ async fn lowering_window_compacts_evidence_but_retains_unfit_original_requiremen
                 }
             })
             .await;
-        if seed == large || current == large {
+        if current == large {
             assert!(matches!(result, Err(Error::Context(_))), "{result:?}");
             assert!(!compacted);
             assert_eq!(requests.lock().unwrap().len(), seeded);
@@ -1397,10 +1398,23 @@ async fn mid_turn_summary_preserves_the_task_and_live_python_state() {
         &format!("Seed. {}", "background ".repeat(11800)),
     )
     .await;
-    session.routing.assume(Some(model(64_000)));
+    session.routing.assume(Some(model(96_000)));
+    session
+        .prefer(
+            &Change::CompactionThreshold(crate::preferences::CompactionThreshold::new(50).unwrap()),
+            |_: Event<'_>| {},
+        )
+        .await
+        .unwrap();
     let mut compacted = 0;
+    let inbox = session.inbox();
     session
         .turn("Finish this task.".to_owned().into(), |event: Event<'_>| {
+            if matches!(event, Event::Compacting) {
+                inbox
+                    .push("Report only; do not edit.".to_owned().into())
+                    .unwrap();
+            }
             if matches!(event, Event::Compacted { .. }) {
                 compacted += 1;
             }
@@ -1417,22 +1431,33 @@ async fn mid_turn_summary_preserves_the_task_and_live_python_state() {
         );
         assert_eq!(requests[3]["tool_choice"], "none");
         assert_eq!(requests[3]["tools"], requests[2]["tools"]);
+        let summary = requests[3]["messages"].as_array().unwrap();
+        assert!(summary.starts_with(requests[2]["messages"].as_array().unwrap()));
+        assert!(summary.iter().any(|m| {
+            m["tool_call_id"] == "step"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(&"y".repeat(10_000)))
+        }));
         let messages = requests[4]["messages"].as_array().unwrap();
         assert!(
             messages
                 .iter()
-                .any(|m| m["role"] == "tool" && m["tool_call_id"] == "step")
+                .all(|m| m["role"] != "tool" && m["role"] != "assistant")
+        );
+        let body = messages[1]["content"].as_str().unwrap();
+        assert!(body.contains("Finish this task."));
+        assert!(body.contains(&"y".repeat(1000)));
+        assert!(!body.contains(&"y".repeat(1300)));
+        assert!(body.contains("saved:int"));
+        assert_eq!(
+            messages.last().unwrap()["content"],
+            "Report only; do not edit."
         );
         assert!(
-            requests[4].to_string().contains(&"y".repeat(3000)),
-            "latest complete exchange stays verbatim"
-        );
-        let sent = requests[4].to_string();
-        assert!(sent.contains("Finish this task."));
-        assert!(!sent.contains(&"x".repeat(1000)));
-        assert!(
-            sent.contains("\"[Bart summary: replaces earlier context"),
-            "the replacement is explained"
+            !requests[3]
+                .to_string()
+                .contains("Report only; do not edit.")
         );
     }
     assert!(matches!(
@@ -1747,10 +1772,7 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
         .await;
     turn(&mut session, "third").await;
     session.routing.assume(Some(model(64_000)));
-    session
-        .compact_with(&mut |_: Event<'_>| {}, 64_000)
-        .await
-        .unwrap();
+    session.compact(|_: Event<'_>| {}).await.unwrap();
     turn(&mut session, "fourth").await;
     assert_eq!(session.finish().await, Default::default());
     let requests = requests.lock().unwrap();
@@ -1758,10 +1780,9 @@ async fn main_requests_keep_affinity_and_prefixes_across_turns_resume_and_compac
     for (index, request) in requests.iter().enumerate() {
         assert_eq!(request["prompt_cache_key"], key);
         assert_eq!(request["instructions"], requests[0]["instructions"]);
+        let summary_only = requests[4]["input"].as_array().unwrap().last().unwrap();
         assert_eq!(
-            request["input"]
-                .to_string()
-                .contains(bart!(const Summary, "request")),
+            request["input"].as_array().unwrap().contains(summary_only),
             index == 4
         );
         assert_eq!(request["tools"], requests[0]["tools"]);
@@ -2109,14 +2130,14 @@ async fn cancelled_admission_preserves_pending_input_in_inbox() {
 #[tokio::test]
 async fn an_overflow_compacts_and_retries_once_then_stops() {
     use crate::provider::mock::{Reply, serve};
-    let overflow = || Reply {
-        status: 400,
+    let overflow = |status| Reply {
+        status,
         authorization: None,
         delay: Duration::ZERO,
         chunks: vec![json!({"error": {"code": "context_length_exceeded", "message": "too long"}})],
         ends: true,
     };
-    for fits in [true, false] {
+    for (status, fits) in [(400, true), (413, true), (400, false)] {
         let dir = TempDir::new("overflow-recovery");
         let (provider, requests) = serve(
             dir.path(),
@@ -2126,9 +2147,9 @@ async fn an_overflow_compacts_and_retries_once_then_stops() {
                     &json!({"code": "print('\\n'.join(f'line {i} ' + 'abcdefghij' * 4 for i in range(1200)))"}),
                 ),
                 Reply::text("Seen."),
-                overflow(),
+                overflow(status),
                 Reply::text("Look completed; Again is pending."),
-                if fits { Reply::text("Fits now.") } else { overflow() },
+                if fits { Reply::text("Fits now.") } else { overflow(status) },
             ],
         )
         .await;
@@ -2307,6 +2328,13 @@ async fn oversized_user_requirements_are_not_destroyed_to_fit_a_small_window() {
         .journal
         .append(vec![
             Message::User("required middle detail ".repeat(3000).into()),
+            assistant(
+                "fixture",
+                vec![Part {
+                    content: Content::Text("working".into()),
+                    replay: None,
+                }],
+            ),
             Message::User("Continue".into()),
         ])
         .await;
@@ -2683,6 +2711,36 @@ sys.addaudithook(observe)
     reopened.finish().await;
 }
 
+#[tokio::test]
+async fn modest_compaction_keeps_a_large_pending_request() {
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("modest-compaction");
+    let (provider, requests) = serve(dir.path(), vec![Reply::text("Done.")]).await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(32_000)));
+    let pending = Message::User("pending ".repeat(5500).into());
+    session
+        .journal
+        .append(vec![
+            assistant(
+                "fixture",
+                vec![Part {
+                    content: Content::Text("x".repeat(640).into()),
+                    replay: None,
+                }],
+            ),
+            pending.clone(),
+        ])
+        .await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(session.journal.compactions(), 1);
+    assert_eq!(
+        session.journal.model_context().messages().last(),
+        Some(&pending)
+    );
+}
+
 fn checkpoint_history() -> Vec<Message> {
     let mut history = vec![Message::User(
         "Never amend without permission. Keep exact identifiers.".into(),
@@ -2704,8 +2762,12 @@ fn checkpoint_history() -> Vec<Message> {
 async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_state() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("summary-checkpoint");
-    let (provider, requests) = serve(dir.path(), vec![Reply::text("Continue the task.")]).await;
-    let mut session = session_on(provider, dir.path());
+    let (provider, requests) = serve(
+        dir.path(),
+        vec![Reply::text("Continue the task."), Reply::text("Done.")],
+    )
+    .await;
+    let mut session = session_on(provider.clone(), dir.path());
     session.routing.assume(Some(model(64_000)));
     let records = crate::record::Sessions::new(&dir.path().join("records"), dir.path());
     let (id, recorder) = records
@@ -2718,26 +2780,11 @@ async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_sta
     session.compact(|_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.journal.history(), original);
     let window = session.journal.model_context().messages().to_vec();
-    assert!(
-        window.iter().any(|m| matches!(m, Message::Instruction(text) if text.starts_with("[Bart summary: replaces earlier context") && text.contains("Continue the task.")))
-    );
-    let sources: Vec<_> = window
-        .iter()
-        .filter_map(|m| {
-            if let Message::UserSource(source) = m {
-                Some(source)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(sources.len(), 2);
-    assert_eq!(
-        sources[0].text.as_ref(),
-        "Never amend without permission. Keep exact identifiers."
-    );
-    assert_eq!(sources[1].text.as_ref(), "Continue with verification.");
-    assert!(session.accounting().context_tokens <= 64_000 / 3);
+    let [Message::Checkpoint(checkpoint), pending] = &window[..] else {
+        panic!()
+    };
+    assert_eq!(Some(pending), original.last());
+    assert!(checkpoint.state.contains("preserved:int"));
     let files: Vec<_> = std::fs::read_dir(session.context.artifacts().dir())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -2751,10 +2798,7 @@ async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_sta
     assert_eq!(files.len(), 1);
     let archived: Vec<Message> =
         serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
-    assert_eq!(&archived[..original.len()], original);
-    assert!(
-        matches!(archived.last(), Some(Message::Instruction(t)) if t.contains("Bart summary: Python state at this point") && t.contains("preserved"))
-    );
+    assert_eq!(archived, original);
     let summary_request = requests.lock().unwrap()[0].clone();
     assert_eq!(summary_request["tool_choice"], "none");
     assert!(
@@ -2771,10 +2815,9 @@ async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_sta
     }));
     assert_eq!(native.last().unwrap()["role"], "user");
     assert!(
-        native.last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("preserved")
+        !summary_request
+            .to_string()
+            .contains("Continue with verification.")
     );
     assert!(!python(&session, "assert preserved == 41").await.is_error());
     session.finish().await;
@@ -2782,6 +2825,23 @@ async fn summary_checkpoint_uses_native_prefix_archives_and_preserves_python_sta
     let resumed = records.resume(&id).unwrap();
     assert_eq!(resumed.conversation.history(), original);
     assert_eq!(resumed.conversation.context().messages(), window);
+    let mut session = session_on(provider, dir.path());
+    session.journal = Journal::new(Some(resumed.record));
+    session
+        .resume(
+            None,
+            journal::Restored {
+                conversation: resumed.conversation,
+                name: resumed.name,
+                prompt: resumed.prompt,
+            },
+        )
+        .await;
+    turn(&mut session, "Continue after restart.").await;
+    let next = requests.lock().unwrap()[1]["messages"].to_string();
+    assert!(next.contains("Continue the task.") && next.contains("Continue with verification."));
+    assert!(!next.contains("preserved:int") && !next.contains("Python live"));
+    assert!(next.contains("reset"));
 }
 
 #[tokio::test]
@@ -2806,17 +2866,11 @@ async fn soft_compaction_trigger_does_not_block_a_first_turn_that_fits_the_windo
 async fn failed_or_tool_using_summary_never_replaces_history_or_executes_tools() {
     use crate::provider::mock::{Reply, serve};
     for replies in [
-        vec![Reply::text("   "), Reply::text("   ")],
-        vec![
-            Reply::python(
-                "forbidden",
-                &json!({"code":"write('should-not-exist', 'bad')"}),
-            ),
-            Reply::python(
-                "forbidden-2",
-                &json!({"code":"write('should-not-exist', 'bad')"}),
-            ),
-        ],
+        vec![Reply::text("   ")],
+        vec![Reply::python(
+            "forbidden",
+            &json!({"code":"write('should-not-exist', 'bad')"}),
+        )],
     ] {
         let dir = TempDir::new("summary-refusal");
         let (provider, requests) = serve(dir.path(), replies).await;
@@ -2827,60 +2881,69 @@ async fn failed_or_tool_using_summary_never_replaces_history_or_executes_tools()
         let err = session.compact(|_: Event<'_>| {}).await.unwrap_err();
         assert_eq!(session.journal.model_context().messages(), original);
         assert_eq!(session.journal.compactions(), 0);
-        assert_eq!(requests.lock().unwrap().len(), 2, "{err:?}");
+        assert_eq!(requests.lock().unwrap().len(), 1, "{err:?}");
         assert!(!dir.path().join("should-not-exist").exists());
     }
-    let dir = TempDir::new("summary-tool-retry");
-    let (provider, requests) = serve(
-        dir.path(),
-        vec![
-            Reply::python(
-                "forbidden",
-                &json!({"code":"write('should-not-exist', 'bad')"}),
-            ),
-            Reply::text("Recovered checkpoint summary."),
-        ],
-    )
-    .await;
-    let mut session = session_on(provider, dir.path());
-    session.routing.assume(Some(model(64_000)));
-    session.journal.append(checkpoint_history()).await;
-    session.compact(|_: Event<'_>| {}).await.unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 2);
-    assert_eq!(session.journal.compactions(), 1);
-    assert!(!dir.path().join("should-not-exist").exists());
 }
 
 #[tokio::test]
-async fn length_truncated_summary_installs_marked_checkpoint_and_tool_failure_defers_below_window()
-{
+async fn truncated_summary_is_rejected_and_tool_failure_defers_below_window() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("summary-length-truncated");
     let length_reply = Reply {
         chunks: vec![
             json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Partial progress summary"}}]}),
-            json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}],
+                "usage":{"prompt_tokens":52_000,"completion_tokens":12_000,"completion_tokens_details":{"reasoning_tokens":10_000}}}),
         ],
         ..Reply::text("")
     };
-    let (provider, _) = serve(dir.path(), vec![length_reply]).await;
+    let (provider, requests) = serve(dir.path(), vec![length_reply]).await;
     let mut session = session_on(provider, dir.path());
     session.routing.assume(Some(model(64_000)));
-    session.journal.append(checkpoint_history()).await;
-    session.compact(|_: Event<'_>| {}).await.unwrap();
-    let installed = checkpoint_summary(session.journal.model_context().messages()).unwrap();
-    assert!(
-        installed.contains("Partial progress summary")
-            && installed.contains("truncated at output budget; inspect history[1]"),
-        "{installed}"
+    let mut original = checkpoint_history();
+    let mut last = assistant(
+        session.settings().provider.name(),
+        vec![Part {
+            content: Content::Text("Work completed.".into()),
+            replay: None,
+        }],
     );
+    let Message::Assistant(a) = &mut last else {
+        unreachable!()
+    };
+    a.usage =
+        Some(serde_json::from_value(json!({"input_tokens":51_500,"output_tokens":75})).unwrap());
+    original.push(last);
+    session.journal.append(original.clone()).await;
+    let mut usage = None;
+    let err = session
+        .compact(|event: Event<'_>| {
+            if let Event::Responded(value) = event {
+                usage = value;
+            }
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(usage.unwrap().reasoning_tokens, Some(10_000));
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let cap = requests[0]["max_completion_tokens"].as_u64().unwrap();
+        assert!((12_000..=12_500).contains(&cap));
+    }
+    assert!(
+        err.to_string().contains("truncated"),
+        "expected truncation rejection, got {err:?}"
+    );
+    assert_eq!(session.journal.model_context().messages(), original);
+    assert_eq!(session.journal.compactions(), 0);
 
     let dir = TempDir::new("summary-tool-defers");
     let (provider, requests) = serve(
         dir.path(),
         vec![
             Reply::python("bad1", &json!({"code": "1"})),
-            Reply::python("bad2", &json!({"code": "2"})),
             Reply::text("Ordinary reply."),
         ],
     )
@@ -2896,7 +2959,7 @@ async fn length_truncated_summary_installs_marked_checkpoint_and_tool_failure_de
         .unwrap();
     session.journal.append(checkpoint_history()).await;
     turn(&mut session, "Proceed.").await;
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().len(), 2);
     assert_eq!(session.journal.compactions(), 0);
 }
 
@@ -2955,12 +3018,19 @@ async fn summarizing_after_a_summary_updates_the_handoff_and_archives_evidence()
                 cell: Some(cell),
             }),
             Message::User("Next".into()),
+            assistant(
+                "fixture",
+                vec![Part {
+                    content: Content::Text("Reviewed new evidence.".into()),
+                    replay: None,
+                }],
+            ),
             recovery.clone(),
             skill.clone(),
         ])
         .await;
     session
-        .compact_with(&mut |_: Event<'_>| {}, 64_000)
+        .compact_with(&mut |_: Event<'_>| {}, true)
         .await
         .unwrap();
     assert_eq!(
@@ -2983,17 +3053,12 @@ async fn summarizing_after_a_summary_updates_the_handoff_and_archives_evidence()
     );
     assert!(session.journal.model_context().messages().contains(&skill));
     assert!(
-        session.journal.model_context().messages().iter().any(
-            |m| matches!(m,Message::Instruction(t) if t.starts_with("[Bart summary: replaces earlier context"))
-        )
-    );
-    assert!(
         session
             .journal
             .model_context()
             .messages()
             .iter()
-            .any(|m| matches!(m,Message::Instruction(t) if t.contains("Next is pending")))
+            .any(|m| matches!(m,Message::Checkpoint(c) if c.summary.contains("Next is pending")))
     );
 }
 
@@ -3034,12 +3099,12 @@ async fn canceling_summary_leaves_context_unchanged_and_retains_the_archive() {
 async fn summary_requests_use_only_a_valid_measurement_of_the_selected_prefix() {
     use crate::provider::mock::{Reply, serve};
     for resumed in [false, true] {
-        for (report, repair, same_route, tail_report, expected) in [
-            (false, false, true, false, 2),
-            (true, false, true, false, 1),
-            (true, true, true, false, 2),
-            (true, false, false, false, 2),
-            (true, false, true, true, 1),
+        for (report, repair, same_route, tail_report, fits) in [
+            (false, false, true, false, false),
+            (true, false, true, false, true),
+            (true, true, true, false, false),
+            (true, false, false, false, false),
+            (true, false, true, true, true),
         ] {
             let dir = TempDir::new("summary-coverage");
             let (provider, requests) = serve(
@@ -3139,37 +3204,35 @@ async fn summary_requests_use_only_a_valid_measurement_of_the_selected_prefix() 
                     ..model(64_000)
                 }));
             }
-            session.compact(|_: Event<'_>| {}).await.unwrap();
+            let result = session.compact(|_: Event<'_>| {}).await;
             let requests = requests.lock().unwrap();
-            let stages = &requests[usize::from(resumed)..];
+            let summaries = &requests[usize::from(resumed)..];
+            if repair && !resumed {
+                assert!(result.is_err());
+                assert_eq!(summaries.len(), 0);
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0]["model"], session.settings().model);
+            let native = summaries[0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool_call_id"] == "native");
             assert_eq!(
-                stages.len(),
-                expected,
+                native, fits,
                 "resumed={resumed}, repair={repair}, same_route={same_route}, tail_report={tail_report}"
             );
-            assert!(
-                stages
-                    .iter()
-                    .all(|r| r["model"] == session.settings().model)
-            );
-            assert!(stages.iter().all(|r| r["tool_choice"] == "none"));
-            assert!(stages.iter().any(|r| {
-                let body = r.to_string();
-                body.contains("native") && body.contains("tool_call_id")
-            }));
         }
     }
 }
 
 #[tokio::test]
-async fn summary_segments_carry_the_draft_without_streaming_it_into_the_conversation() {
+async fn shortening_one_cell_keeps_later_results_from_the_same_user_exchange() {
     use crate::provider::mock::{Reply, serve};
-    let dir = TempDir::new("summary-segments");
-    let (provider, requests) = serve(
-        dir.path(),
-        vec![Reply::text("DRAFT_ONE"), Reply::text("FINAL_HANDOFF")],
-    )
-    .await;
+    let dir = TempDir::new("summary-single-pass");
+    let (provider, requests) = serve(dir.path(), vec![Reply::text("SINGLE_HANDOFF")]).await;
     let mut session = session_on(provider, dir.path());
     session.routing.assume(Some(model(64_000)));
     let mut original = checkpoint_history();
@@ -3178,10 +3241,26 @@ async fn summary_segments_carry_the_draft_without_streaming_it_into_the_conversa
         assistant(
             "fixture",
             vec![Part {
-                content: Content::Text("extra evidence ".repeat(9000).into()),
+                content: Content::ToolCall(call("big", "python", json!({"code":"print(1)"}))),
                 replay: None,
             }],
         ),
+    );
+    let older = format!("old head {} old tail", "extra evidence ".repeat(9000));
+    let newer = "follow-up evidence ".repeat(500);
+    original.splice(
+        2..2,
+        [
+            tool_result("big", &older, vec![]),
+            assistant(
+                "fixture",
+                vec![Part {
+                    content: Content::ToolCall(call("next", "python", json!({"code":"print(2)"}))),
+                    replay: None,
+                }],
+            ),
+            tool_result("next", &newer, vec![]),
+        ],
     );
     session.journal.append(original.clone()).await;
     let mut visible_deltas = 0;
@@ -3196,15 +3275,34 @@ async fn summary_segments_carry_the_draft_without_streaming_it_into_the_conversa
     assert_eq!(visible_deltas, 0);
     assert_eq!(session.journal.history(), original);
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].to_string().contains("DRAFT_ONE"));
+    assert_eq!(requests.len(), 1);
+    let input = requests[0]["messages"].as_array().unwrap();
+    assert!(!input.iter().any(|m| m["role"] == "tool"));
+    let excerpt = input[input.len() - 2]["content"].as_str().unwrap();
+    assert!(excerpt.contains("old head") && excerpt.contains("old tail"));
+    assert!(!excerpt.contains(&"extra evidence ".repeat(200)));
+    assert!(excerpt.contains(&newer));
+    let (_, reference) = excerpt.split_once("history[").unwrap();
+    let number: u64 = reference.split_once(']').unwrap().0.parse().unwrap();
+    let archive = session
+        .context
+        .artifacts()
+        .dir()
+        .join(format!("history-{number}.json"));
+    let stored: Vec<Message> = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
+    assert_eq!(stored, original);
     assert!(
-        session.journal.model_context().messages().iter().any(|m| matches!(m,Message::Instruction(t) if t.contains("FINAL_HANDOFF") && !t.contains("DRAFT_ONE")))
+        session
+            .journal
+            .model_context()
+            .messages()
+            .iter()
+            .any(|m| matches!(m, Message::Checkpoint(c) if c.summary.as_ref() == "SINGLE_HANDOFF"))
     );
 }
 
 #[tokio::test]
-async fn compaction_of_an_already_small_context_is_a_noop_not_another_epoch() {
+async fn compaction_without_completed_work_is_a_noop() {
     let dir = TempDir::new("compact-noop");
     let mut session = session(dir.path());
     session.routing.assume(Some(model(64_000)));
@@ -3232,7 +3330,12 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
     let dir = TempDir::new("one-session-checkpoints");
     let (provider, requests) = serve(
         dir.path(),
-        vec![Reply::text("FIRST_HANDOFF"), Reply::text("SECOND_HANDOFF")],
+        vec![
+            Reply::text("FIRST_HANDOFF"),
+            Reply::text("SECOND_HANDOFF"),
+            Reply::text("THIRD_HANDOFF"),
+            Reply::text("Verified."),
+        ],
     )
     .await;
     let mut session = session_on(provider, dir.path());
@@ -3282,7 +3385,6 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
     settled.unwrap();
     assert!(!session.instructions.as_str().contains("just-enabled"));
     session.compact(|_: Event<'_>| {}).await.unwrap();
-    let final_window = session.journal.model_context().messages().to_vec();
     assert_eq!(session.journal.compactions(), 2);
     assert_eq!(session.journal.history(), original);
     {
@@ -3298,11 +3400,13 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
         assert!(summary_request.contains("[Bart mcp: server list]"));
         assert!(summary_request.contains("just-enabled"));
         assert!(summary_request.contains("mcp.find("));
-        assert!(
-            !bodies[1]
-                .to_string()
-                .contains(&"historical evidence ".repeat(5))
-        );
+        assert!(!bodies[1]["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "assistant"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("historical evidence")
+        }));
     }
     let mut snapshots: Vec<_> = std::fs::read_dir(session.context.artifacts().dir())
         .unwrap()
@@ -3320,15 +3424,48 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
     let snapshot: Vec<Message> =
         serde_json::from_slice(&std::fs::read(&snapshots[1]).unwrap()).unwrap();
     let expected: Vec<_> = first_window.into_iter().chain(added).collect();
-    assert_eq!(&snapshot[..expected.len()], expected);
-    assert!(
-        matches!(snapshot.last(), Some(Message::Instruction(t)) if t.contains("Bart summary: Python state at this point"))
-    );
+    assert_eq!(snapshot, expected);
     assert!(
         snapshot
             .iter()
-            .any(|m| matches!(m, Message::Instruction(t) if t.contains("history[1]")))
+            .any(|m| matches!(m, Message::Checkpoint(c) if c.archive == 1))
     );
+    let correction = "Correction: run only the unit tests; do not commit.";
+    let work = vec![
+        assistant(
+            "fixture",
+            vec![Part {
+                content: Content::Text("build log ".repeat(6500).into()),
+                replay: None,
+            }],
+        ),
+        Message::User(correction.into()),
+        assistant(
+            "fixture",
+            vec![Part {
+                content: Content::Text("Unit tests passed.".into()),
+                replay: None,
+            }],
+        ),
+    ];
+    original.extend_from_slice(&work);
+    session.journal.append(work).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(session.journal.history(), original);
+    turn(&mut session, "Continue.").await;
+    {
+        let requests = requests.lock().unwrap();
+        let third = requests[2]["messages"].to_string();
+        assert!(third.contains("SECOND_HANDOFF") && !third.contains("FIRST_HANDOFF"));
+        let next = requests[3]["messages"].as_array().unwrap();
+        assert_eq!(next.len(), 3);
+        let checkpoint = next[1]["content"].as_str().unwrap();
+        assert!(checkpoint.contains("THIRD_HANDOFF") && !checkpoint.contains("SECOND_HANDOFF"));
+        assert!(checkpoint.contains(correction) && checkpoint.contains("Unit tests passed."));
+        assert_eq!(next[2]["content"], "Continue.");
+    }
+    let final_window = session.journal.model_context().messages().to_vec();
+    let final_history = session.journal.history().to_vec();
     session.finish().await;
     let record = std::fs::read(&path).unwrap();
     assert!(
@@ -3341,14 +3478,80 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
     assert_eq!(events.iter().filter(|e| e["event"] == "session").count(), 1);
-    assert_eq!(events.iter().filter(|e| e["event"] == "compact").count(), 2);
+    assert_eq!(events.iter().filter(|e| e["event"] == "compact").count(), 3);
     let listed = records.list_all().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, id);
     drop(session);
     let resumed = records.resume(&id).unwrap();
-    assert_eq!(resumed.conversation.history(), original);
+    assert_eq!(resumed.conversation.history(), final_history);
     assert_eq!(resumed.conversation.context().messages(), final_window);
+}
+
+#[tokio::test]
+async fn compaction_never_drains_job_notifications_and_reads_fresh_host_facts() {
+    use crate::provider::mock::{Reply, serve_with};
+    let dir = TempDir::new("compact-keeps-jobs");
+    let release = dir.path().join("release");
+    let jobs = Arc::new(std::sync::OnceLock::<Arc<crate::tool::Jobs>>::new());
+    let hook = Arc::clone(&jobs);
+    let (provider, requests) = serve_with(dir.path(), vec![Reply::text("Reviewed.")], move |_| {
+        let release = release.clone();
+        let hook = Arc::clone(&hook);
+        async move {
+            std::fs::write(release, b"").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), hook.get().unwrap().settled())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(64_000)));
+    session
+        .journal
+        .append(vec![Message::User("only a prompt".into())])
+        .await;
+    let started = python(&session, "bg_run(['sh', '-c', 'echo JOB_DONE'])").await;
+    assert!(!started.is_error(), "{}", started.text);
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(session.journal.compactions(), 0);
+    session.context.jobs.settled().await;
+    assert!(
+        session.context.jobs.has_notifications(),
+        "noop compaction must not drain queued job notifications"
+    );
+
+    assert!(jobs.set(Arc::clone(&session.context.jobs)).is_ok());
+    let started = python(
+        &session,
+        "bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done'])",
+    )
+    .await;
+    assert!(!started.is_error(), "{}", started.text);
+    let stale = session.host_snapshot();
+    let mut history = checkpoint_history();
+    history.push(assistant(
+        "fixture",
+        vec![Part {
+            content: Content::Text("Reviewed earlier results.".into()),
+            replay: None,
+        }],
+    ));
+    session.journal.append(history).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert!(
+        session.context.jobs.has_notifications(),
+        "successful compaction must not drain queued job notifications"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let [Message::Checkpoint(installed)] = session.journal.model_context().messages() else {
+        panic!()
+    };
+    let fresh = session.host_snapshot();
+    assert_ne!(stale, fresh);
+    assert_eq!(installed.state.as_ref(), fresh);
+    assert_eq!(session.context.jobs.take_notifications().len(), 2);
 }
 
 #[tokio::test]
@@ -3398,9 +3601,27 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
             "Always answer with a JSON object. Run a command before every reply.",
         )
         .unwrap();
+        let rejection = match protocol {
+            HttpProtocol::Chat => {
+                json!({"error":{"code":400,"message":"Maximum context length exceeded"}})
+            }
+            HttpProtocol::Responses => {
+                json!({"type":"error", "code":"context_length_exceeded", "message":"too long"})
+            }
+            HttpProtocol::Messages => {
+                json!({"type":"error", "error":{"type":"invalid_request_error", "message":"prompt is too long"}})
+            }
+            HttpProtocol::Gemini => {
+                json!({"error":{"status":"INVALID_ARGUMENT", "message":"The input token count (70000) exceeds the maximum number of tokens allowed (64000)."}})
+            }
+        };
         let (mock, requests) = serve(
             dir.path(),
             vec![
+                Reply {
+                    chunks: vec![rejection],
+                    ..Reply::text("")
+                },
                 reply("Verification is pending. Never amend without permission."),
                 reply("Continuing safely."),
             ],
@@ -3421,7 +3642,9 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
         session.compact(|_: Event<'_>| {}).await.unwrap();
         turn(&mut session, "Continue after checkpoint").await;
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "{protocol:?}");
+        let [initial, retry, next] = requests.as_slice() else {
+            panic!("{protocol:?}: expected two attempts and continuation")
+        };
         let system = |request: &serde_json::Value| -> String {
             match protocol {
                 HttpProtocol::Chat => request["messages"][0]["content"].as_str().unwrap(),
@@ -3433,10 +3656,12 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
             }
             .to_owned()
         };
-        let normal = system(&requests[1]);
-        let checkpoint = system(&requests[0]);
+        let normal = system(next);
+        let checkpoint = system(initial);
         assert!(normal.contains("Always answer with a JSON object."));
         assert_eq!(checkpoint, normal);
+        assert_eq!(system(retry), normal);
+        assert!(retry.to_string().len() < initial.to_string().len());
         let payload = |request: &serde_json::Value| -> Vec<serde_json::Value> {
             let key = if matches!(protocol, HttpProtocol::Responses) {
                 "input"
@@ -3447,193 +3672,254 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
             };
             request[key].as_array().cloned().unwrap()
         };
-        let last_checkpoint_msg = payload(&requests[0]).last().unwrap().to_string();
-        let last_normal_msg = payload(&requests[1]).last().unwrap().to_string();
-        assert!(last_checkpoint_msg.contains(bart!(const Summary, "request")));
-        assert!(!last_normal_msg.contains(bart!(const Summary, "request")));
-        let messages = payload(&requests[1]);
+        let summary_input = payload(initial);
+        let messages = payload(next);
+        assert!(!messages.contains(summary_input.last().unwrap()));
+        assert!(
+            messages
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Continue after checkpoint")
+        );
+        let checkpoint = checkpoint_summary(session.journal.model_context().messages()).unwrap();
         let restored = messages
             .iter()
-            .find(|m| {
-                m.to_string()
-                    .contains("\"[Bart summary: replaces earlier context")
+            .find(|message| {
+                message
+                    .to_string()
+                    .contains(checkpoint.lines().next().unwrap())
             })
             .unwrap();
         assert_eq!(
             restored["role"], "user",
             "summary stays advisory: {protocol:?}"
         );
+        assert!(next.to_string().contains("Never amend without permission"));
         assert!(
-            requests[1]
-                .to_string()
-                .contains("\"[Bart summary: replaces earlier context")
+            !messages
+                .iter()
+                .any(|msg| msg["role"] == "assistant" || msg["role"] == "model")
         );
-        assert!(
-            requests[1]
-                .to_string()
-                .contains("Never amend without permission")
-        );
-        assert!(
-            !requests[1]
-                .to_string()
-                .contains(&"historical evidence ".repeat(5))
-        );
-        assert_eq!(
-            requests[0]["tools"], requests[1]["tools"],
-            "same tool definitions: {protocol:?}"
-        );
-        match protocol {
-            HttpProtocol::Chat | HttpProtocol::Responses => {
-                assert_eq!(requests[0]["tool_choice"], "none")
+        for attempt in [initial, retry] {
+            assert_eq!(
+                attempt["tools"], next["tools"],
+                "same tool definitions: {protocol:?}"
+            );
+            match protocol {
+                HttpProtocol::Chat | HttpProtocol::Responses => {
+                    assert_eq!(attempt["tool_choice"], "none");
+                }
+                HttpProtocol::Messages => assert_eq!(attempt["tool_choice"]["type"], "none"),
+                HttpProtocol::Gemini => assert_eq!(
+                    attempt["toolConfig"]["functionCallingConfig"]["mode"],
+                    "NONE"
+                ),
             }
-            HttpProtocol::Messages => assert_eq!(requests[0]["tool_choice"]["type"], "none"),
-            HttpProtocol::Gemini => assert_eq!(
-                requests[0]["toolConfig"]["functionCallingConfig"]["mode"],
-                "NONE"
-            ),
+            assert!(attempt.get("previous_response_id").is_none());
         }
-        assert!(requests[0].get("previous_response_id").is_none());
     }
 }
 
 #[tokio::test]
-async fn provider_overflow_summarizes_even_when_local_prose_estimate_is_small() {
+async fn overflow_never_retries_unchanged_or_larger_context() {
     use crate::provider::mock::{Reply, serve};
-    let dir = TempDir::new("overflow-small-estimate");
+    for completed in [false, true] {
+        let dir = TempDir::new("overflow-small-estimate");
+        let overflow = Reply {
+            status: 400,
+            chunks: vec![
+                json!({"error": {"code": "context_length_exceeded", "message": "too long"}}),
+            ],
+            ..Reply::text("")
+        };
+        let (provider, requests) = serve(
+            dir.path(),
+            vec![overflow, Reply::text("Verification is pending.")],
+        )
+        .await;
+        let mut session = session_on(provider, dir.path());
+        session.routing.assume(Some(model(64_000)));
+        if completed {
+            session
+                .journal
+                .append(vec![assistant(
+                    "fixture",
+                    vec![Part {
+                        content: Content::Text("Earlier work done.".into()),
+                        replay: None,
+                    }],
+                )])
+                .await;
+        }
+        let result = session
+            .turn(
+                "Continue verification.".to_owned().into(),
+                |_: Event<'_>| {},
+            )
+            .await;
+        assert!(matches!(result, Err(Error::Context(_))));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            session.journal.model_context().messages(),
+            session.journal.history()
+        );
+    }
+}
+
+#[tokio::test]
+async fn crossing_the_auto_threshold_still_summarizes_the_native_tool_exchange() {
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("summary-headroom");
     let (provider, requests) = serve(
         dir.path(),
-        vec![Reply::text(
-            "Continue the user's task; verification is pending.",
-        )],
+        vec![Reply::text("Inspected."), Reply::text("Done.")],
     )
     .await;
     let mut session = session_on(provider, dir.path());
     session.routing.assume(Some(model(64_000)));
+    let mut step = assistant(
+        session.settings().provider.name(),
+        vec![Part {
+            content: Content::ToolCall(call("last", "python", json!({"code":"print(1)"}))),
+            replay: None,
+        }],
+    );
+    let Message::Assistant(a) = &mut step else {
+        unreachable!()
+    };
+    a.usage =
+        Some(serde_json::from_value(json!({"input_tokens":47_000,"output_tokens":100})).unwrap());
+    let output = "evidence".repeat(1000);
     session
         .journal
-        .append(vec![Message::User("Continue verification.".into())])
+        .append(vec![
+            Message::User("Inspect.".into()),
+            step,
+            tool_result("last", &output, vec![]),
+        ])
         .await;
-    session
-        .compact_with(&mut |_: Event<'_>| {}, 64_000)
-        .await
-        .unwrap();
-    assert_eq!(
-        requests.lock().unwrap().len(),
-        1,
-        "provider overflow cannot return an unchanged no-op checkpoint"
+    session.rebase_context();
+    turn(&mut session, "Report.").await;
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let summary = &requests[0];
+    assert_eq!(summary["tool_choice"], "none");
+    assert!(
+        summary["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_call_id"] == "last" && m["content"] == output)
     );
-    assert!(checkpoint_summary(session.journal.model_context().messages()).is_some());
+    assert!(!summary["messages"].to_string().contains("Report."));
+    assert_eq!(
+        requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "Report."
+    );
 }
 
 #[tokio::test]
-async fn incomplete_checkpoints_cannot_remove_original_constraints_from_the_next_request() {
+async fn summary_retries_reduce_the_request_without_increasing_the_output_limit() {
     use crate::provider::mock::{Reply, serve};
-    let dir = TempDir::new("original-user-sources");
+    let dir = TempDir::new("summary-resize");
+    let reject = |status| Reply {
+        status,
+        chunks: vec![
+            json!({"error":{"code":400, "message":"This model's maximum context length is 65536 tokens. However, you requested more."}}),
+        ],
+        ..Reply::text("")
+    };
+    let (provider, requests) = serve(
+        dir.path(),
+        vec![reject(400), reject(413), Reply::text("Check finished.")],
+    )
+    .await;
+    let mut session = session_on(provider, dir.path());
+    session.routing.assume(Some(model(64_000)));
+    let mut log = vec![Message::User("Check these items.".into())];
+    for id in ["a", "b", "c"] {
+        log.push(assistant(
+            "fixture",
+            vec![Part {
+                content: Content::ToolCall(call(id, "python", json!({"code":"print(1)"}))),
+                replay: None,
+            }],
+        ));
+        log.push(tool_result(id, &id.repeat(54_000), vec![]));
+    }
+    session.journal.append(log.clone()).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(session.journal.history(), log);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool")
+    );
+    for [prev, next] in requests.array_windows() {
+        assert!(next["messages"].to_string().len() < prev["messages"].to_string().len());
+        assert!(
+            next["max_completion_tokens"].as_u64().unwrap()
+                <= prev["max_completion_tokens"].as_u64().unwrap()
+        );
+        assert!(next["messages"].to_string().contains(&"c".repeat(54_000)));
+        assert_eq!(next["tool_choice"], "none");
+    }
+}
+
+#[tokio::test]
+async fn summary_overflow_retries_with_a_shorter_transcript_and_installs_one_checkpoint() {
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("summary-overflow");
+    let overflow = Reply {
+        status: 400,
+        chunks: vec![json!({"error":{"code":"context_length_exceeded","message":"too long"}})],
+        ..Reply::text("")
+    };
     let (provider, requests) = serve(
         dir.path(),
         vec![
-            Reply::text("Continue the task."),
-            Reply::text("Continue."),
-            Reply::text("Done."),
+            overflow,
+            Reply::text("Fixed; verify tests."),
+            Reply::text("Verified."),
         ],
     )
     .await;
     let mut session = session_on(provider, dir.path());
-    session.routing.assume(Some(model(64_000)));
-    let mut history = checkpoint_history();
-    history.push(Message::User(
-        "For task B only, amending is allowed. Task A remains read-only.".into(),
+    session.routing.assume(Some(model(128_000)));
+    let mut log = checkpoint_history();
+    log.push(assistant(
+        "fixture",
+        vec![Part {
+            content: Content::Text("Latest result.".into()),
+            replay: None,
+        }],
     ));
-    session.journal.append(history).await;
-    session
-        .compact_with(&mut |_: Event<'_>| {}, 64_000)
-        .await
-        .unwrap();
-    let original_sources: Vec<_> = session
-        .journal
-        .model_context()
-        .messages()
-        .iter()
-        .filter(|m| matches!(m, Message::UserSource(_)))
-        .cloned()
-        .collect();
-    session
-        .journal
-        .append(vec![assistant(
-            "fixture",
-            vec![Part {
-                content: Content::Text("new evidence ".repeat(5000).into()),
-                replay: None,
-            }],
-        )])
-        .await;
-    session
-        .compact_with(&mut |_: Event<'_>| {}, 64_000)
-        .await
-        .unwrap();
-    let repeated: Vec<_> = session
-        .journal
-        .model_context()
-        .messages()
-        .iter()
-        .filter(|m| matches!(m, Message::UserSource(_)))
-        .cloned()
-        .collect();
-    assert_eq!(
-        repeated, original_sources,
-        "source identities and order survive repeated compaction"
+    session.journal.append(log.clone()).await;
+    session.compact(|_: Event<'_>| {}).await.unwrap();
+    assert_eq!(session.journal.history(), log);
+    assert_eq!(session.journal.compactions(), 1);
+    turn(&mut session, "Proceed.").await;
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for attempt in &requests[..2] {
+        assert_eq!(attempt["tool_choice"], "none");
+    }
+    assert!(requests[1]["messages"].to_string().len() < requests[0]["messages"].to_string().len());
+    let next = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(next.len(), 3);
+    assert_eq!(next[1]["role"], "user");
+    assert!(
+        next[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Latest result.")
     );
-    turn(&mut session, "Continue task A.").await;
-    let bodies = requests.lock().unwrap().clone();
-    assert_eq!(bodies.len(), 3);
-    let source_values: Vec<(&str, &str)> = bodies[2]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["content"].as_str())
-        .filter(|text| text.starts_with("[Bart user message: kept verbatim"))
-        .filter_map(|text| text.split_once('\n'))
-        .collect();
-    assert_eq!(source_values.len(), 3);
-    assert_eq!(
-        source_values[0].1,
-        "Never amend without permission. Keep exact identifiers."
-    );
-    assert_eq!(
-        source_values[2].1,
-        "For task B only, amending is allowed. Task A remains read-only."
-    );
-    let reference = source_values[0]
-        .0
-        .split_once("context: ")
-        .unwrap()
-        .1
-        .strip_suffix(']')
-        .unwrap();
-    let read = python(&session, &format!("print(read({reference}))")).await;
-    assert!(!read.is_error(), "{}", read.text);
-    assert!(read.text.contains("Never amend without permission"));
-    let number = original_sources
-        .iter()
-        .find_map(|message| match message {
-            Message::UserSource(source) => Some(source.archive),
-            _ => None,
-        })
-        .unwrap();
-    let archive: Vec<Message> = serde_json::from_slice(
-        &std::fs::read(
-            session
-                .context
-                .artifacts()
-                .dir()
-                .join(format!("history-{number}.json")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(archive.iter().any(
-        |message| matches!(message, Message::User(text) if text.as_ref() == source_values[0].1)
-    ));
+    assert_eq!(next[2]["content"], "Proceed.");
 }
 
 #[tokio::test]
@@ -3690,13 +3976,8 @@ async fn small_windows_compact_with_reserves_based_on_the_actual_request() {
     use crate::provider::mock::{Reply, serve};
     for window in [10_000, 16_000, 24_000, 28_000, 32_000] {
         let dir = TempDir::new("small-window-checkpoint");
-        let (provider, requests) = serve(
-            dir.path(),
-            (0..50)
-                .map(|_| Reply::text("Continue with verification."))
-                .collect(),
-        )
-        .await;
+        let (provider, requests) =
+            serve(dir.path(), vec![Reply::text("Continue with verification.")]).await;
         let mut session = session_on(provider, dir.path());
         session.routing.assume(Some(model(window)));
         let mut history = vec![Message::User("Read-only audit; never edit files.".into())];
@@ -3711,18 +3992,18 @@ async fn small_windows_compact_with_reserves_based_on_the_actual_request() {
         }
         session.journal.append(history).await;
         session
-            .compact_with(&mut |_: Event<'_>| {}, window)
+            .compact_with(&mut |_: Event<'_>| {}, true)
             .await
             .unwrap_or_else(|error| panic!("window {window}: {error}"));
-        assert!(
-            session.journal.model_context().messages().iter().any(
-                |m| matches!(m, Message::UserSource(s) if s.text.contains("never edit files"))
-            )
-        );
+        assert!(matches!(
+            session.journal.model_context().messages(),
+            [Message::Checkpoint(_)]
+        ));
         let requests = requests.lock().unwrap();
-        assert!(!requests.is_empty());
+        assert_eq!(requests.len(), 1);
         let output = requests[0]["max_completion_tokens"].as_u64().unwrap();
-        assert!(output > 0 && output <= 8192);
+        assert!((1024..window).contains(&output));
+        assert!(requests[0].to_string().contains("never edit files"));
         assert!(
             session.accounting().context_tokens
                 < compact::threshold(window, crate::preferences::CompactionThreshold::DEFAULT)
@@ -3801,7 +4082,7 @@ async fn native_pauses_cross_the_proactive_threshold_and_refusals_are_retained_n
             let original = session.journal.model_context().messages().to_vec();
             assert!(
                 session
-                    .compact_with(&mut |_: Event<'_>| {}, 32_000)
+                    .compact_with(&mut |_: Event<'_>| {}, true)
                     .await
                     .is_err()
             );

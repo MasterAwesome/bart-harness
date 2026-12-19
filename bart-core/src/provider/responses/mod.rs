@@ -107,6 +107,7 @@ impl Options {
             match message {
                 Message::User(_)
                 | Message::UserSource(_)
+                | Message::Checkpoint(_)
                 | Message::Instruction(_)
                 | Message::Skill(_)
                 | Message::Notification(_) => {
@@ -351,15 +352,10 @@ pub(super) struct ItemHead {
 }
 
 pub(super) fn failure(error: &Value) -> Error {
-    let code = error["code"].as_str();
-    let message = error["message"].as_str().unwrap_or("no message").to_owned();
-    if code == Some(super::CONTEXT_LENGTH_EXCEEDED) {
-        return Error::ContextOverflow(message);
-    }
-    Error::Failed {
-        code: code.unwrap_or("unknown").to_owned(),
-        message,
-    }
+    Error::api(
+        error["code"].as_str().unwrap_or("unknown").to_owned(),
+        error["message"].as_str().unwrap_or("no message").to_owned(),
+    )
 }
 
 #[derive(Deserialize)]

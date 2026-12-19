@@ -1,28 +1,36 @@
 use crate::{
     conversation::{Anchor, Estimate, ModelContext},
-    history::{Content, Message},
+    history::{Content, Message, estimated_tokens},
 };
 
+pub(super) const RESERVE: u64 = 16_000;
 const MEDIA_TOKENS: u64 = 2600;
-const BYTES_PER_TOKEN: u64 = 4;
 
-pub(super) fn threshold(window: u64, percent: crate::preferences::CompactionThreshold) -> u64 {
-    let value = u128::from(window) * u128::from(percent.percent()) / 100;
-    u64::try_from(value).unwrap_or(u64::MAX)
+pub(super) fn share(tokens: u64, percent: u8) -> u64 {
+    let percent = u64::from(percent);
+    (tokens / 100) * percent + (tokens % 100) * percent / 100
 }
 
-fn bytes(len: usize) -> u64 {
-    len as u64 / BYTES_PER_TOKEN + 1
+pub(super) fn threshold(window: u64, percent: crate::preferences::CompactionThreshold) -> u64 {
+    match percent.percent() {
+        Some(n) => share(window, n),
+        None => window - share(window, 15).max(RESERVE.min(window / 4)),
+    }
 }
 
 pub(super) fn estimate(message: &Message) -> u64 {
     match message {
         Message::Media(_) => MEDIA_TOKENS,
+        Message::Checkpoint(c) => c.estimated_tokens(),
         Message::UserSource(_)
         | Message::Instruction(_)
         | Message::Skill(_)
-        | Message::Notification(_) => bytes(crate::history::encoded_len(&message.model_text())),
-        Message::ToolResult(result) => bytes(crate::history::encoded_len(&result.output)) + 32,
+        | Message::Notification(_) => {
+            estimated_tokens(crate::history::encoded_len(&message.model_text()))
+        }
+        Message::ToolResult(result) => {
+            estimated_tokens(crate::history::encoded_len(&result.output)) + 32
+        }
         Message::Assistant(assistant) => {
             let reported = assistant.usage.and_then(|usage| usage.reasoning_tokens);
             let mut reasoning = None;
@@ -39,17 +47,17 @@ pub(super) fn estimate(message: &Message) -> u64 {
                 {
                     reasoning = Some(tokens);
                 } else {
-                    total = total.saturating_add(bytes(len));
+                    total = total.saturating_add(estimated_tokens(len));
                 }
             }
             total.saturating_add(reasoning.unwrap_or(0))
         }
-        _ => bytes(crate::history::encoded_len(message)),
+        Message::User(_) => estimated_tokens(crate::history::encoded_len(message)),
     }
 }
 
 pub(super) fn base(instructions: &str) -> u64 {
-    bytes(instructions.len()) + 2048
+    estimated_tokens(instructions.len()) + 2048
 }
 
 pub(super) fn appended(total: &mut u64, messages: &[Message]) {
