@@ -16,9 +16,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::history::{Notification, NotificationKind};
 
+mod report;
+use report::Finished;
+
 use super::{
     Context,
-    {output::CommandOutput, process::Process},
+    output::{CommandOutput, SaveProblem},
+    process::Process,
 };
 
 const MAX_OUTSTANDING: usize = 16;
@@ -47,7 +51,51 @@ pub struct Jobs {
 #[derive(Default)]
 struct State {
     running: HashMap<u32, Running>,
-    notifications: Vec<Notification>,
+    notifications: Vec<Pending>,
+}
+
+enum Pending {
+    Plain(Notification),
+    Matched {
+        id: u32,
+        heading: String,
+        body: String,
+        bytes: usize,
+    },
+    Finished(Box<Finished>),
+}
+
+impl Pending {
+    fn terminal(&self) -> bool {
+        match self {
+            Self::Plain(note) => note.terminal_job().is_some(),
+            Self::Matched { .. } => false,
+            Self::Finished(_) => true,
+        }
+    }
+
+    fn render(self, grant: usize) -> Notification {
+        match self {
+            Self::Plain(note) => note,
+            Self::Matched {
+                id,
+                heading,
+                body,
+                bytes,
+            } => {
+                let body = if grant < bytes {
+                    bart!(Output, "preview omitted")
+                } else {
+                    body
+                };
+                Notification {
+                    text: format!("{heading}\n{body}").into(),
+                    kind: NotificationKind::JobMatched { id },
+                }
+            }
+            Self::Finished(job) => job.render(grant),
+        }
+    }
 }
 
 pub(super) struct Request {
@@ -112,6 +160,7 @@ struct Running {
 }
 
 const MATCHED_LINE_BYTES: usize = 200;
+const COMBINED_EXCERPT_BYTES: usize = 8 * 1024;
 
 #[derive(Serialize)]
 pub(super) struct Started {
@@ -119,32 +168,77 @@ pub(super) struct Started {
     command: String,
 }
 
-fn finished(
+async fn save_result(
+    storage: Arc<super::output::Storage>,
     id: u32,
-    command: &super::execution::Argv,
-    output: &str,
     result: &super::process::ProgramResult,
-    completion: &super::process::Completion,
-) -> Notification {
-    let display = command.display();
-    let first = display.lines().next().unwrap_or_default();
-    let mut summary: String = first[..first.floor_char_boundary(200)].into();
-    if summary.len() < display.len() {
-        summary.push_str(" …");
+) -> Result<(), (SaveProblem, std::io::Error)> {
+    let bytes = serde_json::to_vec(result)
+        .map_err(|error| (SaveProblem::Other, std::io::Error::other(error)))?;
+    tokio::task::spawn_blocking(move || {
+        super::output::save_classified(&storage, super::output::Name::JobResult(id), &bytes)
+            .map(|_| ())
+    })
+    .await
+    .map_err(|error| (SaveProblem::Other, std::io::Error::other(error)))?
+}
+
+fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
+    let mut priority = Vec::new();
+    let mut successes = Vec::new();
+    for (index, item) in pending.iter().enumerate() {
+        match item {
+            Pending::Plain(_) => (),
+            Pending::Matched { bytes, .. } => priority.push((*bytes, index)),
+            Pending::Finished(job) => {
+                let group = if job.report.priority || job.result_problem.is_some() {
+                    &mut priority
+                } else {
+                    &mut successes
+                };
+                group.push((job.report.excerpt.len(), index));
+            }
+        }
     }
-    Notification {
-        text: format!(
-            "{}\n{output}",
-            bart!(Ref, "job[{id}] {}; {summary}", completion.state(result))
-        )
-        .into(),
-        kind: NotificationKind::JobFinished {
-            id,
-            outcome: result.outcome,
-            command: command.label(),
-            capture: result.output_file.clone(),
-        },
+    let mut remaining = COMBINED_EXCERPT_BYTES;
+    let mut grants = vec![0; pending.len()];
+    for mut group in [priority, successes] {
+        group.sort_unstable();
+        for (pos, &(need, index)) in group.iter().enumerate() {
+            let grant = need.min(remaining / (group.len() - pos));
+            grants[index] = grant;
+            remaining -= grant;
+        }
     }
+    pending
+        .into_iter()
+        .zip(grants)
+        .map(|(item, grant)| item.render(grant))
+        .collect()
+}
+
+fn match_excerpt(line: &str, range: std::ops::Range<usize>, limit: usize) -> (&str, usize, usize) {
+    if line.len() <= limit {
+        return (line, 0, 0);
+    }
+    let (start, end) = if range.end <= limit {
+        (0, line.floor_char_boundary(limit))
+    } else if range.len() <= limit {
+        let extra = limit - range.len();
+        let mut start = range.start.saturating_sub(extra / 2);
+        let mut end = (start + limit).min(line.len());
+        if end == line.len() {
+            start = end.saturating_sub(limit);
+        }
+        start = line.ceil_char_boundary(start).min(range.start);
+        end = line.floor_char_boundary(end).max(range.end);
+        (start, end)
+    } else {
+        (range.start, line.floor_char_boundary(range.start + limit))
+    };
+    let omitted_before = line[..start].chars().count();
+    let omitted_after = line[end..].chars().count();
+    (&line[start..end], omitted_before, omitted_after)
 }
 
 impl Jobs {
@@ -165,7 +259,7 @@ impl Jobs {
             + state
                 .notifications
                 .iter()
-                .filter(|note| note.terminal_job().is_some())
+                .filter(|note| note.terminal())
                 .count()
             >= MAX_OUTSTANDING
         {
@@ -248,11 +342,11 @@ impl Jobs {
         let cancel = reservation.cancel.clone();
         let artifacts_storage = Arc::clone(collector.storage());
         tokio::spawn(async move {
-            let Some((mut output, result, completion)) = process
+            let Some((report, result, completion)) = process
                 .finish_watched(
                     receive,
                     collector,
-                    &mut run,
+                    run.progress(),
                     |line| {
                         if let Some(jobs) = jobs.upgrade() {
                             jobs.matched(id, &mut pattern, line);
@@ -261,7 +355,7 @@ impl Jobs {
                     |outcome| {
                         if let Some(jobs) = jobs.upgrade() {
                             let mut state = jobs.state();
-                            state.notifications.push(Notification {
+                            state.notifications.push(Pending::Plain(Notification {
                                 text: bart!(
                                     Ref,
                                     "job[{id}] command {}; child processes still run",
@@ -273,7 +367,7 @@ impl Jobs {
                                     outcome,
                                     command: command.label(),
                                 },
-                            });
+                            }));
                             jobs.changed.notify_waiters();
                         }
                     },
@@ -283,27 +377,19 @@ impl Jobs {
             else {
                 return;
             };
-            let (result, saved) = tokio::task::spawn_blocking(move || {
-                let saved = super::output::save(
-                    &artifacts_storage,
-                    super::output::Name::JobResult(id),
-                    &serde_json::to_vec(&result).expect("serializable result"),
-                );
-                (result, saved)
-            })
-            .await
-            .expect("job result worker");
-            if let Err(error) = saved {
-                output.push_str(&format!(
-                    "\n{}",
-                    bart!(Ref, "job[{id}] result unavailable; {error}")
-                ));
-            }
+            let failure = save_result(artifacts_storage, id, &result).await.err();
+            completion.finish_live(&result, &mut run, failure.as_ref().map(|(_, error)| error));
             let mut state = reservation.jobs.state();
             if let Some(job) = state.running.remove(&id) {
                 state
                     .notifications
-                    .push(finished(id, &job.command, &output, &result, &completion));
+                    .push(Pending::Finished(Box::new(Finished {
+                        id,
+                        command: job.command,
+                        status: completion.status(&result),
+                        report,
+                        result_problem: failure.map(|(problem, _)| problem),
+                    })));
             }
             drop(state);
             reservation.jobs.changed.notify_waiters();
@@ -311,26 +397,33 @@ impl Jobs {
     }
 
     fn matched(&self, id: u32, pattern: &mut Option<Regex>, line: &str) {
-        let Some(regex) = pattern.take_if(|regex| regex.is_match(line)) else {
+        let Some(range) = pattern
+            .as_ref()
+            .and_then(|regex| regex.find(line))
+            .map(|found| found.range())
+        else {
             return;
         };
-        let shown = line.floor_char_boundary(MATCHED_LINE_BYTES);
-        let rest = if shown < line.len() {
-            format!(
-                " [… {} more chars]",
-                crate::tool::thousands(line[shown..].chars().count())
-            )
+        let Some(regex) = pattern.take() else {
+            return;
+        };
+        let (excerpt, omitted_before, omitted_after) =
+            match_excerpt(line, range, MATCHED_LINE_BYTES);
+        let before = if omitted_before > 0 {
+            format!("[… {} chars] ", crate::tool::thousands(omitted_before))
         } else {
             String::new()
         };
-        self.state().notifications.push(Notification {
-            text: format!(
-                "{}\n{}{rest}",
-                bart!(Ref, "job[{id}] matched {:?}", regex.as_str()),
-                &line[..shown]
-            )
-            .into(),
-            kind: NotificationKind::JobMatched { id },
+        let after = if omitted_after > 0 {
+            format!(" [… {} more chars]", crate::tool::thousands(omitted_after))
+        } else {
+            String::new()
+        };
+        self.state().notifications.push(Pending::Matched {
+            id,
+            heading: bart!(Ref, "job[{id}] matched {:?}", regex.as_str()),
+            body: format!("{before}{excerpt}{after}"),
+            bytes: excerpt.len(),
         });
         self.changed.notify_waiters();
     }
@@ -348,7 +441,10 @@ impl Jobs {
         let id = reservation.id;
         let collector = CommandOutput::open_job(context.output_budget, &context.artifacts, id)
             .await
-            .map_err(|error| format!("cannot create the job's output file: {error}"))?;
+            .map_err(|error| {
+                let reason = report::storage_reason(SaveProblem::Io(error.kind()));
+                format!("job not started; cannot create output log: {reason}")
+            })?;
         let process = match Process::spawn_background(&command, context, launch).await {
             Ok(process) => process,
             Err(error) => {
@@ -385,7 +481,7 @@ impl Jobs {
             let result: super::process::ProgramResult = serde_json::from_slice(&bytes)
                 .map_err(|_| format!("job[{id}] result is incomplete or invalid"))?;
             Ok(result.payload(super::output::CommandName::Job(id)))
-        }).await.map_err(|error| format!("job result worker failed: {error}"))?
+        }).await.map_err(|_| format!("cannot retrieve job[{id}] result; outcome unknown"))?
     }
 
     pub(super) async fn wait(
@@ -509,7 +605,8 @@ impl Jobs {
     }
 
     pub fn take_notifications(&self) -> Vec<Notification> {
-        std::mem::take(&mut self.state().notifications)
+        let pending = std::mem::take(&mut self.state().notifications);
+        render_batch(pending)
     }
 
     pub fn dismiss_finished(&self, ids: &[u32]) {
@@ -518,8 +615,8 @@ impl Jobs {
         }
         self.state().notifications.retain(|notice| {
             !matches!(
-                notice.kind,
-                NotificationKind::JobFinished { id, .. } if ids.contains(&id)
+                notice,
+                Pending::Finished(job) if ids.contains(&job.id)
             )
         });
     }
@@ -551,10 +648,10 @@ impl Jobs {
             };
             match result {
                 HandoffResult::Detached => {
-                    self.state().notifications.push(Notification {
+                    self.state().notifications.push(Pending::Plain(Notification {
                         text: bart!(Ref, "job[{id}] kept running after session exit; caller owns cleanup; subsequent stdout/stderr are discarded").into(),
                         kind: NotificationKind::JobDetached { id },
-                    });
+                    }));
                 }
                 HandoffResult::Finished => {}
                 HandoffResult::Failed(reason) => {

@@ -1,6 +1,12 @@
 use super::*;
 use crate::tool::test_support::TempDir;
 
+impl Storage {
+    pub(in crate::tool) fn exhaust_quota(&self) {
+        *self.usage.lock().unwrap() = MAX_SESSION_BYTES;
+    }
+}
+
 #[tokio::test]
 async fn a_huge_unicode_line_shows_an_exact_prefix_and_saves_the_whole_capture() {
     let dir = TempDir::new("output-clip");
@@ -308,4 +314,168 @@ fn short_and_exact_budget_output_need_no_delivery_notice() {
         assert!(notes.is_empty());
         assert!(saved.is_complete());
     }
+}
+
+#[tokio::test]
+async fn job_tail_recovers_the_end_past_48k_and_applies_outcome_limits() {
+    let dir = TempDir::new("job-tail-limits");
+    let storage = Storage::open(dir.path(), None).unwrap();
+
+    let mut success_lines = CommandOutput::open_job(48 * 1024, &storage, 1)
+        .await
+        .unwrap();
+    for i in 1..=2000 {
+        success_lines.line(&format!("line-{i:04}-padding-to-exceed-48k-easily"));
+    }
+    success_lines.line("FINAL_LINE");
+    let report = success_lines.finish_job(true);
+    assert!(!report.priority);
+    assert!(report.truncated);
+    assert_eq!(report.saved_log, SavedLog::Complete);
+    assert_eq!(report.excerpt.lines().count(), JOB_SUCCESS_TAIL_LINES);
+    assert!(report.excerpt.len() <= JOB_SUCCESS_TAIL_BYTES);
+    assert!(report.excerpt.ends_with("FINAL_LINE"));
+    assert!(
+        fs::read_to_string(&report.saved.path)
+            .unwrap()
+            .contains("line-0001-padding")
+    );
+
+    let mut success_bytes = CommandOutput::open_job(48 * 1024, &storage, 2)
+        .await
+        .unwrap();
+    for i in 1..=5 {
+        success_bytes.line(&format!("b{i}-{}", "x".repeat(400)));
+    }
+    let report = success_bytes.finish_job(true);
+    assert!(report.truncated);
+    assert!(report.excerpt.len() <= JOB_SUCCESS_TAIL_BYTES);
+    assert_eq!(report.excerpt.lines().count(), 2);
+    assert!(report.excerpt.contains("b4-") && report.excerpt.contains("b5-"));
+
+    let mut success_unicode = CommandOutput::open_job(48 * 1024, &storage, 3)
+        .await
+        .unwrap();
+    let long = format!("{}END", "😀".repeat(16 * 1024));
+    success_unicode.part(&long, false);
+    let report = success_unicode.finish_job(true);
+    assert!(report.truncated);
+    assert!(report.excerpt.len() <= JOB_SUCCESS_TAIL_BYTES);
+    assert!(report.excerpt.ends_with("END"));
+
+    let mut failure_lines = CommandOutput::open_job(48 * 1024, &storage, 4)
+        .await
+        .unwrap();
+    for i in 1..=100 {
+        failure_lines.line(&format!("f-{i:03}"));
+    }
+    let report = failure_lines.finish_job(false);
+    assert!(report.priority);
+    assert!(report.truncated);
+    assert_eq!(report.excerpt.lines().count(), JOB_FAILURE_TAIL_LINES);
+    assert!(report.excerpt.len() <= JOB_FAILURE_TAIL_BYTES);
+    assert!(report.excerpt.starts_with("f-066\n") && report.excerpt.ends_with("f-100"));
+
+    let mut failure_bytes = CommandOutput::open_job(48 * 1024, &storage, 5)
+        .await
+        .unwrap();
+    for i in 1..=6 {
+        failure_bytes.line(&format!("e{i}-{}", "y".repeat(900)));
+    }
+    let report = failure_bytes.finish_job(false);
+    assert!(report.truncated);
+    assert!(report.excerpt.len() <= JOB_FAILURE_TAIL_BYTES);
+    assert_eq!(report.excerpt.lines().count(), 3);
+    assert!(report.excerpt.contains("e4-") && report.excerpt.contains("e6-"));
+
+    let mut trailing = CommandOutput::open_job(48 * 1024, &storage, 6)
+        .await
+        .unwrap();
+    trailing.line("REAL_END");
+    for _ in 0..60 {
+        trailing.part("", true);
+    }
+    let report = trailing.finish_job(true);
+    assert_eq!(report.excerpt, "REAL_END");
+}
+
+#[tokio::test]
+async fn job_tail_preserves_output_on_save_and_capture_failures() {
+    let dir = TempDir::new("job-tail-failures");
+    let storage = Storage::open(dir.path(), None).unwrap();
+    assert!(storage.reserve(MAX_SESSION_BYTES));
+    let mut unsaved = CommandOutput::open_job(48 * 1024, &storage, 1)
+        .await
+        .unwrap();
+    unsaved.line("EARLY");
+    unsaved.line("LAST_IN_MEMORY");
+    let report = unsaved.finish_job(true);
+    assert_eq!(
+        report.saved_log,
+        SavedLog::Missing(SaveProblem::SessionLimit)
+    );
+    assert_eq!(report.excerpt, "EARLY\nLAST_IN_MEMORY");
+    assert!(!report.saved.is_complete());
+
+    let dir = TempDir::new("job-tail-capture");
+    let storage = Storage::open(dir.path(), None).unwrap();
+    let mut partial = CommandOutput::open_job(48 * 1024, &storage, 2)
+        .await
+        .unwrap();
+    for i in 1..=20 {
+        partial.line(&format!("p-{i:02}"));
+    }
+    partial.capture_failed(CaptureFailure::DrainDeadline);
+    let report = partial.finish_job(true);
+    assert!(matches!(
+        report.capture_failure,
+        Some(CaptureFailure::DrainDeadline)
+    ));
+    assert!(report.priority);
+    assert_eq!(report.excerpt.lines().count(), 20);
+}
+
+#[tokio::test]
+async fn job_recovery_requires_a_readable_prefix_after_a_write_failure() {
+    let dir = TempDir::new("job-write-failure");
+    let storage = Storage::open(dir.path(), None).unwrap();
+    for (id, prefix) in [(1, ""), (2, "saved\n")] {
+        let mut job = CommandOutput::open_job(48 * 1024, &storage, id)
+            .await
+            .unwrap();
+        if !prefix.is_empty() {
+            job.line("saved");
+            job.output.flush_live().await;
+        }
+        job.output.target = Ok(Target::file(File::open(job.path()).unwrap()));
+        for n in 0..20 {
+            job.line(&format!("unsaved {n}"));
+        }
+        let report = job.finish_job(true);
+        assert_eq!(fs::read_to_string(&report.saved.path).unwrap(), prefix);
+        if prefix.is_empty() {
+            assert!(matches!(report.saved_log, SavedLog::Missing(_)));
+        } else {
+            assert!(matches!(report.saved_log, SavedLog::Partial(_)));
+        }
+        assert!(!report.saved.is_complete());
+        assert!(report.excerpt.contains("unsaved 0\n"));
+        assert!(report.excerpt.ends_with("unsaved 19"));
+    }
+}
+
+#[tokio::test]
+async fn oversized_unicode_line_replaces_pending_blank_lines() {
+    let dir = TempDir::new("job-tail-blank-lines");
+    let storage = Storage::open(dir.path(), None).unwrap();
+    let mut job = CommandOutput::open_job(48 * 1024, &storage, 1)
+        .await
+        .unwrap();
+    job.line("earlier");
+    job.line("");
+    let suffix = "x".repeat(JOB_FAILURE_TAIL_BYTES - 2);
+    job.line(&format!("😀{suffix}"));
+    let report = job.finish_job(false);
+    assert!(report.truncated);
+    assert_eq!(report.excerpt, suffix);
 }

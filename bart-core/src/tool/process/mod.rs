@@ -19,7 +19,7 @@ use crate::{
     history::{JobOutcome, SavedArtifact},
 };
 
-use super::output::{CaptureFailure, CommandOutput, SavedStream};
+use super::output::{CaptureFailure, CommandOutput, JobReport, SavedStream};
 
 use super::{Confinement, Context, Run, live::Progress};
 
@@ -178,16 +178,15 @@ impl Process {
         self,
         handoff: tokio::sync::oneshot::Receiver<super::jobs::Handoff>,
         collector: CommandOutput,
-        live: &mut Run,
+        live: &Progress,
         observe: impl FnMut(&str),
         on_exit: impl FnMut(JobOutcome),
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Option<(String, ProgramResult, Completion)> {
-        let progress = live.progress().clone();
-        let (mut text, saved, outcome, completion, observation, streams) = match self
+    ) -> Option<(JobReport, ProgramResult, Completion)> {
+        let (mut collector, ended, outcome, completion, observation) = match self
             .collect(
                 collector,
-                &progress,
+                live,
                 Collection::Background { handoff, cancel },
                 observe,
                 on_exit,
@@ -195,28 +194,28 @@ impl Process {
             .await
         {
             Collected::Done {
-                text,
-                saved,
+                collector,
+                ended,
                 outcome,
                 completion,
                 observation,
-                streams,
-                ..
-            } => (text, saved, outcome, completion, observation, streams),
+            } => (collector, ended, outcome, completion, observation),
             Collected::Detached => return None,
             Collected::Adopt(_) => unreachable!("background collections never adopt"),
         };
-        text.truncate(text.trim_end_matches('\n').len());
-        let result = ProgramResult::new(outcome, saved, *streams, observation, None);
-        live.result(&bart!(Job, "{}", completion.state(&result)));
-        if !completion.cancelled {
-            live.finish(if outcome == JobOutcome::Exit(0) {
-                super::Status::Succeeded
-            } else {
-                super::Status::Failed
-            });
-        }
-        Some((text, result, completion))
+        let clean_success = outcome == JobOutcome::Exit(0)
+            && !observation.timed_out
+            && !completion.cancelled
+            && observation.cleanup_error.is_none()
+            && completion.status_error.is_none();
+        let (report, streams) = tokio::task::spawn_blocking(move || {
+            let streams = collector.finish_streams(ended);
+            (collector.finish_job(clean_success), streams)
+        })
+        .await
+        .expect("output worker");
+        let result = ProgramResult::new(outcome, report.saved.clone(), streams, observation, None);
+        Some((report, result, completion))
     }
 
     pub(super) async fn finish_result(
@@ -240,14 +239,20 @@ impl Process {
             match result {
                 Collected::Detached => unreachable!("foreground commands cannot detach"),
                 Collected::Done {
-                    saved,
+                    mut collector,
+                    ended,
                     outcome,
                     observation,
-                    streams,
-                    packed,
                     ..
                 } => {
-                    break (outcome, saved, *streams, observation, packed);
+                    let (saved, streams, packed) = tokio::task::spawn_blocking(move || {
+                        let packed = collector.pack_run();
+                        let streams = collector.finish_streams(ended);
+                        (collector.finish_run(), streams, packed)
+                    })
+                    .await
+                    .expect("output worker");
+                    break (outcome, saved, streams, observation, packed);
                 }
                 Collected::Adopt(adoption) => {
                     let (mut process, mut collector, outcome) = *adoption;
@@ -551,26 +556,15 @@ impl Process {
             timed_out,
             cleanup_error,
         };
-        let (text, saved, streams, packed) = tokio::task::spawn_blocking(move || {
-            let packed = collector.pack_run();
-            let streams = collector.finish_streams([end_stdout, end_stderr]);
-            let (text, notes, saved) = collector.finish();
-            let text = super::output::render(&text, &notes);
-            (text, saved, streams, packed)
-        })
-        .await
-        .expect("output worker");
         for line in lines {
             observe(&line);
         }
         Collected::Done {
-            text,
-            saved,
+            collector: Box::new(collector),
+            ended: [end_stdout, end_stderr],
             outcome,
             completion,
             observation,
-            streams: Box::new(streams),
-            packed,
         }
     }
 }
@@ -609,6 +603,7 @@ impl ProgramResult {
             ("cleanup failed", &self.cleanup_error),
             ("stdout incomplete", &self.stdout_file.incomplete),
             ("stderr incomplete", &self.stderr_file.incomplete),
+            ("combined output incomplete", &self.combined_file.incomplete),
         ]
         .into_iter()
         .filter_map(|(label, reason)| reason.as_ref().map(|reason| format!("{label}: {reason}")))
@@ -665,13 +660,11 @@ enum Collection {
 enum Collected {
     Detached,
     Done {
-        text: String,
-        saved: SavedArtifact,
+        collector: Box<CommandOutput>,
+        ended: [bool; 2],
         outcome: JobOutcome,
         completion: Completion,
         observation: Observation,
-        streams: Box<[SavedStream; 3]>,
-        packed: Option<usize>,
     },
     Adopt(Box<(Process, CommandOutput, JobOutcome)>),
 }
@@ -723,8 +716,37 @@ pub(super) struct Completion {
     status_error: Option<String>,
 }
 
+pub(super) struct JobStatus {
+    pub(super) outcome: JobOutcome,
+    pub(super) elapsed: f64,
+    pub(super) timed_out: bool,
+    pub(super) cancelled: bool,
+    pub(super) cleanup: super::jobs::Cleanup,
+    pub(super) status_unavailable: bool,
+}
+
 impl Completion {
-    pub(super) fn state(&self, result: &ProgramResult) -> String {
+    pub(super) fn status(&self, result: &ProgramResult) -> JobStatus {
+        JobStatus {
+            outcome: result.outcome,
+            elapsed: self.elapsed,
+            timed_out: result.timed_out,
+            cancelled: self.cancelled,
+            cleanup: if result.cleanup_error.is_some() {
+                super::jobs::Cleanup::Unconfirmed
+            } else {
+                super::jobs::Cleanup::Settled
+            },
+            status_unavailable: self.status_error.is_some(),
+        }
+    }
+
+    pub(super) fn finish_live(
+        &self,
+        result: &ProgramResult,
+        live: &mut Run,
+        save_error: Option<&io::Error>,
+    ) {
         let mut state = format!("{} after {:.1}s", result.state(), self.elapsed);
         if !result.output_file.is_complete() {
             state.push_str("; output incomplete");
@@ -738,7 +760,17 @@ impl Completion {
         if let Some(error) = &self.status_error {
             let _ = write!(state, "; exit status unavailable ({error})");
         }
-        state
+        if let Some(error) = save_error {
+            let _ = write!(state, "; result not saved: {error}");
+        }
+        live.result(&bart!(Job, "{state}"));
+        if !self.cancelled {
+            live.finish(if result.outcome == JobOutcome::Exit(0) {
+                super::Status::Succeeded
+            } else {
+                super::Status::Failed
+            });
+        }
     }
 }
 

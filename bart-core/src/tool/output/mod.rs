@@ -15,6 +15,102 @@ const MAX_SESSION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CONTINUATIONS: usize = 16_384;
 const LARGE_CELL_PREVIEW: usize = 12 * 1024;
 const PARTIAL_LINE_PREVIEW: usize = 8 * 1024;
+pub(super) const JOB_SUCCESS_TAIL_LINES: usize = 8;
+pub(super) const JOB_SUCCESS_TAIL_BYTES: usize = 1024;
+pub(super) const JOB_FAILURE_TAIL_LINES: usize = 35;
+pub(super) const JOB_FAILURE_TAIL_BYTES: usize = 3 * 1024;
+
+pub(super) fn trim_excerpt_to_bytes(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let start = text.len() - limit;
+    if let Some(end) = text.as_bytes()[start - 1..]
+        .iter()
+        .position(|&b| b == b'\n')
+    {
+        &text[start + end..]
+    } else {
+        &text[text.ceil_char_boundary(start)..]
+    }
+}
+
+#[derive(Default)]
+struct Tail {
+    text: String,
+    newlines: usize,
+    truncated: bool,
+}
+
+impl Tail {
+    fn part(&mut self, chunk: &str, terminated: bool) {
+        if !chunk.is_empty() {
+            let newlines = std::mem::take(&mut self.newlines);
+            if chunk.len() >= JOB_FAILURE_TAIL_BYTES {
+                self.truncated |=
+                    !self.text.is_empty() || newlines > 0 || chunk.len() > JOB_FAILURE_TAIL_BYTES;
+                self.text.clear();
+            } else {
+                if newlines >= JOB_FAILURE_TAIL_LINES {
+                    self.truncated = true;
+                    self.text.clear();
+                }
+                self.text.extend(std::iter::repeat_n(
+                    '\n',
+                    newlines.min(JOB_FAILURE_TAIL_LINES - 1),
+                ));
+            }
+            let chunk_tail = trim_excerpt_to_bytes(chunk, JOB_FAILURE_TAIL_BYTES);
+            self.text.push_str(chunk_tail);
+            if self.text.len() > 2 * JOB_FAILURE_TAIL_BYTES {
+                let keep = trim_excerpt_to_bytes(&self.text, JOB_FAILURE_TAIL_BYTES).len();
+                self.text.drain(..self.text.len() - keep);
+                self.truncated = true;
+            }
+        }
+        if terminated {
+            self.newlines = (self.newlines + 1).min(JOB_FAILURE_TAIL_LINES);
+        }
+    }
+
+    fn render(&self, max_lines: usize, max_bytes: usize) -> (String, bool) {
+        let suffix = trim_excerpt_to_bytes(&self.text, max_bytes);
+        let start = suffix
+            .rmatch_indices('\n')
+            .nth(max_lines - 1)
+            .map_or(0, |(i, _)| i + 1);
+        let excerpt = &suffix[start..];
+        (
+            excerpt.to_owned(),
+            self.truncated || excerpt.len() < self.text.len(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveProblem {
+    FileLimit,
+    SessionLimit,
+    Io(io::ErrorKind),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedLog {
+    Complete,
+    Partial(SaveProblem),
+    Missing(SaveProblem),
+}
+
+pub(super) struct JobReport {
+    pub(super) excerpt: String,
+    pub(super) truncated: bool,
+    pub(super) priority: bool,
+    pub(super) capture_failure: Option<CaptureFailure>,
+    pub(super) saved_log: SavedLog,
+    pub(super) stream_failures: [Option<SaveProblem>; 3],
+    pub(super) saved: SavedArtifact,
+}
 
 pub(crate) mod runs;
 
@@ -392,6 +488,20 @@ impl Artifact {
         }
     }
 
+    fn save_problem(&self) -> Option<SaveProblem> {
+        match self.completeness() {
+            Completeness::Complete => None,
+            Completeness::Incomplete(ArtifactOmission::SessionLimit) => {
+                Some(SaveProblem::SessionLimit)
+            }
+            Completeness::Incomplete(ArtifactOmission::FileLimit) => Some(SaveProblem::FileLimit),
+            Completeness::Incomplete(_) => Some(match &self.target {
+                Err(error) => SaveProblem::Io(error.kind()),
+                Ok(_) => SaveProblem::Other,
+            }),
+        }
+    }
+
     fn complete(&self) -> bool {
         self.target.is_ok() && self.omission.is_none()
     }
@@ -425,17 +535,26 @@ pub(in crate::tool) fn save(
     name: Name,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
-    let mut output = Artifact::named(storage, name)?;
+    save_classified(storage, name, bytes).map_err(|(_, error)| error)
+}
+
+pub(super) fn save_classified(
+    storage: &Arc<Storage>,
+    name: Name,
+    bytes: &[u8],
+) -> Result<PathBuf, (SaveProblem, io::Error)> {
+    let mut output =
+        Artifact::named(storage, name).map_err(|error| (SaveProblem::Io(error.kind()), error))?;
     if let Some(Target::File { file, .. }) = output.admit(bytes.len())
         && let Err(error) = file.write_all(bytes)
     {
         output.target = Err(error);
     }
     output.finalize();
-    if !output.complete() {
+    if let Some(problem) = output.save_problem() {
         let error = io::Error::other(output.describe("saving"));
         output.remove();
-        return Err(error);
+        return Err((problem, error));
     }
     Ok(output.path)
 }
@@ -597,6 +716,7 @@ pub(in crate::tool) struct Collector<const STREAMS: usize = 0> {
     capture_failure: Option<CaptureFailure>,
     budget: usize,
     head: String,
+    tail: Tail,
     bytes: usize,
     chars: usize,
     overflowed: bool,
@@ -624,6 +744,48 @@ impl Collector {
 }
 
 impl CommandOutput {
+    pub(super) fn finish_run(mut self) -> SavedArtifact {
+        self.output.finalize();
+        self.saved()
+    }
+
+    pub(super) fn finish_job(mut self, clean_success: bool) -> JobReport {
+        self.output.finalize();
+        let saved = self.saved();
+        let stream_failures = self.streams.each_ref().map(|stream| match stream {
+            Ok(artifact) => artifact.save_problem(),
+            Err(error) => Some(SaveProblem::Io(error.kind())),
+        });
+        let priority =
+            !clean_success || !saved.is_complete() || stream_failures.iter().any(Option::is_some);
+        let (max_lines, max_bytes) = if priority {
+            (JOB_FAILURE_TAIL_LINES, JOB_FAILURE_TAIL_BYTES)
+        } else {
+            (JOB_SUCCESS_TAIL_LINES, JOB_SUCCESS_TAIL_BYTES)
+        };
+        let (excerpt, truncated) = self.tail.render(max_lines, max_bytes);
+        let saved_log = match self.output.save_problem() {
+            None => SavedLog::Complete,
+            Some(problem)
+                if File::open(&saved.path)
+                    .and_then(|file| file.metadata())
+                    .is_ok_and(|info| info.len() > 0) =>
+            {
+                SavedLog::Partial(problem)
+            }
+            Some(problem) => SavedLog::Missing(problem),
+        };
+        JobReport {
+            excerpt,
+            truncated,
+            priority,
+            capture_failure: self.capture_failure,
+            saved_log,
+            stream_failures,
+            saved,
+        }
+    }
+
     pub(super) async fn open_job(
         budget: usize,
         storage: &Arc<Storage>,
@@ -806,6 +968,7 @@ impl<const STREAMS: usize> Collector<STREAMS> {
             capture_failure: None,
             budget,
             head: String::new(),
+            tail: Tail::default(),
             bytes: 0,
             chars: 0,
             overflowed: false,
@@ -889,17 +1052,20 @@ impl<const STREAMS: usize> Collector<STREAMS> {
             .saturating_add(newline);
         self.output
             .write(line.as_bytes(), if terminated { b"\n" } else { b"" });
-        if !self.overflowed {
-            let room = self.budget.saturating_sub(self.head.len());
+        if STREAMS != 0 {
+            self.tail.part(line, terminated);
+        } else if !self.overflowed {
+            let head = &mut self.head;
+            let room = self.budget.saturating_sub(head.len());
             let end = line.floor_char_boundary(room.min(line.len()));
-            self.head.push_str(&line[..end]);
-            if end == line.len() && (!terminated || self.head.len() < self.budget) {
+            head.push_str(&line[..end]);
+            if end == line.len() && (!terminated || head.len() < self.budget) {
                 if terminated {
-                    self.head.push('\n');
+                    head.push('\n');
                 }
             } else {
                 self.overflowed = true;
-                truncate_prefix(&mut self.head, self.budget);
+                truncate_prefix(head, self.budget);
             }
         }
     }
@@ -948,26 +1114,30 @@ impl<const STREAMS: usize> Collector<STREAMS> {
     pub(in crate::tool) fn finish(mut self) -> (String, String, SavedArtifact) {
         self.output.finalize();
         let saved = self.saved();
+        let mut head = std::mem::take(&mut self.head);
         let mut notes = String::new();
         if self.overflowed {
             if self.preview && saved.is_complete() {
                 if self.bytes > self.budget.saturating_mul(2) {
-                    truncate_prefix(&mut self.head, LARGE_CELL_PREVIEW);
+                    truncate_prefix(&mut head, LARGE_CELL_PREVIEW);
                 } else {
-                    let line_start = self.head.rfind('\n').map_or(0, |i| i + 1);
-                    let end = self
-                        .head
-                        .floor_char_boundary(line_start + PARTIAL_LINE_PREVIEW);
-                    self.head.truncate(end);
+                    let line_start = head.rfind('\n').map_or(0, |i| i + 1);
+                    let end = head.floor_char_boundary(line_start + PARTIAL_LINE_PREVIEW);
+                    head.truncate(end);
                 }
             }
-            let shown = self.previous_bytes + self.head.len();
+            let shown = self.previous_bytes + head.len();
             let cell = self.cell();
             let (shown, recovery) = cell.map_or((shown, Recovery::Unsaved(cell)), |cell| {
                 self.output.storage.remember(cell, &saved, Some(shown))
             });
             let _ = writeln!(notes, "{}", truncation(shown, self.bytes, recovery));
         }
+        self.append_integrity_notes(&mut notes);
+        (head, notes, saved)
+    }
+
+    fn append_integrity_notes(&self, notes: &mut String) {
         if !self.output.complete() {
             let _ = writeln!(
                 notes,
@@ -1000,7 +1170,6 @@ impl<const STREAMS: usize> Collector<STREAMS> {
             }
             None => {}
         }
-        (self.head, notes, saved)
     }
 }
 

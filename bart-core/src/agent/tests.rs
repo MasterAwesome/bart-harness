@@ -3920,6 +3920,38 @@ async fn turn_delivers_job_notifications_arriving_during_final_reply_unless_refu
 }
 
 #[tokio::test]
+async fn chat_gets_the_job_outcome_and_storage_consequences_without_internal_errors() {
+    use crate::provider::mock::{Reply, serve};
+    let dir = TempDir::new("chat-job-storage");
+    let (provider, requests) = serve(dir.path(), vec![Reply::text("handled")]).await;
+    let mut session = session_on(provider, dir.path());
+    let started = python(&session, "bg_run(['sh', '-c', 'while [ ! -e release ]; do sleep .01; done; echo records=$((6*7)); exit 3'])").await;
+    assert!(!started.is_error(), "{}", started.text);
+    let spill = dir.path().join("spill");
+    let moved = dir.path().join("moved");
+    std::fs::rename(&spill, &moved).unwrap();
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    assert_eq!(session.jobs().settled().await, tool::Cleanup::Settled);
+    std::fs::rename(&moved, &spill).unwrap();
+    turn(&mut session, "What happened?").await;
+    session.finish().await;
+    let requests = requests.lock().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    let notice = messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|text| text.lines().any(|line| line == "records=42"))
+        .unwrap();
+    assert!(notice.contains("exit 3"));
+    assert_eq!(notice.matches("storage location missing").count(), 1);
+    assert!(notice.contains("log unavailable"));
+    assert!(notice.contains("saved result unavailable"));
+    for internal in ["os error", "_file.path", "saved prefix", "read(job["] {
+        assert!(!notice.contains(internal), "{notice}");
+    }
+}
+
+#[tokio::test]
 async fn interrupt_keeps_job_output_for_the_next_explicit_input() {
     use crate::provider::mock::{Reply, serve};
     use futures_util::FutureExt as _;
