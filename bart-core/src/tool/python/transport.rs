@@ -35,7 +35,7 @@ impl Channel {
 
 pub(super) struct CellOutput {
     marker: Vec<u8>,
-    barrier: Vec<u8>,
+    frame: Vec<u8>,
     bytes: Vec<u8>,
     pub(super) synchronized: u64,
     pub(super) ended: bool,
@@ -65,7 +65,7 @@ impl CellOutput {
     pub(super) fn new(marker: &[u8]) -> Self {
         Self {
             marker: [b"\n", marker, b"\n"].concat(),
-            barrier: [b"\0", marker, b":remaining\0"].concat(),
+            frame: [b"\0", marker, b":"].concat(),
             bytes: Vec::with_capacity(64 * 1024),
             synchronized: 0,
             ended: false,
@@ -81,27 +81,36 @@ impl CellOutput {
         collector: &mut Collector,
         stream: &mut crate::tool::live::Stream,
     ) {
-        self.take_output(|bytes| stream.render(bytes, |line, end| collector.part(line, end)));
-    }
-
-    fn take_output(&mut self, mut sink: impl FnMut(&[u8])) {
         if self.ended || self.bytes.is_empty() {
             return;
         }
         let end = memchr::memmem::find(&self.bytes, &self.marker);
         let mut data = &self.bytes[..end.unwrap_or(self.bytes.len())];
-        while let Some(at) = memchr::memmem::find(data, &self.barrier) {
-            sink(&data[..at]);
-            data = &data[at + self.barrier.len()..];
-            self.synchronized += 1;
+        let mut incomplete = false;
+        while let Some(at) = memchr::memmem::find(data, &self.frame) {
+            stream.render(&data[..at], |line, end| collector.part(line, end));
+            data = &data[at..];
+            let [kind, 0, rest @ ..] = &data[self.frame.len()..] else {
+                incomplete = true;
+                break;
+            };
+            match kind {
+                b'p' => self.synchronized += 1,
+                _ => collector.preview_boundary(*kind, stream.pending_bytes()),
+            }
+            data = rest;
         }
         let consumed = if let Some(at) = end {
-            sink(data);
+            stream.render(data, |line, end| collector.part(line, end));
             self.ended = true;
             at + self.marker.len()
+        } else if incomplete {
+            self.bytes.len() - data.len()
         } else {
-            let kept = partial(data, &self.marker).max(partial(data, &self.barrier));
-            sink(&data[..data.len() - kept]);
+            let kept = partial(data, &self.marker).max(partial(data, &self.frame));
+            stream.render(&data[..data.len() - kept], |line, end| {
+                collector.part(line, end);
+            });
             self.bytes.len() - kept
         };
         self.bytes.drain(..consumed);

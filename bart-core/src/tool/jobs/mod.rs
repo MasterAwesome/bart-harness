@@ -78,9 +78,8 @@ enum Pending {
     Plain(Notification),
     Matched {
         id: u32,
-        heading: String,
         body: String,
-        bytes: usize,
+        partial: bool,
     },
     Finished(Box<Finished>),
 }
@@ -89,19 +88,17 @@ impl Pending {
     fn render(self, grant: usize) -> Notification {
         match self {
             Self::Plain(note) => note,
-            Self::Matched {
-                id,
-                heading,
-                body,
-                bytes,
-            } => {
-                let body = if grant < bytes {
-                    bart!(Output, "preview omitted")
+            Self::Matched { id, body, partial } => {
+                let text = if grant < body.len() {
+                    format!(r#"<match job="{id}" preview="omitted"/>"#)
+                } else if body.is_empty() {
+                    format!(r#"<match job="{id}"/>"#)
                 } else {
-                    body
+                    let attr = if partial { r#" partial="true""# } else { "" };
+                    format!("<match job=\"{id}\"{attr}>\n{body}\n</match>")
                 };
                 Notification {
-                    text: format!("{heading}\n{body}").into(),
+                    text: text.into(),
                     kind: NotificationKind::JobMatched { id },
                 }
             }
@@ -201,7 +198,7 @@ fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
     for (index, item) in pending.iter().enumerate() {
         match item {
             Pending::Plain(_) => (),
-            Pending::Matched { bytes, .. } => priority.push((*bytes, index)),
+            Pending::Matched { body, .. } => priority.push((body.len(), index)),
             Pending::Finished(job) => {
                 let group = if job.report.priority || job.result_problem.is_some() {
                     &mut priority
@@ -229,9 +226,9 @@ fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
         .collect()
 }
 
-fn match_excerpt(line: &str, range: std::ops::Range<usize>, limit: usize) -> (&str, usize, usize) {
+fn match_excerpt(line: &str, range: std::ops::Range<usize>, limit: usize) -> &str {
     if line.len() <= limit {
-        return (line, 0, 0);
+        return line;
     }
     let (start, end) = if range.end <= limit {
         (0, line.floor_char_boundary(limit))
@@ -248,9 +245,7 @@ fn match_excerpt(line: &str, range: std::ops::Range<usize>, limit: usize) -> (&s
     } else {
         (range.start, line.floor_char_boundary(range.start + limit))
     };
-    let omitted_before = line[..start].chars().count();
-    let omitted_after = line[end..].chars().count();
-    (&line[start..end], omitted_before, omitted_after)
+    &line[start..end]
 }
 
 impl Jobs {
@@ -323,10 +318,6 @@ impl Jobs {
         if collector.link(id).is_err() {
             return Err(Box::new((reservation, process, collector)));
         }
-        collector.line(concat!(
-            "\n",
-            bart!(const Job, "command exited; child process output follows")
-        ));
         self.launch(state, reservation, process, collector, live, None);
         Ok(id)
     }
@@ -348,7 +339,7 @@ impl Jobs {
         job.background = true;
         let [stdout_file, stderr_file, combined_file] = process.saved_streams(&collector);
         job.capture = Some(serde_json::json!({
-            "return_code": null, "outcome": null, "timed_out": false, "state": super::process::RUNNING,
+            "return_code": null, "outcome": null, "timed_out": false, "attributes": format!(r#"id="{id}" state="running""#),
             "reference": super::output::CommandName::Job(id).reference(),
             "cleanup_error": null, "retained_job": null,
             "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file, "combined_file": combined_file,
@@ -374,12 +365,10 @@ impl Jobs {
                         if let Some(jobs) = jobs.upgrade() {
                             let mut state = jobs.state();
                             state.notifications.push(Pending::Plain(Notification {
-                                text: bart!(
-                                    Ref,
-                                    "job[{id}] command {}; child processes still run",
+                                text: format!(
+                                    r#"<job id="{id}" state="running">command {}; child processes still run</job>"#,
                                     outcome.label()
-                                )
-                                .into(),
+                                ).into(),
                                 kind: NotificationKind::JobCommandExited {
                                     id,
                                     outcome,
@@ -422,26 +411,12 @@ impl Jobs {
         else {
             return;
         };
-        let Some(regex) = pattern.take() else {
-            return;
-        };
-        let (excerpt, omitted_before, omitted_after) =
-            match_excerpt(line, range, MATCHED_LINE_BYTES);
-        let before = if omitted_before > 0 {
-            format!("[… {} chars] ", crate::tool::thousands(omitted_before))
-        } else {
-            String::new()
-        };
-        let after = if omitted_after > 0 {
-            format!(" [… {} more chars]", crate::tool::thousands(omitted_after))
-        } else {
-            String::new()
-        };
+        *pattern = None;
+        let excerpt = match_excerpt(line, range, MATCHED_LINE_BYTES);
         self.state().notifications.push(Pending::Matched {
             id,
-            heading: bart!(Ref, "job[{id}] matched {:?}", regex.as_str()),
-            body: format!("{before}{excerpt}{after}"),
-            bytes: excerpt.len(),
+            body: excerpt.to_owned(),
+            partial: excerpt.len() != line.len(),
         });
         self.changed.notify_waiters();
     }
@@ -672,7 +647,7 @@ impl Jobs {
             match result {
                 HandoffResult::Detached => {
                     self.state().notifications.push(Pending::Plain(Notification {
-                        text: bart!(Ref, "job[{id}] kept running after session exit; caller owns cleanup; subsequent stdout/stderr are discarded").into(),
+                        text: format!(r#"<job id="{id}" state="detached">caller owns cleanup; subsequent stdout/stderr are discarded</job>"#).into(),
                         kind: NotificationKind::JobDetached { id },
                     }));
                 }

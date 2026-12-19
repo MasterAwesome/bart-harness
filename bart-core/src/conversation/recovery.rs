@@ -12,7 +12,7 @@ pub(crate) struct Recovered {
 }
 
 pub(crate) const INTERRUPTED_BY_EXIT: &str =
-    "interrupted when Bart exited before a result was recorded; any effects are unknown.";
+    "<interrupted>session exited; effects unknown</interrupted>";
 
 pub(super) fn notices(history: &[Message]) -> Vec<Notification> {
     let mut finished = HashSet::new();
@@ -41,13 +41,17 @@ pub(super) fn notices(history: &[Message]) -> Vec<Notification> {
         .iter()
         .any(|message| matches!(message, Message::ToolResult(_)))
     {
-        notices.push(Notification { text: bart!(const Session, "resumed in a new process; Python state is gone, files and earlier effects remain").to_owned().into(), kind: NotificationKind::Recovery });
+        notices.push(Notification {
+            text:
+                "resumed in a new process; Python state is gone, files and earlier effects remain"
+                    .into(),
+            kind: NotificationKind::Recovery,
+        });
     }
     for job in lost {
         notices.push(Notification {
-            text: bart!(
-                Job,
-                "job[{job}] lost when Bart restarted; it may still be running"
+            text: format!(
+                r#"<job id="{job}" state="lost">may still be running after restart</job>"#
             )
             .into(),
             kind: NotificationKind::JobLost { id: job },
@@ -73,7 +77,7 @@ pub(super) fn orphaned_calls(history: &[Message], output: &str, serial_tail: boo
         if !matches!(history.get(end), Some(Message::ToolResult(_))) {
             for (offset, call) in calls.enumerate() {
                 let reason = if serial_tail && end == history.len() && offset > 0 {
-                    bart!(const NotRun, "Bart exited before this call could start")
+                    "<not-run>session exited before dispatch</not-run>"
                 } else {
                     output
                 };

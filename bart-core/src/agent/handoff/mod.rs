@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     conversation::{Estimate, Exchange},
-    history::{Checkpoint, Content, Message, is_summary},
+    history::{Checkpoint, Content, Message},
     provider,
 };
 
@@ -89,10 +89,9 @@ fn validate_window(history: &[Message]) -> Result<(), Error> {
 }
 
 pub(super) fn boundary(history: &[Message]) -> Option<usize> {
-    let last = history.iter().rposition(|m| {
-        matches!(m, Message::Assistant(_) | Message::Checkpoint(_))
-            || matches!(m, Message::Instruction(t) if is_summary(t))
-    })?;
+    let last = history
+        .iter()
+        .rposition(|m| matches!(m, Message::Assistant(_) | Message::Checkpoint(_)))?;
     let Message::Assistant(a) = &history[last] else {
         return None;
     };
@@ -190,7 +189,7 @@ fn too_large() -> Error {
 }
 
 fn prompt() -> Message {
-    Message::Instruction(format!("{}\n{SUMMARY_PROMPT}", bart!(const Summary, "request")).into())
+    Message::Instruction(format!("<summary-request>\n{SUMMARY_PROMPT}\n</summary-request>").into())
 }
 
 impl Plan {
@@ -208,7 +207,7 @@ impl Plan {
         for (index, message) in history.iter().enumerate().rev() {
             match message {
                 Message::Skill(skill) if skills.insert(&skill.path) => (),
-                Message::Instruction(t) if !is_summary(t) => (),
+                Message::Instruction(_) => (),
                 _ => continue,
             }
             if index < end {
@@ -311,21 +310,18 @@ impl Plan {
 
     fn reduced(&mut self, target: u64) -> Result<Input, Error> {
         let overhead = self.base.saturating_add(compact::estimate(&prompt()));
-        let header = bart!(
-            History,
-            "earlier conversation; original: history[{}]",
-            self.archive
-        );
+        let header = format!("<transcript history=\"history[{}]\">", self.archive);
+        let envelope = Message::Instruction(format!("{header}\n</transcript>").into());
         let room = target
             .saturating_sub(overhead)
-            .saturating_sub((header.len() as u64 + 4).div_ceil(4));
+            .saturating_sub(compact::estimate(&envelope));
         let earlier = &self.history[..self.recent.start];
         let body = self
             .transcript
             .get_or_insert_with(|| transcript::Transcript::new(earlier))
             .fit(earlier, room)
             .ok_or_else(too_large)?;
-        let message = Message::Instruction(format!("{header}\n{body}").into());
+        let message = Message::Instruction(format!("{header}\n{body}</transcript>").into());
         let tokens = overhead.saturating_add(compact::estimate(&message));
         if tokens > target {
             return Err(too_large());

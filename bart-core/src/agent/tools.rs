@@ -38,7 +38,9 @@ impl Session {
             match self.run_call(call, route, stopped, on_event).await {
                 Ok(stop) => stopped |= stop,
                 Err(error) => {
-                    let skipped = self.journal.unstarted(&bart!(NotRun, "{error}"));
+                    let skipped = self
+                        .journal
+                        .unstarted(&crate::xml::line("not-run", format!("{error}")));
                     if !skipped.is_empty() {
                         self.publish(skipped, None, on_event).await;
                     }
@@ -49,7 +51,7 @@ impl Session {
         if self.journal.calls_pending() {
             let skipped = self
                 .journal
-                .unstarted(bart!(const NotRun, "recording stopped during this group of calls"));
+                .unstarted("<not-run>recording stopped during this group of calls</not-run>");
             self.publish(skipped, None, on_event).await;
         }
         if stopped {
@@ -82,7 +84,7 @@ impl Session {
             if let Some(cancellation) = cancellation {
                 tokio::select! {
                     biased;
-                    () = cancellation.cancelled() => (Output::error(bart!(const Session, "tool request cancelled by Claude Code; earlier effects may remain").into()), false),
+                    () = cancellation.cancelled() => (Output::error("<session>tool request cancelled by Claude Code; earlier effects may remain</session>".into()), false),
                     result = execute => result,
                 }
             } else {
@@ -93,7 +95,12 @@ impl Session {
         for attachment in &mut attachments {
             attachment.route = Some(route);
             attachment.call_id = Some(call.id.clone());
-            attachment.label = format!("[Tool result {}] {}", call.id, attachment.label);
+            attachment.label = format!(
+                "<media call=\"{}\" ref=\"media[{}]\">{}</media>",
+                crate::xml::attr(&call.id),
+                attachment.number,
+                attachment.label
+            );
         }
         live.result(&output.text);
         live.finish(output.status);
@@ -135,11 +142,14 @@ impl Session {
         on_event: &mut impl Reporter,
     ) -> (Output, bool) {
         if let Err(error) = Self::check_history_size(self.journal.bytes()) {
-            return (Output::error(bart!(NotRun, "{error}")), false);
+            return (
+                Output::error(crate::xml::line("not-run", format!("{error}"))),
+                false,
+            );
         }
         if stopped {
             return (
-                Output::error(bart!(const NotRun, "an earlier review stopped this turn").into()),
+                Output::error("<not-run>an earlier review stopped this turn</not-run>".into()),
                 false,
             );
         }

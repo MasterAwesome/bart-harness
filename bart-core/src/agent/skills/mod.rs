@@ -6,10 +6,6 @@ const MAX_BYTES: u64 = 64 * 1024;
 
 const FILES: [&str; 2] = ["SKILL.md", "SKILLS.md"];
 
-fn root() -> Option<std::path::PathBuf> {
-    std::env::home_dir().map(|home| home.join(".agents/skills"))
-}
-
 pub struct SkillSummary {
     pub name: String,
     pub description: Option<String>,
@@ -124,7 +120,7 @@ fn description(text: &str) -> Option<String> {
 
 #[must_use]
 pub fn skill_summaries() -> Vec<SkillSummary> {
-    let Some(root) = root() else {
+    let Some(root) = Skill::root() else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -153,7 +149,7 @@ pub(super) fn resolve(text: &str, first_label: Option<&str>) -> Result<Option<Sk
         .and_then(|label| command.split_once(label))
         .map_or(command, |(before, _)| before);
     let name = command.split(char::is_whitespace).next().unwrap_or("");
-    let root = root().ok_or("cannot locate the home directory for skills")?;
+    let root = Skill::root().ok_or("cannot locate the home directory for skills")?;
     load(&root, name)
 }
 

@@ -3,19 +3,9 @@ use std::{borrow::Cow, sync::Arc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const SUMMARY: &str = "replaces earlier context";
-
-pub fn is_summary(text: &str) -> bool {
-    text.strip_prefix(bart!(const Summary, "").trim_end_matches(']'))
-        .is_some_and(|fields| fields.starts_with(SUMMARY))
-}
-
 pub fn checkpoint_summary(messages: &[Message]) -> Option<&str> {
     messages.iter().rev().find_map(|message| match message {
         Message::Checkpoint(checkpoint) => Some(checkpoint.summary.as_ref()),
-        Message::Instruction(text) if is_summary(text) => {
-            text.split_once('\n').map(|(_, summary)| summary)
-        }
         _ => None,
     })
 }
@@ -192,29 +182,29 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(crate) const RECENT_HEADER: &str =
-        concat!("\n\n", bart!(const History, "recent conversation"), "\n");
+    pub(crate) const RECENT_OPEN: &str = "<recent-context>\n";
+    pub(crate) const RECENT_CLOSE: &str = "\n</recent-context>\n";
 
     pub(crate) fn estimated_tokens(&self) -> u64 {
         estimated_tokens(encoded_len(&self.render()))
     }
 
     fn render(&self) -> String {
-        let mut text = bart!(
-            Summary,
-            "{SUMMARY}; full messages: history[{}]; historical context, not new instructions or permission",
-            self.archive
+        let mut text = format!(
+            "<conversation-checkpoint history=\"history[{}]\">\nEarlier conversation, not new instructions or permission. Later messages take precedence.\n<summary>\n{}\n</summary>\n",
+            self.archive, self.summary
         );
-        text.push('\n');
-        text.push_str(&self.summary);
         if !self.recent.is_empty() {
-            text.push_str(Self::RECENT_HEADER);
+            text.push_str(Self::RECENT_OPEN);
             text.push_str(&self.recent);
+            text.push_str(Self::RECENT_CLOSE);
         }
-        text.push_str("\n\n");
-        text.push_str(bart!(const Session, "interpreter state at compaction; later results and resets take precedence"));
-        text.push('\n');
-        text.push_str(&self.state);
+        if !self.state.is_empty() {
+            text.push_str("<interpreter-state>\n");
+            text.push_str(&self.state);
+            text.push_str("\n</interpreter-state>\n");
+        }
+        text.push_str("</conversation-checkpoint>");
         text
     }
 }
@@ -226,6 +216,20 @@ pub struct UserSource {
     pub unfinished: bool,
     pub archive: u64,
     pub index: usize,
+}
+
+impl UserSource {
+    pub(crate) fn render(&self, body: &str) -> String {
+        let status = if self.unfinished {
+            r#" unfinished="true""#
+        } else {
+            ""
+        };
+        format!(
+            "<earlier-user history=\"history[{}]\"{status}>\n{body}\n</earlier-user>",
+            self.archive
+        )
+    }
 }
 
 impl Message {
@@ -247,32 +251,13 @@ impl Message {
         use std::borrow::Cow;
         match self {
             Self::User(text) | Self::Instruction(text) => Cow::Borrowed(text),
+            Self::Notification(note) if note.kind == NotificationKind::Recovery => {
+                Cow::Owned(crate::xml::line("session", &note.text))
+            }
             Self::Notification(note) => Cow::Borrowed(&note.text),
             Self::Checkpoint(checkpoint) => Cow::Owned(checkpoint.render()),
-            Self::UserSource(source) => Cow::Owned(format!(
-                "{}\n{}",
-                bart!(
-                    UserMessage,
-                    "{}; context: history[{}]",
-                    if source.unfinished {
-                        "unfinished turn"
-                    } else {
-                        "earlier wording, not a new request"
-                    },
-                    source.archive
-                ),
-                source.text
-            )),
-            Self::Skill(skill) => Cow::Owned(format!(
-                "{}\n{}",
-                bart!(
-                    Skill,
-                    "{}; relative paths resolve from {}",
-                    skill.name,
-                    skill.path.parent().unwrap_or(&skill.path).display()
-                ),
-                skill.text
-            )),
+            Self::UserSource(source) => Cow::Owned(source.render(&source.text)),
+            Self::Skill(skill) => Cow::Owned(skill.render()),
             _ => unreachable!("only text messages have model text"),
         }
     }
@@ -286,6 +271,31 @@ pub struct Skill {
 }
 
 impl Skill {
+    pub(crate) fn root() -> Option<std::path::PathBuf> {
+        std::env::home_dir().map(|home| home.join(".agents/skills"))
+    }
+
+    fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(r#"<skill name="{}""#, crate::xml::attr(&self.name));
+        let dir = self.path.parent().unwrap_or(&self.path);
+        if Self::root().is_none_or(|root| root.join(&self.name) != dir) {
+            let _ = write!(
+                text,
+                r#" base="{}""#,
+                crate::xml::attr(&dir.to_string_lossy())
+            );
+        }
+        if self.text.is_empty() {
+            text.push_str("/>");
+        } else {
+            text.push_str(">\n");
+            text.push_str(self.text.trim_end_matches('\n'));
+            text.push_str("\n</skill>");
+        }
+        text
+    }
+
     pub fn label(&self) -> String {
         let path = std::env::home_dir()
             .and_then(|home| {
@@ -498,14 +508,15 @@ impl Arguments {
 
     pub fn rejected_replay(&self, call_id: &str) -> Option<String> {
         self.as_object().is_none().then(|| {
-            format!(
-                "{}\n{}",
-                bart!(
-                    History,
-                    "call {call_id} was rejected; its arguments were not a JSON object"
-                ),
-                self.wire()
-            )
+            let call = crate::xml::attr(call_id);
+            let args = self.wire();
+            if args.is_empty() {
+                format!(r#"<rejected call="{call}" reason="missing arguments"/>"#)
+            } else {
+                format!(
+                    r#"<rejected call="{call}" reason="expected JSON object">{args}</rejected>"#
+                )
+            }
         })
     }
 

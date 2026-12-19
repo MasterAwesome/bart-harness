@@ -538,7 +538,10 @@ impl Running {
         review: &mut CellReview<'_, '_>,
         timer: &mut CellTimer,
     ) -> std::io::Result<Option<End>> {
-        let room = if let PythonMessage::Call(Helper::Remaining { barrier, .. }) = message {
+        let room = if let PythonMessage::Call(
+            Helper::Remaining { barrier, .. } | Helper::Displayed { barrier, .. },
+        ) = message
+        {
             while self.emission.synchronized < barrier {
                 match time::timeout_at(timer.deadline, self.emission.read(&mut self.output)).await {
                     Ok(read) => {
@@ -552,10 +555,16 @@ impl Running {
                     Err(_) => {}
                 }
             }
-            capture
-                .collector
-                .reserve_page()
-                .saturating_sub(capture.stream.pending_bytes())
+            let pending = capture.stream.pending_bytes();
+            if let PythonMessage::Call(Helper::Displayed { ref reference, .. }) = message {
+                capture.effects.process_summaries.displayed(
+                    reference,
+                    capture.collector.position().saturating_add(pending),
+                );
+                0
+            } else {
+                capture.collector.reserve_page().saturating_sub(pending)
+            }
         } else {
             0
         };

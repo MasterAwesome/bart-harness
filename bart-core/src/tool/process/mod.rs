@@ -67,8 +67,6 @@ pub(in crate::tool) struct ProgramResult {
     pub(in crate::tool) adopted: Option<u32>,
 }
 
-pub(super) const RUNNING: &str = "running";
-
 pub(super) enum Launch {
     Session,
     SessionInput(std::sync::Arc<[u8]>),
@@ -615,9 +613,8 @@ impl ProgramResult {
     }
 
     pub(super) fn payload(self, name: super::output::CommandName) -> serde_json::Value {
-        let state = self.state();
         let mut value = serde_json::json!(self);
-        value["state"] = state.into();
+        value["attributes"] = name.attributes(self.outcome).into();
         value["reference"] = name.reference().into();
         value
     }
@@ -718,7 +715,6 @@ pub(super) struct Completion {
 
 pub(super) struct JobStatus {
     pub(super) outcome: JobOutcome,
-    pub(super) elapsed: f64,
     pub(super) timed_out: bool,
     pub(super) cancelled: bool,
     pub(super) cleanup: super::jobs::Cleanup,
@@ -729,7 +725,6 @@ impl Completion {
     pub(super) fn status(&self, result: &ProgramResult) -> JobStatus {
         JobStatus {
             outcome: result.outcome,
-            elapsed: self.elapsed,
             timed_out: result.timed_out,
             cancelled: self.cancelled,
             cleanup: if result.cleanup_error.is_some() {
@@ -763,7 +758,7 @@ impl Completion {
         if let Some(error) = save_error {
             let _ = write!(state, "; result not saved: {error}");
         }
-        live.result(&bart!(Job, "{state}"));
+        live.result(&state);
         if !self.cancelled {
             live.finish(if result.outcome == JobOutcome::Exit(0) {
                 super::Status::Succeeded

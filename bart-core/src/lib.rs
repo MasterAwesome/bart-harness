@@ -1,5 +1,4 @@
-#[macro_use]
-pub mod marker;
+mod xml;
 
 pub mod agent;
 pub mod approval;

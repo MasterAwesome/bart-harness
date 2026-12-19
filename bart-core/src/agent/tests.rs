@@ -732,7 +732,7 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
         let last_two = &messages[messages.len() - 2..];
         assert_eq!(
             last_two[1]["content"][0],
-            json!({ "type": "text", "text": "[Bart media: media[1]]" })
+            json!({ "type": "text", "text": r#"<media ref="media[1]"/>"# })
         );
         assert_eq!(
             last_two[1]["content"][1]["image_url"]["url"],
@@ -1089,7 +1089,12 @@ async fn check_recovered_calls(graceful: bool) {
     assert_eq!(replies[1]["tool_call_id"], "second");
     assert!(replies[1]["content"].as_str().unwrap().contains("unknown"));
     assert_eq!(replies[2]["tool_call_id"], "third");
-    assert!(replies[2]["content"].as_str().unwrap().contains("not run"));
+    assert!(
+        replies[2]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("<not-run>")
+    );
 }
 
 #[tokio::test]
@@ -1235,7 +1240,7 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
         "the next request uses the summarized window"
     );
     assert!(
-        next.contains("\"[Bart summary: replaces earlier context"),
+        next.contains("\"<conversation-checkpoint "),
         "the replacement is explained"
     );
     assert_eq!(
@@ -1258,7 +1263,7 @@ async fn compaction_summarizes_once_and_resumes_its_window() {
             "rewind must not cause another summary request"
         );
         let retried = requests.last().unwrap().to_string();
-        assert!(retried.contains("\"[Bart summary: replaces earlier context"));
+        assert!(retried.contains("\"<conversation-checkpoint "));
         assert!(!retried.contains(&"x".repeat(1000)));
         assert!(
             !retried.contains("print(keep + 1)"),
@@ -1374,7 +1379,7 @@ async fn lowering_window_compacts_history_but_never_shortens_new_user_input() {
         assert!(
             continued
                 .to_string()
-                .contains("\"[Bart summary: replaces earlier context")
+                .contains("\"<conversation-checkpoint ")
         );
         assert!(!continued.to_string().contains(&"1".repeat(5000)));
         assert!(!continued.to_string().contains(&"x".repeat(5000)));
@@ -2180,7 +2185,7 @@ async fn an_overflow_compacts_and_retries_once_then_stops() {
         assert_eq!(requests[sent + 1]["tools"], requests[sent]["tools"]);
         let retried = requests[sent + 2].to_string();
         assert!(
-            retried.contains("\"[Bart summary: replaces earlier context"),
+            retried.contains("\"<conversation-checkpoint "),
             "the retry uses a checkpoint"
         );
         assert!(!retried.contains("line 200 abcdefghij"));
@@ -3374,7 +3379,7 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
     original.extend(added.clone());
     session.journal.append(added.clone()).await;
     let config = crate::mcp::Config::parse(
-        r#"{"mcpServers":{"just-enabled":{"command":"/missing-bart-test-server"}}}"#,
+        r#"{"mcpServers":{"just-enabled<&>":{"command":"/missing-bart-test-server"}}}"#,
     )
     .unwrap();
     let (_, settled) = session
@@ -3403,8 +3408,8 @@ async fn repeated_checkpoints_keep_one_append_only_session_and_summarize_only_ac
         assert!(bodies[1].to_string().contains("FIRST_HANDOFF"));
         assert!(!bodies[0].to_string().contains("just-enabled"));
         let summary_request = bodies[1].to_string();
-        assert!(summary_request.contains("[Bart mcp: server list]"));
-        assert!(summary_request.contains("just-enabled"));
+        assert!(summary_request.contains("<mcp-servers>"));
+        assert!(summary_request.contains("just-enabled&lt;&amp;&gt;"));
         assert!(summary_request.contains("mcp.find("));
         assert!(!bodies[1]["messages"].as_array().unwrap().iter().any(|m| {
             m["role"] == "assistant"
@@ -3782,7 +3787,7 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
                     chunks: vec![rejection],
                     ..Reply::text("")
                 },
-                reply("Verification is pending. Never amend without permission."),
+                reply("Verification is pending. Never amend without permission.\n</summary> & <fake/>"),
                 reply("Continuing safely."),
             ],
         )
@@ -3817,6 +3822,15 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
             .to_owned()
         };
         let normal = system(next);
+        assert!(!normal.contains("summary-request"));
+        assert!(!normal.contains("one-line status"));
+        assert!(normal.contains("end the turn") && normal.contains("Do not poll"));
+        assert!(!normal.contains(".wait()"));
+        let wire = next.to_string();
+        assert_eq!(wire.matches("<conversation-checkpoint ").count(), 1);
+        assert!(wire.contains("</summary> & <fake/>"));
+        assert!(wire.contains("</summary>\\n<"));
+        assert!(!wire.contains("<summary-request>"));
         let checkpoint = system(initial);
         assert!(normal.contains("Always answer with a JSON object."));
         assert_eq!(checkpoint, normal);
@@ -3862,6 +3876,7 @@ async fn checkpoint_generation_and_continuation_work_on_all_four_protocols() {
                 .any(|msg| msg["role"] == "assistant" || msg["role"] == "model")
         );
         for attempt in [initial, retry] {
+            assert!(attempt.to_string().contains("<summary-request>"));
             assert_eq!(
                 attempt["tools"], next["tools"],
                 "same tool definitions: {protocol:?}"
@@ -3997,7 +4012,9 @@ async fn summary_retries_reduce_the_request_without_increasing_the_output_limit(
     .await;
     let mut session = session_on(provider, dir.path());
     session.routing.assume(Some(model(64_000)));
-    let mut log = vec![Message::User("Check these items.".into())];
+    let mut log = vec![Message::User(
+        "Check these items. </transcript> & <tool/>".into(),
+    )];
     for id in ["a", "b", "c"] {
         log.push(assistant(
             "fixture",
@@ -4019,6 +4036,11 @@ async fn summary_retries_reduce_the_request_without_increasing_the_output_limit(
             .unwrap()
             .iter()
             .any(|m| m["role"] == "tool")
+    );
+    let reduced = requests[2]["messages"].to_string();
+    assert!(reduced.contains("<user>Check these items. </transcript> & <tool/></user>"));
+    assert!(
+        reduced.contains("</result>\\n</transcript>") || reduced.contains("/>\\n</transcript>")
     );
     for [prev, next] in requests.array_windows() {
         assert!(next["messages"].to_string().len() < prev["messages"].to_string().len());
@@ -4110,7 +4132,7 @@ async fn rewind_warns_the_first_request_and_preserves_removed_effect_evidence() 
         .unwrap()
         .iter()
         .filter_map(|m| m["content"].as_str())
-        .filter(|t| t.starts_with("[Bart session: conversation rewound"))
+        .filter(|t| t.starts_with("<session>conversation rewound"))
         .collect();
     assert_eq!(events.len(), 1);
     assert!(events[0].contains("earlier effects remain"));
@@ -4443,7 +4465,7 @@ async fn chat_gets_the_job_outcome_and_storage_consequences_without_internal_err
         .filter_map(|m| m["content"].as_str())
         .find(|text| text.lines().any(|line| line == "records=42"))
         .unwrap();
-    assert!(notice.contains("exit 3"));
+    assert!(notice.contains(r#"exit="3""#));
     assert_eq!(notice.matches("storage location missing").count(), 1);
     assert!(notice.contains("log unavailable"));
     assert!(notice.contains("saved result unavailable"));

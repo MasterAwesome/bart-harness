@@ -446,7 +446,9 @@ async fn skill_commands_attach_only_at_the_prefix_and_errors_send_no_request() {
             .unwrap()
             .iter()
             .filter_map(|m| m["content"].as_str())
-            .any(|text| text.starts_with("[Bart skill: fixture-skill; ") && text.ends_with(body))
+            .any(|text| text.starts_with("<skill name=\"fixture-skill\">")
+                && text.contains(body)
+                && text.ends_with("</skill>"))
     );
     assert!(
         !messages[0]["content"]
@@ -515,7 +517,7 @@ async fn skill_contents_count_toward_the_attachment_budget_before_a_turn_starts(
             .any(|message| {
                 message["content"]
                     .as_str()
-                    .is_some_and(|body| body.starts_with("[Bart skill: fixture-skill; "))
+                    .is_some_and(|body| body.starts_with("<skill name=\"fixture-skill\">"))
             })
     );
 }
@@ -631,10 +633,10 @@ async fn invalid_steering_preserves_the_turn_and_accepted_skills_keep_their_cont
     let bodies: Vec<_> = messages
         .iter()
         .filter_map(|m| m["content"].as_str())
-        .filter(|text| text.starts_with("[Bart skill: broken; "))
+        .filter(|text| text.starts_with("<skill name=\"broken\">"))
         .collect();
     assert_eq!(bodies.len(), 1);
-    assert!(bodies[0].ends_with("original skill body"));
+    assert!(bodies[0].contains("original skill body"));
 }
 
 #[tokio::test]

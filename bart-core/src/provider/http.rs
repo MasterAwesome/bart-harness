@@ -275,6 +275,10 @@ mod tests {
         };
         let chat = encode(HttpProtocol::Chat);
         assert!(chat.get("tool_choice").is_none(), "{chat}");
+        assert_eq!(
+            chat["messages"],
+            serde_json::json!([{"role": "user", "content": "hi"}])
+        );
         let messages = encode(HttpProtocol::Messages);
         let gemini = encode(HttpProtocol::Gemini);
         for blocks in [

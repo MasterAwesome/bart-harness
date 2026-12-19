@@ -60,6 +60,7 @@ with open(os.devnull, "rb") as null:
     os.dup2(null.fileno(), 0)
 os.dup2(2, 1)
 sys.stdout = os.fdopen(1, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
+_preview_stream = sys.stdout
 sys.stderr = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
 _diagnostics = os.fdopen(2, "w", buffering=1, encoding="utf-8", errors="replace", closefd=False)
 
@@ -184,7 +185,7 @@ def _call(name, **arguments):
         if "error" in reply:
             raise BartError(reply["error"])
         return reply["result"]
-    if name in ("web_search", "mcp_batch", "media", "job", "remaining", "run_numbers", "run_read", "run_export"):
+    if name in ("web_search", "mcp_batch", "media", "job", "remaining", "displayed", "run_numbers", "run_read", "run_export"):
         return invoke()
     if name in ("run", "background"):
         argv = arguments["argv"]
@@ -316,23 +317,33 @@ _RUN_PREVIEW = (24 * 1024, 6 * 1024)
 _DIAGNOSTIC = re.compile(rb"(?im)\berror(?:\[[A-Z]\d+\])?:|^FAILED |^Traceback \(most recent call last\):")
 
 
-def _bart(kind, fields):
-    fields = str(fields).replace("\n", " ").replace("\r", " ")
-    return f"[Bart {kind}: {fields}]" if kind else f"[Bart {fields}]"
+_invalid_xml = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
-def _line_preview(line, kind, access):
+def _attr(text):
+    text = _invalid_xml.sub("�", text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace('"', "&quot;").replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;")
+
+
+def _frame(kind):
+    if sys.stdout is _preview_stream:
+        sys.stdout.flush()
+        os.write(2, b"\0" + MARKER + b":" + kind + b"\0")
+
+
+def _line_preview(line, index, *, numbered=False):
     if len(line) <= 8192:
-        return line
+        return f"{index}|{line}" if numbered and index is not None else line
     edge = 768
-    marker = _bart(kind, f"{len(line) - 2 * edge} characters omitted, {access}")
-    return f"{line[:edge]} …{marker}… {line[-edge:]}"
+    row = index if index is not None else "?"
+    return (f"{row}:1-{edge}|{line[:edge]}\n"
+            f"{row}:{len(line) - edge + 1}-{len(line)}|{line[-edge:]}")
 
 
 class Result:
     """A command result with an attributed display and complete stream accessors."""
 
-    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, state, combined_file, packed=None):
+    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, attributes, combined_file, packed=None):
         self.return_code = return_code
         def saved(data, stream, field):
             ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("cell[")
@@ -352,7 +363,7 @@ class Result:
                               if packed is not None else None)
         self._display_size = packed
         self._reference = reference
-        self._state = state
+        self._attributes = attributes
         self._head = None
         self._tail = None
 
@@ -392,57 +403,58 @@ class Result:
     def _kind(self):
         return "job" if self._reference.startswith("job[") else "run"
 
-    def _log_access(self):
-        if self._kind() == "job":
-            return f"read({self._reference})"
-        return f"{self._reference}.read_text()"
+    def _incomplete(self):
+        return (self._output["completeness"] != "complete" or self.stdout_file.incomplete is not None
+                or self.stderr_file.incomplete is not None or self.output_file.incomplete is not None)
 
-    def _heading(self, flags=()):
-        if (self._output["completeness"] != "complete"
-                or self.stdout_file.incomplete is not None or self.stderr_file.incomplete is not None):
-            flags = [*flags, "incomplete capture; partial output"]
-        return _bart(None, "; ".join([f"{self._reference} {self._state}", *flags]))
+    def _view_parts(self, *, error=False, display=False):
+        result = self._snapshot()
+        kind = result._kind()
+        attrs = result._attributes
+        head, tail = getattr(self, "_head", None), getattr(self, "_tail", None)
+        if result._incomplete():
+            attrs += ' incomplete="true"'
+        try:
+            with result._open_display() as file:
+                size = os.fstat(file.fileno()).st_size if result._display_size is None else result._display_size
+                limit, edge = ((2 * _ERROR_EDGE, _ERROR_EDGE) if error else
+                               _JOB_PREVIEW if kind == "job" else _RUN_PREVIEW)
+                if not error and (head is not None or tail is not None):
+                    text, flags = self._slice_view(file, head, tail)
+                    attrs += flags
+                elif size > limit:
+                    text = result._excerpt(file, size, edge)
+                else:
+                    text = file.read(size).decode("utf-8", errors="backslashreplace").removesuffix("\n")
+                if (size <= edge and isinstance(text, str) and result.return_code == 0 and not result.timed_out
+                        and attrs == result._attributes and result._reference.startswith(f"cell[{_activity_cell}].run[")):
+                    attrs = 'exit="0"'
+        except OSError as exc:
+            attrs += ' output="unavailable"'
+            text = _reason(exc)
+        if not text:
+            yield f"<{kind} {attrs}/>"
+            return
+        yield f"<{kind} {attrs}>"
+        if isinstance(text, str):
+            yield f"\n{text}\n"
+        else:
+            yield "\n"
+            for name, body in text:
+                if display:
+                    _frame(name[0].encode("ascii"))
+                yield f"<{name}>\n{body}\n</{name}>\n" if body else f"<{name}/>\n"
+                if display:
+                    _frame(b"e")
+        yield f"</{kind}>"
 
     def _open_display(self):
         if self._display_view is not None:
             return self._display_view.open()
         return pathlib.Path(self._output["path"]).open("rb")
 
-    def _view_parts(self):
-        result = self._snapshot()
-        head, tail = getattr(self, "_head", None), getattr(self, "_tail", None)
-        try:
-            file = result._open_display()
-        except OSError as error:
-            yield result._heading(["output unavailable"]) + "\n" + _reason(error)
-            return
-        with file:
-            if head is not None or tail is not None:
-                text, flags = self._slice_view(file, result, head, tail)
-                yield result._heading(flags)
-                if text is not None:
-                    yield "\n" + text
-                return
-            yield result._heading()
-            remaining = (os.fstat(file.fileno()).st_size if result._display_size is None
-                         else result._display_size)
-            limit, edge = _JOB_PREVIEW if result._kind() == "job" else _RUN_PREVIEW
-            if remaining > limit:
-                yield "\n" + result._excerpt(file, remaining, edge)
-                return
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
-            if remaining:
-                yield "\n"
-            while remaining:
-                part = file.read(min(_CHUNK, remaining))
-                if not part:
-                    break
-                remaining -= len(part)
-                yield decoder.decode(part)
-            yield decoder.decode(b"", final=True)
-
     @staticmethod
-    def _slice_view(file, result, head, tail):
+    def _slice_view(file, head, tail):
         head_lines = []
         tail_lines = collections.deque(maxlen=tail) if tail is not None else None
         total = 0
@@ -453,37 +465,42 @@ class Result:
             if tail_lines is not None:
                 tail_lines.append(raw)
         if not total:
-            return None, ()
+            return "", ""
 
-        def decode(rows):
-            kind = result._kind()
-            access = f"filter {result._log_access()}"
-            text = "".join(_line_preview(raw.decode("utf-8", errors="backslashreplace"), kind, access)
-                           for raw in rows)
-            if text.endswith("\r\n"):
-                return text[:-2]
-            if text.endswith("\n"):
-                return text[:-1]
-            return text
+        def decode(rows, first=1):
+            return "\n".join(
+                _line_preview(raw.decode("utf-8", errors="backslashreplace").removesuffix("\n").removesuffix("\r"), index)
+                for index, raw in enumerate(rows, first)
+            )
 
         extra = total - len(head_lines)
         tail_part = list(tail_lines or ())[-extra:] if extra else []
-        omitted = extra - len(tail_part)
-        if not omitted:
-            return decode(head_lines + tail_part), ()
-        gap = f"{omitted} {'line' if omitted == 1 else 'lines'} omitted"
-        if head_lines and tail_part:
-            return "\n".join([decode(head_lines), _bart(None, gap), decode(tail_part)]), ()
-        if head_lines:
-            return decode(head_lines), [f"last {gap}"]
+        if extra == len(tail_part):
+            return decode(head_lines + tail_part), ""
         if tail_part:
-            return decode(tail_part), [f"first {gap}"]
-        return None, [gap]
+            last = decode(tail_part, total - len(tail_part) + 1)
+            if head_lines:
+                return [("head", decode(head_lines)), ("tail", last)], ""
+            return last, f' tail="{len(tail_part)}"'
+        if head_lines:
+            return decode(head_lines), f' head="{len(head_lines)}"'
+        return "", f' omitted-lines="{total}"'
 
     def _display(self):
-        for part in self._view_parts():
-            sys.stdout.write(part)
-        sys.stdout.write("\n")
+        parts = self._view_parts(display=True)
+        first = next(parts)
+        _frame(b"j" if self._kind() == "job" else b"c")
+        try:
+            sys.stdout.write(first)
+            if (sys.stdout is _preview_stream and not isinstance(self, Job)
+                    and (self.return_code != 0 or self.timed_out or self.cleanup_error is not None
+                         or self.retained_job is not None or self._incomplete())):
+                _call("displayed", reference=self._reference, barrier=_barrier())
+            for part in parts:
+                sys.stdout.write(part)
+            sys.stdout.write("\n")
+        finally:
+            _frame(b"e")
 
     def _excerpt(self, file, size, edge):
         head_raw = file.read(edge)
@@ -506,16 +523,7 @@ class Result:
 
         head_txt = head_txt.rstrip("\r\n")
         tail_txt = tail_raw.decode("utf-8", errors="backslashreplace").strip("\n")
-        parts = [head_txt]
-
-        access = f"; {self._log_access()}"
-
-        def omit(count):
-            nonlocal access
-            if count:
-                parts.append(_bart(None, f"{count} bytes omitted{access}"))
-                access = ""
-
+        parts = [("head", head_txt)]
         if self.return_code not in (None, 0):
             file.seek(head_end)
             middle = file.read(min(tail_start - head_end, 512 * 1024))
@@ -529,28 +537,12 @@ class Result:
                 while middle[start] & 0xC0 == 0x80:
                     start += 1
                 decoder = codecs.getincrementaldecoder("utf-8")(errors="backslashreplace")
-                omit(start)
-                parts.append(decoder.decode(middle[start:end]).rstrip("\r"))
-                head_end += end - len(decoder.getstate()[0])
-        omit(tail_start - head_end)
-        parts.append(tail_txt)
-        return "\n".join(filter(None, parts))
+                parts.append(("diagnostic", decoder.decode(middle[start:end]).rstrip("\r")))
+        parts.append(("tail", tail_txt))
+        return parts
 
     def _view(self):
-        result = self._snapshot()
-        flags = []
-        try:
-            with result._open_display() as file:
-                size = (os.fstat(file.fileno()).st_size if result._display_size is None
-                        else result._display_size)
-                if size <= 2 * _ERROR_EDGE:
-                    text = file.read(size).decode("utf-8", errors="backslashreplace").rstrip("\n")
-                else:
-                    text = result._excerpt(file, size, _ERROR_EDGE)
-        except OSError as error:
-            flags.append("output unavailable")
-            text = _reason(error)
-        return result._heading(flags) + ("\n" + text if text else "")
+        return "".join(self._view_parts(error=True))
 
     def __bool__(self):
         code = self._snapshot().return_code
@@ -627,6 +619,9 @@ class Job(Result):
         self.command = command
         self._launch_cell = launch_cell
 
+    def _kind(self):
+        return "job"
+
     def _saved_path(self):
         return _saved(f"job-{self.id}.log", f"job[{self.id}]")
 
@@ -651,7 +646,7 @@ class Job(Result):
         result = _call("kill", job=self.id)
         if result is not None:
             _changed[result] = None
-            print(result)
+            print(f'<job id="{self.id}" state="cancel-requested">effects unknown</job>')
 
 
 def _job(number):
@@ -732,7 +727,17 @@ class _Remaining(Text):
 
     def __str__(self):
         text = str.__str__(self)
+        if not self.notice:
+            return text
         return text + ("\n" if text and not text.endswith("\n") else "") + self.notice
+
+
+def _barrier():
+    global _remaining_barrier
+    _diagnostic()
+    _remaining_barrier += 1
+    os.write(2, b"\0" + MARKER + b":p\0")
+    return _remaining_barrier
 
 
 class Cell:
@@ -745,11 +750,7 @@ class Cell:
         return f"cell[{self._number}]"
 
     def remaining(self):
-        global _remaining_barrier
-        _diagnostic()
-        _remaining_barrier += 1
-        os.write(2, b"\0" + MARKER + b":remaining\0")
-        return _Remaining(**_call("remaining", cell=self._number, barrier=_remaining_barrier))
+        return _Remaining(**_call("remaining", cell=self._number, barrier=_barrier()))
 
     @property
     def code(self):
@@ -804,10 +805,8 @@ def whoami():
 
 
 def _background(argv, notify, env, **options):
-    result = Job(**_call("background", argv=_argv(argv), notify=notify,
-                        env={} if env is None else dict(env), **options), launch_cell=_activity_cell)
-    _diagnostic(_bart(None, f"job[{result.id}] started"))
-    return result
+    return Job(**_call("background", argv=_argv(argv), notify=notify,
+                       env={} if env is None else dict(env), **options), launch_cell=_activity_cell)
 
 
 def bg_run(argv, *, notify=None, cwd=None, env=None):
@@ -929,6 +928,13 @@ def _open_regular(path, *, missing_ok=False):
     return os.fdopen(fd, "rb", buffering=_CHUNK), info
 
 
+def _file_attr(name):
+    name = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in name)
+    if len(name) > 64:
+        return f'file-start="{_attr(name[:20])}" file-end="{_attr(name[-36:])}"'
+    return f'file="{_attr(name)}"'
+
+
 class _ReadText(Text):
     def __new__(cls, text, name, first, total, counted_all):
         value = super().__new__(cls, text)
@@ -940,15 +946,18 @@ class _ReadText(Text):
 
     def _view_parts(self, *, preview=False):
         name, first, total, counted_all = self._view
+        tag = f'<read {_file_attr(name)}'
         if not self:
-            status = "empty file (exists, 0 bytes)" if counted_all and total == 0 else "no lines in requested range"
-            yield _bart("read", f"{name}: {status}")
+            if total:
+                tag += f' state="out-of-range" lines="{total}"'
+            elif not counted_all:
+                tag += ' limit="0"'
+            yield tag + "/>"
             return
-        count = self.count("\n") + (not self.endswith("\n"))
         if first is None:
-            yield _bart("read", f"{name}:tail ({count} lines)")
-        else:
-            yield _bart("read", f"{name}:{first}-{first + count - 1}")
+            count = self.count("\n") + (not self.endswith("\n"))
+            tag += f' tail="{count}"'
+        yield tag + ">"
         start = 0
         index = first
         while start < len(self):
@@ -957,21 +966,26 @@ class _ReadText(Text):
                 end = len(self)
             row = self[start:end].removesuffix("\r")
             if preview:
-                row = _line_preview(row, "read", "assign the read result for full text")
-            if index is None:
-                yield f"\n{row}"
-            else:
-                yield f"\n{index}|{row}"
+                row = _line_preview(row, index, numbered=True)
+            elif index is not None:
+                row = f"{index}|{row}"
+            yield f"\n{row}"
+            if index is not None:
                 index += 1
             start = end + 1
+        yield "\n</read>"
 
     def __repr__(self):
         return "".join(self._view_parts())
 
     def _display(self):
-        for part in self._view_parts(preview=True):
-            sys.stdout.write(part)
-        sys.stdout.write("\n")
+        _frame(b"r")
+        try:
+            for part in self._view_parts(preview=True):
+                sys.stdout.write(part)
+            sys.stdout.write("\n")
+        finally:
+            _frame(b"e")
 
 
 def _range_limit_error():
@@ -1127,7 +1141,9 @@ def read(path, offset=1, limit=None):
     try:
         file, info = _open_regular(path, missing_ok=True)
         if file is None:
-            sys.stdout.write(_bart("read", f"{name}: file or symlink target not found{_nearby(path, info)}") + "\n")
+            nearby = _nearby(path, info).removeprefix("; ")
+            tag = f'<read {_file_attr(name)} state="missing"'
+            print(f"{tag}>{nearby}</read>" if nearby else f"{tag}/>")
             return None
         with file:
             prefix = file.peek(4096)[:4096]
@@ -1168,16 +1184,13 @@ def read(path, offset=1, limit=None):
             else:
                 data, first, total, counted_all = _read_forward(file, path, info.st_size, offset, limit)
     except OSError as error:
-        raise BartError(f"cannot read {path}: {_reason(error)}") from None
+        raise BartError(f"cannot read {name}: {_reason(error)}") from None
     if b"\0" in data:
-        raise BartError(f"{path} contains NUL bytes; read expects UTF-8 text")
+        raise BartError(f"{name} contains NUL bytes; read expects UTF-8 text")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        raise BartError(f"{path} is not valid UTF-8 text") from None
-    name = "".join(c if c.isprintable() else ascii(c)[1:-1] for c in name)
-    if len(name) > 56:
-        name = name[:19] + "…" + name[-36:]
+        raise BartError(f"{name} is not valid UTF-8 text") from None
     return _ReadText(text, name, first, total, counted_all)
 
 
@@ -1549,7 +1562,9 @@ def _ambiguous(text, old, found, begin, end, within):
     lines = [text.count("\n", 0, at) + 1 for at in found[:MAX_MATCH_LINES]]
     labels = ("first", "second", "third", "fourth")
     if count > len(labels) or len(set(lines)) != count:
-        where = ", ".join(map(str, lines)) + (", …" if count > len(lines) else "")
+        where = ", ".join(map(str, lines))
+        if count > len(lines):
+            return f"{count} matches; first {len(lines)} at lines {where}; include unique context"
         return f"{count} matches at lines {where}; include unique context"
     span = old.removesuffix("\n").count("\n")
     choices = ["Choose one:"]
@@ -1580,8 +1595,9 @@ def _closest_line_hint(text, old, begin, end):
             best_ratio, best_no, best_line = ratio, base_line + offset, line
     if not best_no:
         return ""
-    snippet = best_line if len(best_line) <= 120 else best_line[:119] + "…"
-    return f"; closest line {best_no}: {snippet!r}"
+    if len(best_line) > 120:
+        return f"; closest line {best_no} starts with {best_line[:120]!r}"
+    return f"; closest line {best_no}: {best_line!r}"
 
 
 def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
@@ -1706,7 +1722,7 @@ class _ReadMedia(os.PathLike):
         saved = pathlib.Path(self.path)
         match = re.fullmatch(r"media-([0-9]+)", saved.stem)
         name = f"media[{match[1]}]" if saved.parent == _SAVED and match else self.path
-        _call("media", label=_bart("media", name), data=base64.b64encode(self.data).decode("ascii"))
+        _call("media", label=name, data=base64.b64encode(self.data).decode("ascii"))
 
 
 class Mcp:
@@ -1728,9 +1744,10 @@ class Mcp:
         return self._invoke(server, tool, arguments, inline_media=False)
 
     @staticmethod
-    def _format_view(target, parts):
-        header = _bart("mcp", target)
-        return Text("\n".join(filter(None, (header, *parts))))
+    def _format_view(target, parts, index=None):
+        slot = "" if index is None else f' index="{index}"'
+        body = "\n".join(filter(None, parts))
+        return Text(f'<mcp target="{_attr(target)}"{slot}>\n{body}\n</mcp>')
 
     @staticmethod
     def _json_view(value):
@@ -1778,7 +1795,7 @@ class Mcp:
             for request, row in zip(pending, reply, strict=True):
                 index = request["index"]
                 if notes := row.pop("notes", None):
-                    _diagnostic(self._format_view(f"[{index}] {row['target']}", notes))
+                    _diagnostic(self._format_view(row["target"], notes, index))
                 if row["status"] != "not_sent":
                     _changed[f"called MCP tool {row['target']}"] = None
                 rows[index] = row
@@ -1794,8 +1811,7 @@ class Mcp:
                 str.encode(value)
             except UnicodeEncodeError:
                 raise BartError(f"mcp.find {name} must be valid UTF-8") from None
-        result = _call("mcp_find", scope=scope, query=query)
-        print(f"{_bart('mcp', 'find')}\n{result}")
+        print(_call("mcp_find", scope=scope, query=query))
 
 
 _inventory_json_dumps = json.dumps
@@ -2022,7 +2038,7 @@ def restore():
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
             del namespace[name]
-        _diagnostic("\n" + _bart("cell", f"cell[{_activity_cell}] helper bindings removed; {', '.join(rebound)} are built-ins"))
+        _diagnostic(f'\n<cell id="{_activity_cell}">helper bindings removed; {", ".join(rebound)} are built-ins</cell>')
 
 
 class _CellStackSummary(traceback.StackSummary):
@@ -2047,7 +2063,7 @@ class _CellStackSummary(traceback.StackSummary):
             return super().format_frame_summary(frame, **kwargs)
         lines = textwrap.dedent(segment).lstrip().split("\n")
         if len(lines) > 6:
-            lines = [*lines[:3], "...", *lines[-3:]]
+            lines = [f"{frame.lineno + i}|{lines[i]}" for i in (*range(3), *range(len(lines) - 3, len(lines)))]
         header = super().format_frame_summary(traceback.FrameSummary(
             frame.filename, frame.lineno, frame.name, lookup_line=False, line=""), **kwargs)
         return header + textwrap.indent("\n".join(lines), "    ") + "\n"
@@ -2133,10 +2149,12 @@ def execute_cell(code, diffs, cell_number):
                 and failure.name in sys.stdlib_module_names):
             text = f"{text.rstrip()}. Did you forget to import '{failure.name}'?\n"
         if isinstance(failure, ModuleNotFoundError) and failure.name:
-            text += _bart("Python", f"{sys.executable} ({sys.version.split()[0]}). Check optional modules with importlib.util.find_spec(name).") + "\n"
+            text += f'<python executable="{_attr(sys.executable)}" version="{_attr(sys.version.split()[0])}"/>\n'
         if not attributed:
-            _diagnostic(_bart("cell", f"cell[{cell_number}] failed"))
+            _diagnostic(f'<cell id="{cell_number}" state="failed"/>')
         _diagnostic(text)
+        if type(failure) is RunError:
+            _call("displayed", reference=failure.result._reference, barrier=_barrier())
         return True
     finally:
         _in_cell = False
@@ -2163,7 +2181,7 @@ while line := _read_line():
                 helpers[name] = _optional_helpers[name]
         failed = execute_cell(request["code"], request["diffs"], request["cell"])
     except KeyboardInterrupt:
-        _diagnostic(_bart("cell", f"cell[{request['cell']}] interrupted"))
+        _diagnostic(f'<cell id="{request["cell"]}" state="interrupted"/>')
         failed = True
     restore()
     _diagnostic()

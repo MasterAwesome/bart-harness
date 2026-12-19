@@ -39,7 +39,8 @@ use crate::{
     tool::{self, Confinement, Context},
 };
 
-const INTERRUPTED: &str = "interrupted before a result was recorded; any effects are unknown. Python state is kept unless the next result reports a restart.";
+const INTERRUPTED: &str =
+    "<interrupted>effects unknown; Python state kept unless a restart is reported</interrupted>";
 const WAKE_COALESCING: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
@@ -504,7 +505,7 @@ impl Session {
         self.report_jobs(&mut on_event).await;
         self.context.reset_python();
         self.push(Message::Notification(Notification {
-            text: bart!(Session, "conversation rewound; Python state is gone, files and earlier effects remain; {}; {evidence}", cleanup.notice()).into(),
+            text: format!("conversation rewound; Python state is gone, files and earlier effects remain; {}; {evidence}", cleanup.notice()).into(),
             kind: NotificationKind::Recovery,
         }), &mut on_event).await;
         self.settle_recording_with(&mut on_event).await;
@@ -617,8 +618,7 @@ impl Session {
         };
         self.push(
             Message::Notification(Notification {
-                text: bart!(
-                    Session,
+                text: format!(
                     "sandbox settings changed; {interpreter}; {}",
                     cleanup.notice()
                 )

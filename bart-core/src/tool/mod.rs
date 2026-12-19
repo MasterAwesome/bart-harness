@@ -1,4 +1,5 @@
 use std::{
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -431,9 +432,12 @@ pub(crate) async fn run(
     match call.name.as_str() {
         python::NAME => match call.arguments.json() {
             Some(arguments) => python::call(arguments, &call.id, context, live, gate).await,
-            None => Output::error("invalid arguments: not valid JSON".into()),
+            None => Output::error("<not-run>invalid arguments: not valid JSON</not-run>".into()),
         },
-        other => Output::error(format!("no tool named {other}")),
+        other => Output::error(crate::xml::line(
+            "not-run",
+            format!("no tool named {other}"),
+        )),
     }
 }
 
@@ -455,44 +459,37 @@ pub struct Output {
 }
 
 pub async fn deliver(output: &mut Output, context: &Context) -> Vec<crate::history::Media> {
-    use std::fmt::Write as _;
     let prefix = match output.prefix_len {
         Some(end) => output.text[..end].to_owned(),
         None => std::mem::take(&mut output.text),
     };
-    if !context.modalities().any_input() && !output.media.is_empty() {
-        output.media.clear();
+    let modes = context.modalities();
+    let mut media = Vec::new();
+    for (index, image) in std::mem::take(&mut output.media).into_iter().enumerate() {
+        let problem = if modes.any_input() {
+            let allowed = modes.require_input(image.media_type());
+            match context.save_media(image).await {
+                Ok(file) => match allowed {
+                    Ok(()) => {
+                        media.push(file);
+                        continue;
+                    }
+                    Err(reason) => format!("saved as media[{}]; {reason}", file.number),
+                },
+                Err(error) => format!("not saved; {error}"),
+            }
+        } else {
+            "this model cannot see media".to_owned()
+        };
         if !output.notes.is_empty() && !output.notes.ends_with('\n') {
             output.notes.push('\n');
         }
-        output
-            .notes
-            .push_str(bart!(const Media, "not shown; this model cannot see media"));
-    }
-    let mut media = Vec::new();
-    for image in std::mem::take(&mut output.media) {
-        let allowed = context.modalities().require_input(image.media_type());
-        match context.save_media(image).await {
-            Ok(file) => match allowed {
-                Ok(()) => media.push(file),
-                Err(reason) => {
-                    if !output.notes.is_empty() && !output.notes.ends_with('\n') {
-                        output.notes.push('\n');
-                    }
-                    let _ = write!(
-                        output.notes,
-                        "{}",
-                        bart!(Media, "media[{}] saved locally; {reason}", file.number)
-                    );
-                }
-            },
-            Err(error) => {
-                if !output.notes.is_empty() && !output.notes.ends_with('\n') {
-                    output.notes.push('\n');
-                }
-                let _ = write!(output.notes, "{}", bart!(Media, "not shown; {error}"));
-            }
-        }
+        let _ = write!(
+            output.notes,
+            r#"<media attachment="{}" shown="false">{}</media>"#,
+            index + 1,
+            crate::xml::text(problem)
+        );
     }
     let prefix = fit(
         prefix,
@@ -569,7 +566,7 @@ impl Artifacts {
             media_type: file.media_type().into(),
             byte_len: file.bytes().len(),
             label: if file.label.is_empty() {
-                bart!(Media, "media[{number}]")
+                format!(r#"<media ref="media[{number}]"/>"#)
             } else {
                 file.label
             },
@@ -623,11 +620,11 @@ impl Output {
     }
 
     #[must_use]
-    pub(crate) fn error(text: String) -> Self {
+    pub(crate) fn error(notes: String) -> Self {
         Self {
-            notes: String::new(),
-            prefix_len: None,
-            text,
+            text: output::render("", &notes),
+            notes,
+            prefix_len: Some(0),
             status: Status::Failed,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),

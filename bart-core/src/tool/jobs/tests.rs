@@ -128,8 +128,8 @@ async fn large_job_notifications_keep_the_real_tail_and_full_log() {
     };
     for (id, count, exit) in [(ok, 8, 0), (fail, 35, 3)] {
         let note = find(id);
-        assert!(note.text.contains(&format!("exit {exit}")));
-        assert!(note.text.contains(&format!("read(job[{id}], offset=-50)")));
+        assert!(note.text.contains(&format!(r#"exit="{exit}""#)));
+        assert!(note.text.contains(&format!(r#"tail="{count}""#)));
         let full = std::fs::read_to_string(dir.path().join(format!("spill/job-{id}.log"))).unwrap();
         assert!(full.starts_with("pad-0000-") && full.ends_with("FINAL-3000\n"));
         assert!(full.len() > 48 * 1024);
@@ -141,7 +141,10 @@ async fn large_job_notifications_keep_the_real_tail_and_full_log() {
             .collect();
         assert_eq!(shown, &lines[lines.len() - count..]);
     }
-    assert!(find(empty).text.contains("empty output"));
+    assert_eq!(
+        find(empty).text.as_ref(),
+        format!(r#"<job id="{empty}" exit="0"/>"#)
+    );
 }
 
 #[tokio::test]
@@ -182,24 +185,22 @@ async fn log_save_failure_stays_independent_from_process_exit_status() {
 fn match_excerpt_preserves_late_and_oversized_matches_within_200_bytes() {
     let late = format!("{}NEEDLE{}", "a".repeat(400), "b".repeat(200));
     let start = late.find("NEEDLE").unwrap();
-    let (slice, before, after) = match_excerpt(&late, start..start + 6, MATCHED_LINE_BYTES);
+    let slice = match_excerpt(&late, start..start + 6, MATCHED_LINE_BYTES);
     assert!(slice.len() <= MATCHED_LINE_BYTES);
     assert!(slice.contains("NEEDLE"), "{slice}");
-    assert!(before > 0 && after > 0);
+    assert!(!slice.starts_with("NEEDLE") && !slice.ends_with("NEEDLE"));
 
     let unicode = format!("{}MATCH{}", "😀".repeat(120), "😀".repeat(120));
     let start = unicode.find("MATCH").unwrap();
-    let (slice, before, after) = match_excerpt(&unicode, start..start + 5, MATCHED_LINE_BYTES);
+    let slice = match_excerpt(&unicode, start..start + 5, MATCHED_LINE_BYTES);
     assert!(slice.len() <= MATCHED_LINE_BYTES);
-    assert!(slice.contains("MATCH"), "{slice}");
-    assert!(before > 0 && after > 0);
+    assert!(slice.contains("😀MATCH😀"), "{slice}");
 
     let huge_match = format!("prefix-{}", "m".repeat(300));
-    let (slice, before, after) = match_excerpt(&huge_match, 7..307, MATCHED_LINE_BYTES);
+    let slice = match_excerpt(&huge_match, 7..307, MATCHED_LINE_BYTES);
     assert_eq!(slice.len(), MATCHED_LINE_BYTES);
     assert!(slice.chars().all(|c| c == 'm'));
-    assert_eq!(before, 7);
-    assert_eq!(after, 100);
+    assert_eq!(slice, &huge_match[7..7 + MATCHED_LINE_BYTES]);
 }
 
 #[tokio::test]
@@ -232,7 +233,7 @@ async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
     let mut matched = Vec::new();
     let mut finished = Vec::new();
     for note in notes {
-        let body = note.text.split_once('\n').unwrap().1;
+        let body = &note.text;
         let zeros = body.split(|c| c != '0').map(str::len).max().unwrap();
         match note.kind {
             NotificationKind::JobMatched { id } => {
@@ -249,8 +250,8 @@ async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
             } => {
                 finished.push(id);
                 if id == success {
-                    assert!(body.contains("preview omitted"));
-                    assert!(body.contains(&format!("read(job[{id}], offset=-50)")));
+                    assert!(body.contains(r#"preview="omitted""#));
+                    assert!(body.contains(&format!(r#"id="{id}""#)));
                 } else if id == unsaved {
                     assert_eq!(outcome, JobOutcome::Exit(0));
                     assert!(!capture.is_complete());
@@ -316,12 +317,7 @@ async fn adopted_command_retains_the_real_tail_across_exit_and_descendant_output
         .find(|n| matches!(n.kind, NotificationKind::JobFinished { id, .. } if id == job_id))
         .unwrap();
     assert!(note.text.contains("DESCENDANT_TAIL"), "{}", note.text);
-    assert!(
-        note.text
-            .contains(&format!("read(job[{job_id}], offset=-50)")),
-        "{}",
-        note.text
-    );
+    assert!(note.text.contains(r#"tail=""#), "{}", note.text);
 }
 
 #[tokio::test]
@@ -350,7 +346,7 @@ async fn failed_log_finalization_does_not_claim_empty_output() {
         .unwrap();
     let detail = context.live.snapshot(entry.id).unwrap();
     assert!(detail.output.contains("result not saved"));
-    assert!(!note.text.contains("empty output"), "{}", note.text);
+    assert!(note.text.ends_with("</job>"), "{}", note.text);
 }
 
 #[tokio::test]
@@ -411,7 +407,6 @@ async fn capture_and_cleanup_uncertainty_survive_without_internal_error_text() {
         command: Argv::parse(vec!["import".into()]).unwrap(),
         status: JobStatus {
             outcome: JobOutcome::Unknown,
-            elapsed: 1.0,
             cancelled: false,
             timed_out: false,
             cleanup: Cleanup::Unconfirmed,
@@ -421,7 +416,7 @@ async fn capture_and_cleanup_uncertainty_survive_without_internal_error_text() {
         result_problem: Some(SaveProblem::Other),
     };
     let note = job.render(1024);
-    assert!(note.text.contains("outcome unknown"));
+    assert!(note.text.contains(r#"outcome="unknown""#));
     assert!(note.text.contains("processes may still be running"));
     assert!(note.text.contains("processed 3 records"));
     assert!(note.text.contains("capture incomplete"));

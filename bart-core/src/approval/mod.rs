@@ -419,7 +419,7 @@ impl Gate<'_> {
                     return match kind {
                         Action::Cell => Ok(()),
                         Action::Outside => Err(
-                            bart!(const NotRun, "running outside the sandbox requires approval")
+                            "<not-run>running outside the sandbox requires approval</not-run>"
                                 .into(),
                         ),
                     };
@@ -428,7 +428,10 @@ impl Gate<'_> {
                 Approval::Auto { reviewer } => {
                     if let Err(reason) = envelope(&[], action) {
                         self.stopped = true;
-                        return Err(bart!(NotRun, "reviewer denied; {reason}"));
+                        return Err(crate::xml::line(
+                            "not-run",
+                            format!("reviewer denied; {reason}"),
+                        ));
                     }
                     self.settle().await;
                     let done = tokio::select! {
@@ -457,9 +460,9 @@ impl Gate<'_> {
                 } else {
                     "needs user approval".into()
                 };
-                return Err(bart!(
-                    NotRun,
-                    "{reason}; a headless run cannot ask the user"
+                return Err(crate::xml::line(
+                    "not-run",
+                    format!("{reason}; a headless run cannot ask the user"),
                 ));
             }
             let prompt = format!(
@@ -478,7 +481,7 @@ impl Gate<'_> {
                         return Ok(());
                     }
                     self.stopped = true;
-                    return Err(bart!(const NotRun, "user denied").into());
+                    return Err("<not-run>user denied</not-run>".into());
                 }
                 _ = updates.wait_for(changed) => {}
             }

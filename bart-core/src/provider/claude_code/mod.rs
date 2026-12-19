@@ -561,22 +561,27 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
                         Content::Reasoning(_) | Content::Media(_) | Content::Other => None,
                     })
                     .collect();
-                format!(
-                    "{}\n{}",
-                    bart!(History, "assistant message from {}", assistant.model),
-                    json!(parts)
-                )
+                if parts.is_empty() {
+                    continue;
+                }
+                format!("<assistant>{}</assistant>", json!(parts))
             }
-            Message::ToolResult(result) => format!(
-                "{}\n{}",
-                bart!(
-                    History,
-                    "result of call {}{}",
-                    result.call_id,
-                    if result.is_error { "; failed" } else { "" }
-                ),
-                result.output
-            ),
+            Message::ToolResult(result) => {
+                let call = crate::xml::attr(&result.call_id);
+                let failure = if result.is_error {
+                    r#" failed="true""#
+                } else {
+                    ""
+                };
+                if result.output.is_empty() {
+                    format!(r#"<result call="{call}"{failure}/>"#)
+                } else {
+                    format!(
+                        r#"<result call="{call}"{failure}>{}</result>"#,
+                        result.output
+                    )
+                }
+            }
             Message::Media(image) => {
                 if !image.label.is_empty() {
                     blocks.push(json!({"type":"text","text":image.label}));

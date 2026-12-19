@@ -7,7 +7,7 @@ use crate::{
     history::InlineMedia,
     tool::{
         Diff, Output, Run, Status,
-        output::{CellFiles, Collector, StatusWriter},
+        output::{CellFiles, Collector, CommandName, StatusWriter},
     },
 };
 
@@ -55,9 +55,10 @@ impl Capture {
         let mut capture = Self::new(files, live);
         capture.continued = true;
         capture.effects.processes = processes;
-        capture
-            .collector
-            .line(&bart!(Cell, "cell[{}] output continues", capture.cell));
+        capture.collector.line(&format!(
+            r#"<cell id="{}" part="continuation"/>"#,
+            capture.cell
+        ));
         capture
     }
 
@@ -72,6 +73,7 @@ impl Capture {
         let cell = self.cell;
         tokio::task::spawn_blocking(move || {
             self.stream.finish(|line| self.collector.line(line));
+            let failed = matches!(end, End::Done { failed: true, .. });
             let (lifecycle, status) = result_notes(
                 end,
                 timeout,
@@ -81,13 +83,23 @@ impl Capture {
                 participation,
             );
             let (mut text, delivery, saved) = self.collector.finish();
+            let (notice, summaries) = self.effects.process_summaries.finish(text.len());
             // Trim trailing newlines only when all output fits. Otherwise the
             // displayed byte count must still match the text we kept.
             if delivery.is_empty() {
                 text.truncate(text.trim_end_matches('\n').len());
             }
-            let (notice, summaries) = self.effects.process_summaries.finish(&text);
             let mut notes = lifecycle;
+            if failed && !delivery.is_empty() && self.effects.changed.is_empty() {
+                separate(&mut notes);
+                let _ = write!(notes, r#"<cell id="{cell}" state="failed"/>"#);
+            }
+            for job in self.effects.launched {
+                if !self.effects.waited_jobs.contains(&job) {
+                    separate(&mut notes);
+                    let _ = write!(notes, r#"<started job="{job}"/>"#);
+                }
+            }
             for summary in &summaries {
                 separate(&mut notes);
                 notes.push_str(summary);
@@ -105,14 +117,9 @@ impl Capture {
                 separate(&mut notes);
                 let _ = write!(
                     notes,
-                    "{}",
-                    bart!(
-                        Media,
-                        "saved {} as media[{}] ({} bytes)",
-                        file.media_type,
-                        file.number,
-                        file.byte_len
-                    )
+                    r#"<media ref="media[{}]" type="{}"/>"#,
+                    file.number,
+                    crate::xml::attr(&file.media_type)
                 );
             }
             notes.truncate(notes.trim_end_matches('\n').len());
@@ -123,13 +130,12 @@ impl Capture {
             {
                 let current = std::mem::take(&mut notes);
                 notes = format!(
-                    "{}\n{}",
-                    bart!(Cell, "cell[{earlier}] notes"),
+                    "<cell id=\"{earlier}\" part=\"notes\"/>\n{}",
                     prior.trim_matches('\n')
                 );
                 if !current.is_empty() {
                     separate(&mut notes);
-                    notes.push_str(&bart!(Cell, "cell[{cell}] notes"));
+                    let _ = write!(notes, r#"<cell id="{cell}" part="notes"/>"#);
                     separate(&mut notes);
                     notes.push_str(&current);
                 }
@@ -154,15 +160,14 @@ impl Capture {
         .await
         .unwrap_or_else(|_| Output {
             cell: Some(cell),
-            ..Output::error(bart!(
-                Cell,
-                "could not finish collecting cell[{cell}]; effects may remain"
+            ..Output::error(format!(
+                r#"<cell id="{cell}">collection failed; effects may remain</cell>"#
             ))
         })
     }
 }
 
-pub(super) fn result_notes(
+fn result_notes(
     end: End,
     timeout: Duration,
     changed: &[String],
@@ -170,27 +175,17 @@ pub(super) fn result_notes(
     cell: u64,
     participation: Participation,
 ) -> (String, Status) {
-    let mut notes = String::new();
+    let mut notes = note.map_or_else(String::new, |note| {
+        format!(r#"<cell id="{cell}">{}</cell>"#, crate::xml::text(note))
+    });
     let status = conclude(&mut notes, end, timeout, participation, cell);
     if status == Status::Failed && !changed.is_empty() {
         separate(&mut notes);
         let _ = write!(
             notes,
-            "{}",
-            bart!(
-                Cell,
-                "cell[{cell}] changes made before the failure: {} (not rolled back)",
-                changed.join("; ")
-            )
+            r#"<cell id="{cell}" state="failed">changes not rolled back: {}</cell>"#,
+            crate::xml::text(changed.join("; "))
         );
-    }
-    if let Some(note) = note {
-        let note = bart!(Cell, "cell[{cell}] {note}");
-        notes = if notes.is_empty() {
-            note.to_owned()
-        } else {
-            format!("{note}\n{notes}")
-        };
     }
     (notes, status)
 }
@@ -199,12 +194,14 @@ impl Earlier {
     pub(super) fn prefix(&self) -> String {
         let prefix = &self.output.text[..self.output.prefix_len.unwrap_or(self.output.text.len())];
         if self.continued {
-            prefix.to_owned()
-        } else if prefix.is_empty() {
-            bart!(Cell, "cell[{}] result", self.cell)
-        } else {
-            format!("{}\n{prefix}", bart!(Cell, "cell[{}] result", self.cell))
+            return prefix.to_owned();
         }
+        let mut text = format!(r#"<cell id="{}" part="result"/>"#, self.cell);
+        if !prefix.is_empty() {
+            text.push('\n');
+            text.push_str(prefix);
+        }
+        text
     }
 }
 
@@ -233,106 +230,57 @@ pub(super) fn denied_prior(refusal: Refusal) -> Output {
     prior
 }
 
-pub(super) fn conclude(
+fn conclude(
     text: &mut String,
     end: End,
     timeout: Duration,
     participation: Participation,
     cell: u64,
 ) -> Status {
-    let earlier = format!("cell[{cell}]");
-    match end {
+    let seconds = timeout.as_secs();
+    let mut tag = "cell";
+    let mut status = Status::Failed;
+    let effect = match end {
         End::Done {
             failed,
             interrupted,
         } => {
-            if interrupted {
-                separate(text);
-                let _ = write!(
-                    text,
-                    "{}",
-                    bart!(
-                        Cell,
-                        "{earlier} timed out after {}s and was interrupted; Python state kept",
-                        timeout.as_secs()
-                    )
-                );
+            if !failed {
+                status = Status::Succeeded;
             }
-            if failed {
-                Status::Failed
-            } else {
-                Status::Succeeded
+            if !interrupted {
+                return status;
             }
+            format!("timed out after {seconds}s and was interrupted; Python state kept")
         }
-        End::Cancelled => {
-            separate(text);
-            text.push_str(&bart!(
-                Cell,
-                "{earlier} cancelled; Python state kept, effects so far remain"
-            ));
-            Status::Failed
-        }
-        End::Discarded => {
-            separate(text);
-            text.push_str(&bart!(
-                Cell,
-                "{earlier} discarded by restart while still running"
-            ));
-            Status::Failed
-        }
-        End::TimedOut => {
-            separate(text);
-            let _ = if matches!(participation, Participation::Started) {
-                write!(
-                    text,
-                    "{}",
-                    bart!(
-                        Cell,
-                        "{earlier} timed out after {}s and is still running; the next call waits for it, or restart the interpreter to discard it",
-                        timeout.as_secs()
-                    )
+        End::Cancelled => "cancelled; Python state kept, effects so far remain".into(),
+        End::Discarded => "discarded by restart while still running".into(),
+        End::TimedOut => match participation {
+            Participation::Started => format!(
+                "timed out after {seconds}s and is still running; the next call waits for it, or restart the interpreter to discard it"
+            ),
+            Participation::Waited => {
+                tag = "not-run";
+                format!(
+                    "is still running after {seconds}s more; call again to keep waiting, or restart the interpreter to discard it"
                 )
-            } else {
-                write!(
-                    text,
-                    "{}",
-                    bart!(
-                        NotRun,
-                        "{earlier} is still running after {}s more; call again to keep waiting, or restart the interpreter to discard it",
-                        timeout.as_secs()
-                    )
-                )
-            };
-            Status::Failed
-        }
+            }
+        },
         lost => {
             let cause = match lost {
                 End::Broken(error) => format!("interpreter failed: {error}"),
                 _ => "interpreter exited".into(),
             };
-            separate(text);
-            let _ = write!(
-                text,
-                "{}",
-                bart!(
-                    Cell,
-                    "{earlier} {cause}; it restarts on the next call without its state"
-                )
-            );
-            Status::Failed
+            format!("{cause}; it restarts on the next call without its state")
         }
-    }
-}
-
-fn shown(text: &str, header: &str) -> bool {
-    text.match_indices(header).any(|(start, _)| {
-        let rest = &text[start + header.len()..];
-        rest.starts_with([']', ';'])
-            && rest
-                .split('\n')
-                .next()
-                .is_some_and(|line| line.contains(']'))
-    })
+    };
+    separate(text);
+    let _ = write!(
+        text,
+        r#"<{tag} id="{cell}">{}</{tag}>"#,
+        crate::xml::text(effect)
+    );
+    status
 }
 
 pub(super) struct ProcessSummaries {
@@ -344,20 +292,10 @@ pub(super) struct ProcessSummaries {
 }
 
 struct ProcessSummary {
-    reference: crate::tool::output::CommandName,
-    state: String,
+    reference: String,
+    heading: String,
     details: Option<String>,
-}
-
-impl ProcessSummary {
-    fn line(&self) -> String {
-        let reference = self.reference.reference();
-        let state = &self.state;
-        match &self.details {
-            Some(details) => bart!(Ref, "{reference} {state}; {details}"),
-            None => bart!(Ref, "{reference} {state}"),
-        }
-    }
+    displayed_at: Option<usize>,
 }
 
 impl ProcessSummaries {
@@ -376,7 +314,7 @@ impl ProcessSummaries {
     pub(super) fn push(
         &mut self,
         summary: serde_json::Value,
-        reference: crate::tool::output::CommandName,
+        reference: CommandName,
         result: &crate::tool::process::ProgramResult,
     ) {
         self.record.write(&summary);
@@ -385,31 +323,71 @@ impl ProcessSummaries {
             || result.timed_out
             || details.is_some()
         {
-            let summary = ProcessSummary {
-                reference,
-                state: result.state(),
-                details,
-            };
-            let bytes = summary.line().len() + 1;
-            if self.omitted > 0 || self.lines.len() == 64 || self.bytes + bytes > self.limit {
-                self.omitted += 1;
-            } else {
-                self.bytes += bytes;
-                self.lines.push(summary);
+            let mut problems = Vec::new();
+            if result.timed_out {
+                problems.push("timed out");
             }
+            if let Some(details) = details.as_deref() {
+                problems.push(details);
+            }
+            self.note(
+                reference,
+                &reference.attributes(result.outcome),
+                (!problems.is_empty()).then(|| crate::xml::text(problems.join("; "))),
+            );
         }
     }
 
-    fn finish(self, text: &str) -> (String, Vec<String>) {
+    pub(super) fn note(
+        &mut self,
+        reference: CommandName,
+        attributes: &str,
+        details: Option<String>,
+    ) {
+        let tag = match reference {
+            CommandName::Process { .. } => "run",
+            CommandName::Job(_) => "job",
+        };
+        let heading = match &details {
+            Some(body) => format!("<{tag} {attributes}>{body}</{tag}>"),
+            None => format!("<{tag} {attributes}/>"),
+        };
+        let bytes = heading.len() + 1;
+        if self.omitted > 0 || self.lines.len() == 64 || self.bytes + bytes > self.limit {
+            self.omitted += 1;
+        } else {
+            self.bytes += bytes;
+            self.lines.push(ProcessSummary {
+                reference: reference.reference(),
+                heading,
+                details,
+                displayed_at: None,
+            });
+        }
+    }
+
+    pub(super) fn displayed(&mut self, reference: &str, end: usize) {
+        if let Some(summary) = self
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|s| s.reference == reference)
+        {
+            summary.displayed_at.get_or_insert(end);
+        }
+    }
+
+    fn finish(self, shown: usize) -> (String, Vec<String>) {
         let mut lines = Vec::new();
         for summary in self.lines {
-            let reference = summary.reference.reference();
-            let header =
-                crate::marker::open(bart!(@name Ref), &format!("{reference} {}", summary.state));
-            if summary.details.is_none() && shown(text, &header) {
-                continue;
+            if summary.displayed_at.is_none_or(|end| end > shown) {
+                lines.push(summary.heading);
+            } else if let Some(details) = summary.details {
+                lines.push(format!(
+                    r#"<warning ref="{}">{details}</warning>"#,
+                    summary.reference
+                ));
             }
-            lines.push(summary.line());
         }
         let notice = self.record.finish(self.omitted);
         (notice, lines)
@@ -420,6 +398,7 @@ pub(super) struct Effects {
     pub(super) process_summaries: ProcessSummaries,
     pub(super) processes: u32,
     pub(super) jobs: Vec<u32>,
+    pub(super) launched: Vec<u32>,
     pub(super) waited_jobs: Vec<u32>,
     pub(super) media: Vec<InlineMedia>,
     pub(super) generated: Vec<crate::history::Media>,
@@ -446,6 +425,7 @@ impl Effects {
             process_summaries: ProcessSummaries::new(status, budget),
             processes: 0,
             jobs: Vec::new(),
+            launched: Vec::new(),
             waited_jobs: Vec::new(),
             media: Vec::new(),
             generated: Vec::new(),

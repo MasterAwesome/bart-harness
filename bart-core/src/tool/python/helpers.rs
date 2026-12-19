@@ -152,6 +152,10 @@ pub(super) async fn prepare(
                 }
             }
         }
+        Helper::Displayed { .. } => {
+            channel.reply(&HostMessage::Result(Value::Null)).await?;
+            return Ok(None);
+        }
         Helper::Remaining { cell, .. } => {
             match review.context.artifacts.remaining(cell, room).await {
                 Ok(page) => channel.reply(&HostMessage::Result(json!(page))).await?,
@@ -194,6 +198,13 @@ pub(super) async fn finish(
         Ok(Helped::JobWaited(id, value)) => {
             if !effects.waited_jobs.contains(&id) {
                 effects.waited_jobs.push(id);
+                if value["return_code"] != 0
+                    && let Some(attributes) = value["attributes"].as_str()
+                {
+                    effects
+                        .process_summaries
+                        .note(CommandName::Job(id), attributes, None);
+                }
             }
             Ok(value)
         }
@@ -223,6 +234,7 @@ pub(super) async fn finish(
         }
         Ok(Helped::Job(job)) => {
             effects.jobs.push(job.id);
+            effects.launched.push(job.id);
             Ok(json!(job))
         }
         Ok(Helped::Media(file)) => effects.attach(file).map(|()| Value::Null),
@@ -379,6 +391,7 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
         Helper::Run(_)
         | Helper::Background(_)
         | Helper::JobWait { .. }
+        | Helper::Displayed { .. }
         | Helper::Remaining { .. } => Err("commands require the interpreter exchange".into()),
         Helper::RunNumbers { cell, view } => {
             run_artifact(context, move |storage| {
@@ -464,7 +477,7 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             inline_media,
         } => {
             let mut outcome = context.mcp().call(&server, &tool, arguments).await?;
-            let label = bart!(Media, "from {server}/{tool}");
+            let label = format!("{server}/{tool}");
             if !inline_media || !context.modalities().any_input() {
                 save_mcp_media(context, &mut outcome, &label).await;
             }
@@ -515,9 +528,11 @@ fn collect_mcp_media(effects: &mut Effects, outcome: &mut Outcome, label: &str) 
         if let Err(error) =
             decode(&data, Some(&mime), label.to_owned()).and_then(|file| effects.attach(file))
         {
-            outcome
-                .notes
-                .push(bart!(Media, "{mime} not shown; {error}"));
+            outcome.notes.push(format!(
+                r#"<media type="{}" shown="false">{}</media>"#,
+                crate::xml::attr(&mime),
+                crate::xml::text(error)
+            ));
         }
     }
 }
@@ -573,7 +588,7 @@ async fn mcp_batch(
         let registry = &registry;
         async move {
             let target = format!("{}/{}", request.server, request.tool);
-            let label = bart!(Media, "from [{}] {target}", request.index);
+            let label = format!("[{}] {target}", request.index);
             let mut result = {
                 let _per_server = per_server.acquire().await.expect("batch permits stay open");
                 let activity = live.scoped_activity(&format!("mcp({target})"));
@@ -606,15 +621,23 @@ async fn save_mcp_media(context: &Context, outcome: &mut Outcome, label: &str) {
         let image = match decode(&data, Some(&mime), label.to_owned()) {
             Ok(image) => image,
             Err(error) => {
-                outcome
-                    .notes
-                    .push(bart!(Media, "{mime} not saved; {error}"));
+                outcome.notes.push(format!(
+                    r#"<media type="{}" saved="false">{}</media>"#,
+                    crate::xml::attr(&mime),
+                    crate::xml::text(error)
+                ));
                 continue;
             }
         };
         outcome.notes.push(match context.save_media(image).await {
-            Ok(artifact) => bart!(Media, "saved as media[{}]", artifact.number),
-            Err(error) => bart!(Media, "{mime} not saved; {error}"),
+            Ok(artifact) => {
+                format!(r#"<media ref="media[{}]" shown="false"/>"#, artifact.number)
+            }
+            Err(error) => format!(
+                r#"<media type="{}" saved="false">{}</media>"#,
+                crate::xml::attr(&mime),
+                crate::xml::text(error.to_string())
+            ),
         });
     }
 }

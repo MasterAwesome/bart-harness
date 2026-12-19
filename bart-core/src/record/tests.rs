@@ -492,7 +492,9 @@ async fn retained_usage_survives_compaction_and_replay_but_rewinds_with_history(
     let original = conversation.usage();
     assert_eq!(original.output_tokens, Some(42));
     assert_eq!(original.cost, Some(crate::history::Cost::Reported(1.5)));
-    let masked = vec![Message::Instruction("masked history".into())];
+    let masked = vec![Message::Instruction(
+        "<summary>masked history</summary>".into(),
+    )];
     let checkpoint = Estimate {
         messages: 1,
         tokens: 100,
@@ -512,6 +514,9 @@ async fn retained_usage_survives_compaction_and_replay_but_rewinds_with_history(
     drop(record);
     let resumed = sessions.resume(&id).unwrap();
     assert_eq!(resumed.conversation.usage(), conversation.usage());
+    let window = resumed.conversation.context();
+    assert_eq!(window.messages()[0], conversation.context().messages()[0]);
+    assert!(crate::history::checkpoint_summary(window.messages()).is_none());
     resumed.record.rewind(2).await.unwrap();
     conversation.rewind(2);
     assert!(
@@ -589,7 +594,7 @@ fn replays_frozen_v1_session_fixture_with_tool_results_reviews_and_checkpoint() 
         "\n",
         r#"{"event":"messages","data":[{"role":"tool_result","content":{"diffs":[{"path":"a.rs","hunks":"@@ -1 +1 @@\n-x\n+y\n"}],"activities":{"rows":[{"title":"edit a.rs","state":"finished"}],"omitted":1},"notes":"edited 1 file","call_id":"call_1","output":"ok","is_error":false,"jobs":[2],"saved":{"path":"/work/out.log","completeness":"complete","chars":2,"bytes":2},"cell":1}}],"time_ms":1007}"#,
         "\n",
-        r#"{"event":"compact","data":{"window":[{"role":"user_source","content":{"text":"Fix the bug","archive":1,"index":0}},{"role":"instruction","content":"[Bart summary: replaces earlier context; context: history[1]]\nEdited a.rs cleanly."}],"estimate":{"messages":2,"tokens":42}},"time_ms":1008}"#,
+        r#"{"event":"compact","data":{"window":[{"role":"user_source","content":{"text":"Fix the bug","archive":1,"index":0}},{"role":"checkpoint","content":{"archive":1,"summary":"Edited a.rs cleanly.","recent":"","state":""}}],"estimate":{"messages":2,"tokens":42}},"time_ms":1008}"#,
         "\n",
         r#"{"event":"messages","data":[{"role":"assistant","content":{"protocol":"claude","provider":"claude","model":"fixture-second","parts":[{"content":{"text":"All done."},"replay":null}],"usage":{"input_tokens":50,"output_tokens":10},"refused":false}}],"time_ms":1009}"#,
         "\n",

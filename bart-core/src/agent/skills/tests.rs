@@ -11,6 +11,11 @@ fn explicit_prefix_loads_bounded_text_without_interpreting_metadata() {
     std::fs::write(&file, body).unwrap();
     let skill = load(dir.path(), "fixture-skill").unwrap().unwrap();
     assert!(skill.text.ends_with(body));
+    let message = crate::history::Message::Skill(skill.clone());
+    assert!(message.model_text().contains(&format!(
+        r#"base="{}""#,
+        crate::xml::attr(&folder.to_string_lossy())
+    )));
     std::fs::write(&file, "changed").unwrap();
     assert!(skill.text.ends_with(body));
     for text in [

@@ -280,12 +280,14 @@ async fn batch_runs_concurrently_and_keeps_failures_with_their_queries() {
         panic!("expected two answers: {output:?}")
     };
     assert!(
-        first.contains("[Bart web_search: first query]") && first.contains("first answer"),
+        first.starts_with("<search n=\"1\">")
+            && first.ends_with("</search>")
+            && first.contains("first answer"),
         "{first}"
     );
     assert!(
-        second.contains("[Bart web_search: second query]")
-            && second.contains("failed; web search failed: HTTP 500"),
+        second.starts_with(r#"<search n="2" failed="true">"#)
+            && second.contains("web search failed: HTTP 500"),
         "{second}"
     );
 }
@@ -320,10 +322,10 @@ async fn web_search_reports_missing_credentials_without_contacting_the_provider(
     let live = std::sync::Arc::new(crate::tool::Live::default());
     let run = live.start("python", "", None);
     let result = search(&route, &["q".into()], run.progress()).await;
-    assert!(
-        result[0].contains("failed; no credentials for mock; run `bart login 'mock' < key-file`"),
-        "{result:?}"
-    );
+    let hint = "no credentials for mock; run `bart login 'mock' &lt; key-file`";
+    assert!(result[0].contains(hint), "{result:?}");
+    let batch = search(&route, &["first".into(), "second".into()], run.progress()).await;
+    assert!(batch[1].contains(hint), "{batch:?}");
     assert!(requests.lock().unwrap().is_empty());
     assert!(headers.lock().unwrap().is_empty());
 }

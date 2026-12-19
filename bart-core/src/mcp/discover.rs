@@ -246,7 +246,7 @@ fn write_prose(output: &mut String, text: &str) {
     use crate::terminal_text::{TextMode, safe_text};
     for line in text.lines() {
         output.push('\n');
-        if line.trim_start().starts_with(crate::marker::PREFIX) || line.trim() == "---" {
+        if line.trim_start().starts_with(['<', '[']) || line.trim() == "---" {
             output.push_str("> ");
         }
         output.push_str(&safe_text(line, TextMode::Consent));

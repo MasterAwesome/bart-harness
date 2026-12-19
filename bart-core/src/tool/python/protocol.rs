@@ -62,6 +62,10 @@ pub(super) enum Helper {
         cell: u64,
         barrier: u64,
     },
+    Displayed {
+        reference: String,
+        barrier: u64,
+    },
     Background(Value),
     Run(Value),
     #[serde(rename = "run_numbers")]

@@ -1,6 +1,6 @@
 use std::{borrow::Cow, fmt::Write as _, ops::Range};
 
-use crate::history::{Checkpoint, Content, Media, Message, ToolResult, is_summary};
+use crate::history::{Checkpoint, Content, Media, Message, ToolResult};
 
 pub(super) const KEEP: u64 = 15_000;
 const OUTPUT: usize = 1_250;
@@ -17,11 +17,10 @@ enum Form {
 }
 
 fn clip(text: &str, limit: usize) -> Cow<'_, str> {
-    const GAP: &str = "\n…\n";
     if text.len() <= limit || text.chars().nth(limit).is_none() {
         return text.into();
     }
-    let keep = limit.saturating_sub(GAP.len());
+    let keep = limit.saturating_sub(crate::xml::EXCERPT_OVERHEAD);
     let head = keep / 2;
     let tail = keep - head;
     let end = text.char_indices().nth(head).map_or(0, |(i, _)| i);
@@ -30,22 +29,25 @@ fn clip(text: &str, limit: usize) -> Cow<'_, str> {
         .rev()
         .nth(tail.saturating_sub(1))
         .map_or(text.len(), |(i, _)| i);
-    format!("{}{GAP}{}", &text[..end], &text[start..]).into()
+    crate::xml::excerpts(&text[..end], &text[start..]).into()
 }
 
 fn media(text: &mut String, file: &Media) {
     let _ = writeln!(
         text,
-        "[Attachment: {} media[{}]]",
-        file.media_type, file.number
+        r#"<media ref="media[{}]" type="{}"/>"#,
+        file.number,
+        crate::xml::attr(&file.media_type)
     );
 }
 
 fn output(text: &mut String, result: &ToolResult, form: Form) {
-    let status = if result.is_error { "error" } else { "ok" };
-    let _ = write!(text, "[Result: {status}");
+    text.push_str("<result");
+    if result.is_error {
+        text.push_str(r#" failed="true""#);
+    }
     if let Some(cell) = result.cell {
-        let _ = write!(text, "; cell[{cell}]");
+        let _ = write!(text, r#" ref="cell[{cell}]"#);
         if result
             .saved
             .as_ref()
@@ -53,26 +55,50 @@ fn output(text: &mut String, result: &ToolResult, form: Form) {
         {
             text.push_str(".output");
         }
+        text.push('"');
     }
-    for job in &result.jobs {
-        let _ = write!(text, "; job[{job}]");
-    }
-    text.push_str("] ");
     let body = &result.output;
-    match form {
-        Form::Recent if let Some((end, _)) = body.char_indices().nth(OUTPUT) => {
-            if result.is_error {
-                text.push_str(&clip(body, OUTPUT));
-            } else {
+    let limit = match form {
+        Form::Recent => OUTPUT,
+        Form::Clipped => CLIP,
+        Form::NoOutputs => 0,
+        _ => usize::MAX,
+    };
+    let cut = if body.len() > limit {
+        body.char_indices().nth(limit)
+    } else {
+        None
+    };
+    if cut.is_some() {
+        if !result.jobs.is_empty() {
+            text.push_str(r#" jobs=""#);
+            for (index, job) in result.jobs.iter().enumerate() {
+                if index > 0 {
+                    text.push(' ');
+                }
+                let _ = write!(text, "{job}");
+            }
+            text.push('"');
+        }
+        if limit == 0 {
+            text.push_str(r#" omitted="true""#);
+        } else if form == Form::Recent && !result.is_error {
+            let _ = write!(text, r#" head-chars="{limit}""#);
+        }
+    }
+    if body.is_empty() || limit == 0 {
+        text.push_str("/>\n");
+    } else {
+        text.push('>');
+        match cut {
+            Some((end, _)) if form == Form::Recent && !result.is_error => {
                 text.push_str(&body[..end]);
             }
-            text.push_str("\n[output shortened; see history archive]");
+            Some(_) => text.push_str(&clip(body, limit)),
+            None => text.push_str(body),
         }
-        Form::Clipped => text.push_str(&clip(body, CLIP)),
-        Form::NoOutputs => text.push_str("[output omitted]"),
-        _ => text.push_str(body),
+        text.push_str("</result>\n");
     }
-    text.push('\n');
     for file in &result.generated {
         media(text, file);
     }
@@ -82,21 +108,26 @@ fn render(messages: &[Message], form: Form) -> String {
     let mut text = String::new();
     for message in messages {
         match message {
-            Message::User(_) | Message::UserSource(_) => {
-                let body = message.model_text();
-                let user = if form == Form::UserOnly {
-                    clip(&body, CLIP)
+            Message::User(user) => {
+                let body = if form == Form::UserOnly {
+                    clip(user, CLIP)
                 } else {
-                    body
+                    user.as_ref().into()
                 };
-                let _ = writeln!(text, "[User] {user}");
+                let _ = writeln!(text, "<user>{body}</user>");
+            }
+            Message::UserSource(source) if form == Form::UserOnly => {
+                let _ = writeln!(text, "{}", source.render(&clip(&source.text, CLIP)));
             }
             _ if form == Form::UserOnly => (),
+            Message::UserSource(_) | Message::Notification(_) => {
+                let _ = writeln!(text, "{}", message.model_text());
+            }
             Message::Assistant(a) => {
                 for part in &a.parts {
                     match &part.content {
-                        Content::Text(t) => {
-                            let _ = writeln!(text, "[Assistant] {t}");
+                        Content::Text(t) if !t.is_empty() => {
+                            let _ = writeln!(text, "<assistant>{t}</assistant>");
                         }
                         Content::ToolCall(call) => {
                             let args = call.arguments.wire();
@@ -105,18 +136,19 @@ fn render(messages: &[Message], form: Form) -> String {
                             } else {
                                 args.into()
                             };
-                            let _ = writeln!(text, "[Call: {}] {body}", call.name);
+                            let _ = writeln!(
+                                text,
+                                r#"<call name="{}">{body}</call>"#,
+                                crate::xml::attr(&call.name)
+                            );
                         }
                         Content::Media(file) => media(&mut text, file),
-                        Content::Reasoning(_) | Content::Other => (),
+                        Content::Text(_) | Content::Reasoning(_) | Content::Other => (),
                     }
                 }
             }
             Message::ToolResult(r) => output(&mut text, r, form),
             Message::Media(file) => media(&mut text, file),
-            Message::Notification(note) => {
-                let _ = writeln!(text, "[Notice] {}", note.text);
-            }
             Message::Skill(_) | Message::Instruction(_) | Message::Checkpoint(_) => (),
         }
     }
@@ -125,7 +157,7 @@ fn render(messages: &[Message], form: Form) -> String {
         && !text.is_empty()
         && messages.iter().any(|m| matches!(m, Message::Assistant(_)))
     {
-        text.push_str("\n[Replies omitted]");
+        text.push_str("\n<omitted>replies</omitted>");
     }
     text
 }
@@ -154,7 +186,8 @@ pub(super) struct Recent {
 
 impl Recent {
     pub(super) fn fit(self, room: u64, optional: bool) -> Option<String> {
-        let mut left = room.saturating_sub(cost(Checkpoint::RECENT_HEADER));
+        let mut left =
+            room.saturating_sub(cost(Checkpoint::RECENT_OPEN) + cost(Checkpoint::RECENT_CLOSE));
         let mut start = self.parts.len();
         while start > 0 {
             let Some(next) = left.checked_sub(cost(&self.parts[start - 1])) else {
@@ -176,13 +209,9 @@ pub(super) fn recent(history: &[Message], budget: u64) -> Recent {
     let mut updating = false;
     for group in steps(history).rev() {
         let at = end - group.len();
-        match &group[0] {
-            Message::Checkpoint(c) => {
-                updating = !c.recent.is_empty();
-                break;
-            }
-            Message::Instruction(t) if is_summary(t) => break,
-            _ => (),
+        if let Message::Checkpoint(c) = &group[0] {
+            updating = !c.recent.is_empty();
+            break;
         }
         let entry = render(group, Form::Recent);
         let Some(left) = room.checked_sub(cost(&entry)) else {
@@ -277,7 +306,7 @@ impl Transcript {
                 Message::Checkpoint(c) => {
                     let _ = writeln!(
                         lead,
-                        "[Earlier summary; history[{}]]\n{}",
+                        "<summary history=\"history[{}]\">\n{}\n</summary>",
                         c.archive, c.summary
                     );
                     c.recent.to_string()
@@ -308,7 +337,7 @@ impl Transcript {
 
     pub(super) fn fit(&mut self, history: &[Message], room: u64) -> Option<String> {
         let last = self.steps.last()?.span.end;
-        let note = |n| format!("[Earlier transcript sections omitted: {n}]\n");
+        let note = |n| format!("<omitted sections=\"{n}\"/>\n");
         let count = self.steps.len();
         for form in [Form::Clipped, Form::NoOutputs, Form::UserOnly, Form::Omit] {
             if self.tokens <= room {

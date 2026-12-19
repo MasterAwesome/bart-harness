@@ -16,6 +16,10 @@ fn job_event(message: &Message) -> Option<&Notification> {
 
 pub(super) fn input_text(history: &[Message], at: usize) -> Option<Cow<'_, str>> {
     let message = history.get(at)?;
+    if matches!(message, Message::Notification(note) if note.kind == NotificationKind::Recovery && note.text.is_empty())
+    {
+        return None;
+    }
     let Some(first) = job_event(message) else {
         return Some(message.model_text());
     };

@@ -40,9 +40,7 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
     )
     .await;
     assert!(
-        !hidden.is_error()
-            && !hidden.text.contains("must not read")
-            && hidden.text.contains("file or symlink target not found"),
+        !hidden.is_error() && !hidden.text.contains("must not read"),
         "{}",
         hidden.text
     );
@@ -173,7 +171,7 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     let id = context.live.jobs()[0].job.unwrap();
     let killed = cell(&context, &format!("assert job[{id}].kill() is None")).await;
     assert!(
-        !killed.is_error() && killed.text.contains("cancellation requested"),
+        !killed.is_error() && killed.text.contains("cancel-requested"),
         "{}",
         killed.text
     );

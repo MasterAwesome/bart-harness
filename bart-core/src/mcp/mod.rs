@@ -807,7 +807,7 @@ fn unshown(block: &ContentBlock) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    bart!(Mcp, "{kind} {detail} not shown")
+    crate::xml::line("mcp", format!("{kind} {detail} not shown"))
 }
 
 fn client_config() -> ClientConfig {
@@ -1110,21 +1110,30 @@ fn clean(error: &str, secrets: &[String]) -> String {
 }
 
 fn diagnostic(redacted: &str) -> String {
-    let safe = redacted
-        .lines()
-        .take(64)
-        .map(|line| {
-            crate::terminal_text::safe_text(line, crate::terminal_text::TextMode::Diagnostic)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if safe.len() <= STDERR_TAIL_BYTES {
-        return safe;
+    const EDGE: usize = (STDERR_TAIL_BYTES - crate::xml::EXCERPT_OVERHEAD) / 2;
+    let clean = |line: &str| {
+        crate::terminal_text::safe_text(line, crate::terminal_text::TextMode::Diagnostic)
+    };
+    let mut lines = redacted.lines();
+    let mut first: Vec<_> = lines.by_ref().take(32).map(clean).collect();
+    let mut last: Vec<_> = lines.by_ref().rev().take(32).map(clean).collect();
+    last.reverse();
+    let split = |head: &str, tail: &str| {
+        crate::xml::excerpts(
+            &head[..head.floor_char_boundary(EDGE)],
+            &tail[tail.ceil_char_boundary(tail.len().saturating_sub(EDGE))..],
+        )
+    };
+    if lines.next().is_some() {
+        return split(&first.join("\n"), &last.join("\n"));
     }
-    let marker = concat!("\n", bart!(const Mcp, "diagnostic truncated"), "\n");
-    let head = safe.floor_char_boundary(STDERR_TAIL_BYTES / 2);
-    let tail = safe.ceil_char_boundary(safe.len() - (STDERR_TAIL_BYTES - head - marker.len()));
-    format!("{}{marker}{}", &safe[..head], &safe[tail..])
+    first.extend(last);
+    let safe = first.join("\n");
+    if safe.len() <= STDERR_TAIL_BYTES {
+        safe
+    } else {
+        split(&safe, &safe)
+    }
 }
 
 fn with_tail(error: &str, tail: &Mutex<VecDeque<u8>>, secrets: &[String]) -> String {

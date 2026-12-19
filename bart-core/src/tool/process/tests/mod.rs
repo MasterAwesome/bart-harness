@@ -216,8 +216,7 @@ async fn adoption_keeps_descendants_and_the_same_output_file_until_killed() {
         context.jobs.kill(id).await.unwrap();
         wait_until_dead(fs::read_to_string(dir.path().join("pid")).unwrap().trim()).await;
         let saved = fs::read_to_string(path).unwrap();
-        assert!(saved.contains("before"), "{saved}");
-        assert!(saved.contains("child process output follows"), "{saved}");
+        assert_eq!(saved, "before\n");
     }
 }
 
@@ -440,7 +439,7 @@ async fn adopted_partial_output_continues_once_in_the_same_file_and_job_output()
     let notes = context.jobs.take_notifications();
     assert_eq!(notes.len(), 1);
     assert!(
-        notes[0].text.contains("exit 4") && notes[0].text.contains("beforeafter"),
+        notes[0].text.contains(r#"exit="4""#) && notes[0].text.contains("beforeafter"),
         "{}",
         notes[0].text
     );

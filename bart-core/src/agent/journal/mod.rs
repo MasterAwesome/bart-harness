@@ -247,8 +247,7 @@ impl Journal {
         match self.conversation.exchange() {
             Exchange::Closed => false,
             Exchange::Open(step) => {
-                let skipped: Arc<str> =
-                    bart!(const NotRun, "the turn ended before this call was dispatched").into();
+                let skipped: Arc<str> = "<not-run>turn ended before dispatch</not-run>".into();
                 let messages = step
                     .remaining(self.history())
                     .enumerate()

@@ -143,6 +143,20 @@ pub(crate) enum CommandName {
 }
 
 impl CommandName {
+    pub(super) fn attributes(self, outcome: crate::history::JobOutcome) -> String {
+        use crate::history::JobOutcome;
+        let status = match outcome {
+            JobOutcome::Exit(code) => format!(r#"exit="{code}""#),
+            JobOutcome::Signal(signal) => format!(r#"signal="{signal}""#),
+            JobOutcome::Killed => r#"outcome="killed""#.into(),
+            JobOutcome::Unknown => r#"outcome="unknown""#.into(),
+        };
+        match self {
+            Self::Process { .. } => format!(r#"ref="{}" {status}"#, self.reference()),
+            Self::Job(id) => format!(r#"id="{id}" {status}"#),
+        }
+    }
+
     pub(super) fn reference(self) -> String {
         match self {
             Self::Process { cell, call } => format!("cell[{cell}].run[{call}]"),
@@ -588,30 +602,28 @@ impl StatusWriter {
     }
 
     pub(in crate::tool) fn finish(mut self, omitted: u64) -> String {
-        match self.artifact.take() {
-            Some(Ok(mut artifact)) => {
-                artifact.finalize();
-                if omitted == 0 && artifact.complete() {
-                    String::new()
-                } else {
-                    let records = artifact.describe("all records");
-                    if omitted > 0 {
-                        bart!(Run, "{omitted} more not shown; {records}")
-                    } else {
-                        bart!(Run, "{records}")
-                    }
-                }
-            }
-            Some(Err(error)) => {
-                let failure = bart!(Run, "records not saved; {error}");
-                if omitted > 0 {
-                    format!("{}\n{failure}", bart!(Run, "{omitted} more not shown"))
-                } else {
-                    failure
-                }
-            }
-            None => String::new(),
+        let Some(artifact) = self.artifact.take() else {
+            return String::new();
+        };
+        let mut tag = String::from("<run");
+        if omitted > 0 {
+            let _ = write!(tag, r#" omitted="{omitted}""#);
         }
+        let problem = match artifact {
+            Ok(mut artifact) => {
+                artifact.finalize();
+                if artifact.complete() {
+                    return if omitted > 0 {
+                        format!(r#"{tag} records="{}"/>"#, artifact.reference)
+                    } else {
+                        String::new()
+                    };
+                }
+                artifact.describe("records")
+            }
+            Err(error) => format!("records not saved: {error}"),
+        };
+        format!("{tag}>{}</run>", crate::xml::text(problem))
     }
 }
 
@@ -711,6 +723,36 @@ impl CellFiles {
 
 pub(super) type CommandOutput = Collector<3>;
 
+struct Preview {
+    start: usize,
+    end: usize,
+    close: &'static str,
+}
+
+impl Preview {
+    fn clip(&self, head: &mut String, budget: usize) -> &'static str {
+        let limit = head.len().min(budget.saturating_sub(self.close.len() + 1));
+        if limit <= self.start {
+            head.truncate(self.start);
+            return "";
+        }
+        let limit = head.floor_char_boundary(limit);
+        let fragment = &head[self.start..limit];
+        let Some((opening, _)) = fragment.split_once('\n') else {
+            head.truncate(self.start);
+            return "";
+        };
+        if opening.ends_with("/>") {
+            return "";
+        }
+        if head.len() > limit {
+            let cut = fragment.rfind('\n').map_or(limit, |i| self.start + i + 1);
+            head.truncate(if cut >= limit / 2 { cut } else { limit });
+        }
+        self.close
+    }
+}
+
 pub(in crate::tool) struct Collector<const STREAMS: usize = 0> {
     streams: [io::Result<Artifact>; STREAMS],
     capture_failure: Option<CaptureFailure>,
@@ -721,6 +763,7 @@ pub(in crate::tool) struct Collector<const STREAMS: usize = 0> {
     chars: usize,
     overflowed: bool,
     preview: bool,
+    fragments: Vec<Preview>,
     previous_bytes: usize,
     resumed: bool,
     name: Name,
@@ -973,6 +1016,7 @@ impl<const STREAMS: usize> Collector<STREAMS> {
             chars: 0,
             overflowed: false,
             preview: false,
+            fragments: Vec::new(),
             previous_bytes: 0,
             resumed: false,
             name,
@@ -1012,6 +1056,42 @@ impl<const STREAMS: usize> Collector<STREAMS> {
 
     pub(in crate::tool) fn budget(&self) -> usize {
         self.budget
+    }
+
+    pub(in crate::tool) fn position(&self) -> usize {
+        self.bytes - self.previous_bytes
+    }
+
+    pub(in crate::tool) fn preview_boundary(&mut self, kind: u8, pending: usize) {
+        let position = self.position() + pending;
+        let close = match kind {
+            b'r' => "</read>",
+            b'c' => "</run>",
+            b'j' => "</job>",
+            b'h' => "</head>",
+            b't' => "</tail>",
+            b'd' => "</diagnostic>",
+            b'e' => {
+                if position <= self.budget
+                    && let Some(last) = self
+                        .fragments
+                        .iter_mut()
+                        .rev()
+                        .find(|p| p.end == usize::MAX)
+                {
+                    last.end = position;
+                }
+                return;
+            }
+            _ => return,
+        };
+        if position < self.budget {
+            self.fragments.push(Preview {
+                start: position,
+                end: usize::MAX,
+                close,
+            });
+        }
     }
 
     pub(in crate::tool) fn reserve_page(&mut self) -> usize {
@@ -1126,7 +1206,24 @@ impl<const STREAMS: usize> Collector<STREAMS> {
                     head.truncate(end);
                 }
             }
+            let mut budget = self.budget;
+            let mut closing = Vec::new();
+            for part in &self.fragments {
+                if part.start < head.len() && head.len() < part.end {
+                    let tag = part.clip(&mut head, budget);
+                    if !tag.is_empty() {
+                        budget = budget.saturating_sub(tag.len() + 1);
+                        closing.push(tag);
+                    }
+                }
+            }
             let shown = self.previous_bytes + head.len();
+            for tag in closing.into_iter().rev() {
+                if !head.ends_with('\n') {
+                    head.push('\n');
+                }
+                head.push_str(tag);
+            }
             let cell = self.cell();
             let (shown, recovery) = cell.map_or((shown, Recovery::Unsaved(cell)), |cell| {
                 self.output.storage.remember(cell, &saved, Some(shown))
@@ -1142,7 +1239,7 @@ impl<const STREAMS: usize> Collector<STREAMS> {
             let _ = writeln!(
                 notes,
                 "{}",
-                bart!(Output, "{}", self.output.describe("saved"))
+                crate::xml::line("output", self.output.describe("saved"))
             );
         }
         match &self.capture_failure {
@@ -1150,10 +1247,12 @@ impl<const STREAMS: usize> Collector<STREAMS> {
                 let _ = writeln!(
                     notes,
                     "{}",
-                    bart!(
-                        Output,
-                        "{error}; {} incomplete; total output size unknown",
-                        self.output.reference
+                    crate::xml::line(
+                        "output",
+                        format!(
+                            "{error}; {} incomplete; total output size unknown",
+                            self.output.reference
+                        )
                     )
                 );
             }
@@ -1161,10 +1260,12 @@ impl<const STREAMS: usize> Collector<STREAMS> {
                 let _ = writeln!(
                     notes,
                     "{}",
-                    bart!(
-                        Output,
-                        "drain deadline before EOF; {} incomplete; total output size unknown",
-                        self.output.reference
+                    crate::xml::line(
+                        "output",
+                        format!(
+                            "drain deadline before EOF; {} incomplete; total output size unknown",
+                            self.output.reference
+                        )
                     )
                 );
             }
@@ -1180,7 +1281,7 @@ pub(in crate::tool) fn render(prefix: &str, notes: &str) -> String {
     if notes.is_empty() {
         return prefix.to_owned();
     }
-    let omitted = bart!(const Output, "further notes omitted");
+    let omitted = r#"<output notes="omitted"/>"#;
     let mut result = prefix.to_owned();
     if !prefix.is_empty() && !prefix.ends_with('\n') {
         result.push_str(HOST_METADATA_BOUNDARY);
@@ -1227,23 +1328,28 @@ pub(super) enum Recovery {
 }
 
 pub(super) fn truncation(shown: usize, total: usize, recovery: Recovery) -> String {
-    let (cell, rest) = match recovery {
+    let omitted = total.saturating_sub(shown);
+    let mut tag = format!(r#"<output omitted-bytes="{omitted}""#);
+    match recovery {
         Recovery::Saved { cell, complete } => {
-            let mut rest = if complete {
-                String::new()
-            } else {
-                "; saved copy incomplete".into()
-            };
-            if shown < total {
-                let _ = write!(rest, "; cell[{cell}].remaining()");
-                return bart!(Output, "{shown}/{total} bytes shown{rest}");
+            if !complete {
+                tag.push_str(r#" saved="partial""#);
             }
-            (Some(cell), rest)
+            if shown < total {
+                let _ = write!(tag, r#" next="cell[{cell}].remaining()""#);
+            } else {
+                let _ = write!(tag, r#" cell="{cell}""#);
+            }
         }
-        Recovery::Unsaved(cell) => (cell, "; rest not saved".into()),
-    };
-    let label = cell.map_or_else(String::new, |cell| format!("cell[{cell}] "));
-    bart!(Output, "{label}{shown}/{total} bytes shown{rest}")
+        Recovery::Unsaved(cell) => {
+            tag.push_str(r#" saved="false""#);
+            if let Some(cell) = cell {
+                let _ = write!(tag, r#" cell="{cell}""#);
+            }
+        }
+    }
+    tag.push_str("/>");
+    tag
 }
 
 struct SavedOutput {
@@ -1265,7 +1371,7 @@ impl Page {
             cell,
             complete: saved.is_complete(),
         };
-        let reserve = truncation(total, total.saturating_add(1), recovery()).len() + 2;
+        let reserve = truncation(0, total, recovery()).len() + 2;
         file.seek(SeekFrom::Start(shown.min(total) as u64))?;
         let limit = room.saturating_sub(reserve);
         let mut bytes = Vec::new();
@@ -1281,10 +1387,15 @@ impl Page {
         if text.len() < total.saturating_sub(shown) {
             truncate_prefix(&mut text, limit);
         }
-        Ok(Self {
-            notice: truncation(shown + text.len(), total, recovery()),
-            text,
-        })
+        let end = shown + text.len();
+        let notice = if end < total || !saved.is_complete() {
+            truncation(end, total, recovery())
+        } else if text.is_empty() {
+            r#"<output end="true"/>"#.into()
+        } else {
+            String::new()
+        };
+        Ok(Self { text, notice })
     }
 }
 

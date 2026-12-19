@@ -694,16 +694,46 @@ impl Transcript {
 
     fn notify(&mut self, notification: Notification, done: &mut Vec<Block>, width: u16) {
         let job = notification.terminal_job();
-        let recovery = matches!(
-            notification.kind,
-            NotificationKind::Recovery | NotificationKind::JobLost { .. }
-        );
         let Notification { text, kind } = notification;
-        let text = Clean::new(&text);
         self.flush_text(done);
-        let (heading, body) = text.split_once('\n').unwrap_or((&text, ""));
-        let heading = heading.trim_start_matches('[').trim_end_matches(']');
-        let title = &heading[..heading.floor_char_boundary(heading.len().min(500))];
+        let body = text.split_once('\n').map_or("", |(_, body)| body);
+        let body = body
+            .strip_suffix("\n</job>")
+            .or_else(|| body.strip_suffix("\n</match>"))
+            .unwrap_or(body);
+        let (title, code, output) = match &kind {
+            NotificationKind::JobFinished {
+                id,
+                outcome,
+                command,
+                ..
+            } => (
+                format!("job {id} · {}", outcome.label()),
+                clean_job_command(command),
+                body,
+            ),
+            NotificationKind::JobMatched { id } => (format!("job {id} · matched"), "".into(), body),
+            NotificationKind::JobCommandExited {
+                id,
+                outcome,
+                command,
+            } => (
+                format!("job {id} · {}; child processes still run", outcome.label()),
+                clean_job_command(command),
+                body,
+            ),
+            NotificationKind::JobDetached { id } => (
+                format!("job {id} · detached"),
+                "".into(),
+                "caller owns cleanup; subsequent output discarded",
+            ),
+            NotificationKind::Recovery => ("Python state reset".into(), "".into(), text.as_ref()),
+            NotificationKind::JobLost { id } => (
+                format!("resume: job {id} · effects unknown"),
+                "".into(),
+                "job may still be running",
+            ),
+        };
         let sequence = self.next_detail.take_next();
         if let NotificationKind::JobFinished {
             id,
@@ -733,7 +763,7 @@ impl Transcript {
         ) {
             self.emit(
                 Kind::Notice,
-                vec![RenderRow::detail(Line::from(title.to_owned()), sequence)],
+                vec![RenderRow::detail(Line::from(title.clone()), sequence)],
                 done,
             );
         }
@@ -749,27 +779,10 @@ impl Transcript {
             },
             live_run_id: None,
             order_hint: order,
-            title: if recovery {
-                Clean::new(&job.map_or_else(
-                    || "Python state reset".into(),
-                    |job| format!("resume: job {job} · effects unknown"),
-                ))
-            } else {
-                Clean::new(title)
-            },
+            title: Clean::new(&title),
             review: None,
-            code: Clean::new(if recovery {
-                ""
-            } else if let NotificationKind::JobFinished { command, .. }
-            | NotificationKind::JobCommandExited { command, .. } = &kind
-            {
-                command
-            } else {
-                heading
-                    .split_once(": ")
-                    .map_or(heading, |(_, command)| command)
-            }),
-            output: Clean::new(if recovery { title } else { body }),
+            code: Clean::new(&code),
+            output: Clean::new(output),
             highlights: Vec::new(),
         });
         self.bound_details();

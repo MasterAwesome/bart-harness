@@ -195,7 +195,7 @@ def fixture():
             assert str(42 if index == 1 else 56) in result["result"]["content"][0]["text"]
             images = [block for block in result["result"]["content"] if block["type"] == "image"]
             assert images == ([{"type": "image", "data": PIXEL, "mimeType": "image/png"}] if index == 2 else []), images
-            notes = [block for block in result["result"]["content"] if block.get("text", "").startswith("[Bart job[")]
+            notes = [block for block in result["result"]["content"] if block.get("text", "").startswith("<job ")]
             record("released", call=index, notes=len(notes))
             if index == 1:
                 callback(2)
@@ -266,7 +266,7 @@ def check(binary):
         assert len([e for e in seen if e["event"] == "released"]) == 2
         assert sum(e["notes"] for e in seen if e["event"] == "released") == 1
         last = [e for e in seen if e["pid"] == mains[1]["pid"] and e["event"] == "input"][0]
-        assert "[Bart summary: replaces earlier context" in last["text"], last
+        assert "<conversation-checkpoint " in last["text"], last
         assert 0.01 in costs, costs
         limited = subprocess.run(args + ["--prompt", "limited"], cwd=root, env=env, text=True,
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)

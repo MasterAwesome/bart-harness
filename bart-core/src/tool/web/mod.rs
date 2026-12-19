@@ -33,8 +33,9 @@ pub(super) async fn search(
     let resolved = resolve_search(route).await;
     let mut output = Vec::with_capacity(queries.len());
     for batch in queries.chunks(SEARCH_CONCURRENCY) {
+        let start = output.len();
         output.extend(
-            futures_util::future::join_all(batch.iter().map(|query| {
+            futures_util::future::join_all(batch.iter().enumerate().map(|(index, query)| {
                 let activity = live.scoped_activity(&format!("web_search({query:?})"));
                 let resolved = &resolved;
                 async move {
@@ -45,9 +46,20 @@ pub(super) async fn search(
                         Err(error) => Err(error.clone()),
                     };
                     activity.finish(result.is_ok());
-                    let header = bart!(WebSearch, "{}", query.escape_debug());
-                    let text = result.unwrap_or_else(|error| bart!(WebSearch, "failed; {error}"));
-                    format!("{header}\n{text}")
+                    let number = start + index + 1;
+                    match result {
+                        Ok(text) if queries.len() == 1 => text,
+                        Ok(text) if text.is_empty() => format!(r#"<search n="{number}"/>"#),
+                        Ok(text) => format!("<search n=\"{number}\">\n{text}\n</search>"),
+                        Err(error) => {
+                            let error = crate::xml::text(error);
+                            if queries.len() == 1 {
+                                format!(r#"<search failed="true">{error}</search>"#)
+                            } else {
+                                format!(r#"<search n="{number}" failed="true">{error}</search>"#)
+                            }
+                        }
+                    }
                 }
             }))
             .await,
@@ -151,10 +163,12 @@ fn render(found: &provider::search::SearchResult) -> String {
         let _ = write!(
             text,
             "\n\n{}",
-            bart!(
-                WebSearch,
-                "some searches failed ({}); the answer may be incomplete",
-                found.errors.join(", ")
+            crate::xml::line(
+                "search",
+                format!(
+                    "some searches failed ({}); the answer may be incomplete",
+                    found.errors.join(", ")
+                )
             )
         );
     }

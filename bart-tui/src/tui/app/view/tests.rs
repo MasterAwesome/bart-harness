@@ -899,7 +899,7 @@ mod cell_click_and_hover {
             },
             UiEvent::Compacted("compaction body".into()),
             UiEvent::Notification(Notification {
-                text: "[job 1]\njob detail".into(),
+                text: "<job id=\"1\" exit=\"0\">\njob detail\n</job>".into(),
                 kind: NotificationKind::JobFinished {
                     id: 1,
                     outcome: JobOutcome::Exit(0),

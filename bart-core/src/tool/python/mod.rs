@@ -264,7 +264,7 @@ def whoami() -> dict:
 const WEB_SEARCH: &str = r#"
 @auto_display
 def web_search(*queries: str) -> list[str]:
-    """Batch queries: web_search("SSE framing", "RFC 7636"). Call bare for [Bart web_search: query] sections.
+    """Batch queries: web_search("SSE framing", "RFC 7636"). Bare results follow query order.
     Returns one string per query in order; failures independent. Assign only for Python processing."""
 "#;
 
@@ -342,7 +342,8 @@ async fn run(
     live: &Run,
     gate: Option<&mut crate::approval::Gate<'_>>,
 ) -> Result<Output, String> {
-    let arguments = Arguments::parse(arguments)?;
+    let arguments =
+        Arguments::parse(arguments).map_err(|error| crate::xml::line("not-run", error))?;
     let cell_timeout = context.cell_timeout;
     let mut review = CellReview { id, context, gate };
     let (slot, prior) = match prepared_slot(&arguments, live, &mut review).await {
@@ -351,7 +352,9 @@ async fn run(
     };
     let files = CellFiles::open(context.output_budget, &context.artifacts, &arguments.code)
         .await
-        .map_err(|error| format!("cannot create the output file: {error}"))?;
+        .map_err(|error| {
+            crate::xml::line("not-run", format!("cannot create the output file: {error}"))
+        })?;
     let mut capture = Capture::new(files, live);
     live.progress().file(capture.collector.path());
     if let Some(earlier) = &prior {
@@ -360,7 +363,7 @@ async fn run(
             .line(earlier.prefix().trim_end_matches('\n'));
         capture
             .collector
-            .line(&bart!(Cell, "cell[{}] result", capture.cell));
+            .line(&format!(r#"<cell id="{}" part="result"/>"#, capture.cell));
     }
     let prior = prior.map(|earlier| {
         let output = *earlier.output;
@@ -378,7 +381,12 @@ async fn run(
     let (Outcome { capture, end }, note) =
         host::start_cell(slot, capture, &arguments, live, &mut review)
             .await
-            .map_err(|error| bart!(Cell, "cell[{cell}] not started; {error}"))?;
+            .map_err(|error| {
+                format!(
+                    r#"<not-run cell="{cell}">{}</not-run>"#,
+                    crate::xml::text(error)
+                )
+            })?;
     Ok(capture
         .finish(
             end,
@@ -406,7 +414,7 @@ async fn prepared_slot(
         .await
         .map_err(|reason| Refusal::Denied {
             earlier: None,
-            reason,
+            reason: crate::xml::line("not-run", reason),
         })?;
     if let Some(Outcome { capture, end }) = earlier {
         let settled = matches!(end, End::Done { .. } | End::Cancelled);
@@ -430,7 +438,7 @@ async fn prepared_slot(
     if context.interpreter.is_stopped() {
         return Err(Refusal::Denied {
             earlier: prior,
-            reason: bart!(const NotRun, "session stopped").into(),
+            reason: "<not-run>session stopped</not-run>".into(),
         });
     }
     if let Some(gate) = review
@@ -460,7 +468,7 @@ async fn prepared_slot(
         if context.interpreter.is_stopped() {
             return Err(Refusal::Denied {
                 earlier: prior,
-                reason: bart!(const NotRun, "session stopped").into(),
+                reason: "<not-run>session stopped</not-run>".into(),
             });
         }
     }

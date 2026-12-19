@@ -36,7 +36,7 @@ impl Input {
             return Err(FULL.into());
         }
         let mut file = InlineMedia::read(path)?;
-        file.label = format!("[attachment {}]", self.media.len() + 1);
+        file.label = format!(r#"<attachment n="{}"/>"#, self.media.len() + 1);
         if !InputSize::draft(&self.text, self.media.iter().chain([&file]))
             .with_pastes(file.label.len().saturating_add(self.pasted_bytes))
             .fits()

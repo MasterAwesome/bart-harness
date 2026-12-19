@@ -1,4 +1,4 @@
-use std::io::ErrorKind;
+use std::{fmt::Write as _, io::ErrorKind};
 
 use crate::history::{Notification, NotificationKind};
 use crate::tool::{
@@ -21,26 +21,48 @@ impl Finished {
         let report = self.report;
         let excerpt = output::trim_excerpt_to_bytes(&report.excerpt, grant);
         let mut notes = Vec::new();
-        if let Some(summary) = preview(id, &report, excerpt) {
-            notes.push(summary);
+        let status = &self.status;
+        let mut problems = Vec::new();
+        if status.timed_out {
+            problems.push("timed out");
+        }
+        if status.cancelled {
+            problems.push("cancelled");
+        }
+        if status.status_unavailable && status.outcome != crate::history::JobOutcome::Unknown {
+            problems.push("exit status unavailable");
+        }
+        if status.cleanup == super::Cleanup::Unconfirmed {
+            problems.push("cleanup unconfirmed; processes may still be running");
+        }
+        if !problems.is_empty() {
+            notes.push(crate::xml::line("warning", problems.join("; ")));
         }
         if let Some(failure) = &report.capture_failure {
             let cause = match failure {
                 CaptureFailure::Read(_) => "reading output failed",
                 CaptureFailure::DrainDeadline => "output did not finish in time",
             };
-            notes.push(bart!(
-                Output,
-                "capture incomplete: {cause}; total size unknown"
+            notes.push(crate::xml::line(
+                "output",
+                format!("capture incomplete: {cause}; total size unknown"),
             ));
         }
         storage_notes(&mut notes, &report, self.result_problem);
-        let body = output::render(excerpt, &notes.join("\n"));
-        let mut text = heading(id, &self.command, &self.status);
-        if !body.is_empty() {
-            text.push('\n');
-            text.push_str(&body);
+        let mut attrs = output::CommandName::Job(id).attributes(status.outcome);
+        if report.saved.bytes > 0 && report.excerpt.is_empty() {
+            attrs.push_str(r#" preview="blank""#);
+        } else if excerpt.is_empty() && !report.excerpt.is_empty() {
+            attrs.push_str(r#" preview="omitted""#);
+        } else if report.truncated || excerpt.len() < report.excerpt.len() {
+            let _ = write!(attrs, r#" tail="{}""#, excerpt.lines().count());
         }
+        let body = output::render(excerpt, &notes.join("\n"));
+        let text = if body.is_empty() {
+            format!("<job {attrs}/>")
+        } else {
+            format!("<job {attrs}>\n{body}\n</job>")
+        };
         Notification {
             text: text.into(),
             kind: NotificationKind::JobFinished {
@@ -51,57 +73,6 @@ impl Finished {
             },
         }
     }
-}
-
-fn heading(id: u32, command: &Argv, status: &JobStatus) -> String {
-    let display = command.display();
-    let first = display.lines().next().unwrap_or_default();
-    let mut summary = first[..first.floor_char_boundary(200)].to_owned();
-    if summary.len() < display.len() {
-        summary.push_str(" …");
-    }
-    let mut state = format!("{} after {:.1}s", status.outcome.label(), status.elapsed);
-    if status.timed_out {
-        state.push_str("; timed out");
-    }
-    if status.cancelled {
-        state.push_str("; cancelled");
-    }
-    if status.status_unavailable {
-        state.push_str("; exit status unavailable");
-    }
-    if status.cleanup == super::Cleanup::Unconfirmed {
-        state.push_str("; cleanup unconfirmed; processes may still be running");
-    }
-    bart!(Ref, "job[{id}] {state}; {summary}")
-}
-
-fn preview(id: u32, report: &JobReport, excerpt: &str) -> Option<String> {
-    let total = report.saved.bytes;
-    if total == 0 {
-        return report
-            .saved
-            .is_complete()
-            .then(|| bart!(Output, "empty output"));
-    }
-    let shown = excerpt.len();
-    let summary = if report.excerpt.is_empty() {
-        format!("{total} bytes of blank output captured")
-    } else if excerpt.is_empty() {
-        "preview omitted".to_owned()
-    } else if !report.truncated && shown == report.excerpt.len() {
-        return None;
-    } else if report.capture_failure.is_some() {
-        format!("last {shown} captured bytes shown")
-    } else {
-        format!("last {shown}/{total} bytes shown")
-    };
-    Some(match report.saved_log {
-        SavedLog::Missing(_) => bart!(Output, "{summary}"),
-        SavedLog::Complete | SavedLog::Partial(_) => {
-            bart!(Output, "{summary}; read(job[{id}], offset=-50)")
-        }
-    })
 }
 
 pub(super) fn storage_reason(problem: SaveProblem) -> &'static str {
@@ -154,11 +125,9 @@ fn storage_notes(notes: &mut Vec<String>, report: &JobReport, result: Option<Sav
         add(problem, "saved result unavailable");
     }
     for (problem, effects) in groups {
-        notes.push(bart!(
-            Output,
-            "{}: {}",
-            storage_reason(problem),
-            effects.join("; ")
+        notes.push(crate::xml::line(
+            "output",
+            format!("{}: {}", storage_reason(problem), effects.join("; ")),
         ));
     }
 }
