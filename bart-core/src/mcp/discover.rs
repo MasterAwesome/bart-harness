@@ -28,6 +28,7 @@ impl<'a> Find<'a> {
         match (scope, query.map(str::trim)) {
             (_, Some("")) => Err("MCP search query must not be empty; omit it to browse".into()),
             (server, Some(query)) => Ok(Self::Search { server, query }),
+            (Some(server), None) if server.trim().is_empty() => Ok(Self::Servers),
             (Some(server), None) => Ok(Self::Browse(server)),
             (None, None) => Ok(Self::Servers),
         }

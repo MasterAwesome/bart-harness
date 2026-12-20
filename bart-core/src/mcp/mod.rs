@@ -667,7 +667,7 @@ impl Registry {
             .servers()
             .get(name)
             .map(|server| server.status.subscribe())
-            .ok_or_else(|| format!("no MCP server named {name}; mcp.find() lists them"))?;
+            .ok_or_else(|| format!("no MCP server named {name}; use mcp.find() to list servers or mcp.find(query={name:?}) to search"))?;
         ready(status).await
     }
 }
