@@ -31,6 +31,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             | Message::UserSource(_)
             | Message::Checkpoint(_)
             | Message::Instruction(_)
+            | Message::Swarm(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
                 let Some(text) = super::prepare::input_text(&request.history, at) else {

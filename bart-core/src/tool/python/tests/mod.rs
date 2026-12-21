@@ -1811,6 +1811,8 @@ fn description_distinguishes_readable_media_from_generation_routes() {
         ],
         modalities: Modalities::default(),
         mode: crate::tool::TurnMode::Session,
+        subagents: false,
+        swarm: false,
     };
     surface.modalities.set(Capability::Image, false);
     let text = definition(&surface).description;
@@ -1842,7 +1844,7 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
         for web_search in [false, true] {
             for display in [false, true] {
                 for mcp in [false, true] {
-                    let one_turn = escape != web_search;
+                    let autonomous = escape != web_search;
                     let text = super::definition(&super::Surface {
                         generators: Vec::new(),
                         modalities: if display {
@@ -1853,11 +1855,13 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                         mcp,
                         escape,
                         web_search,
-                        mode: if one_turn {
+                        mode: if autonomous {
                             crate::tool::TurnMode::Prompt(crate::tool::BackgroundJobs::Stop)
                         } else {
                             crate::tool::TurnMode::Session
                         },
+                        subagents: false,
+                        swarm: false,
                     })
                     .description;
                     let case = format!(
@@ -1866,8 +1870,8 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
                     assert_eq!(text.contains("sandbox: bool"), escape, "{case}");
                     assert_eq!(text.contains("sandbox=False"), escape, "{case}");
                     assert_eq!(text.contains("previews Image."), display, "{case}");
-                    assert_eq!(text.contains(".wait("), one_turn, "{case}");
-                    assert_eq!(text.contains("def wait(self"), one_turn, "{case}");
+                    assert_eq!(text.contains(".wait("), autonomous, "{case}");
+                    assert_eq!(text.contains("def wait(self"), autonomous, "{case}");
                     assert!(
                         !text.contains("one-line status")
                             && !text.contains("The user cannot reply")
@@ -1909,23 +1913,24 @@ fn the_description_names_only_what_the_session_has_and_its_interface_is_python()
 }
 
 #[tokio::test]
-async fn job_wait_exists_only_in_one_turn_sessions() {
-    for one_turn in [false, true] {
+async fn job_wait_exists_only_in_autonomous_sessions() {
+    use crate::tool::{BackgroundJobs, TurnMode};
+    for (mode, can_wait) in [
+        (TurnMode::Session, false),
+        (TurnMode::Prompt(BackgroundJobs::Stop), true),
+        (TurnMode::Subagent, true),
+    ] {
         let dir = TempDir::new("python-job-wait");
         let context = session(dir.path(), Confinement::Unrestricted, 10_000);
-        context.set_turn_mode(if one_turn {
-            crate::tool::TurnMode::Prompt(crate::tool::BackgroundJobs::Stop)
-        } else {
-            crate::tool::TurnMode::Session
-        });
-        let code = if one_turn {
+        context.set_turn_mode(mode);
+        let code = if can_wait {
             "j = bg_run(['echo', 'waited'])\nassert hasattr(j, 'wait')\nr = j.wait()\nassert type(r) is Result and r.return_code == 0 and r.stdout == 'waited\\n'\nj.wait()"
         } else {
             "j = bg_run(['true'])\nassert not hasattr(j, 'wait')"
         };
         let output = cell(&context, code).await;
         assert!(!output.is_error(), "{}", output.text);
-        if one_turn {
+        if can_wait {
             assert_eq!(output.text, "<job id=\"1\" exit=\"0\">\nwaited\n</job>");
             assert_eq!(output.waited_jobs, [1]);
             assert!(context.jobs.has_notifications());
@@ -2501,6 +2506,8 @@ async fn every_name_the_stub_defines_exists_in_cells_with_its_parameters() {
         escape: false,
         web_search: false,
         mode: crate::tool::TurnMode::Session,
+        subagents: false,
+        swarm: false,
     })
     .description;
     let stub = description
@@ -4349,5 +4356,33 @@ assert sound.data == Path("sound").read_bytes()"#,
     assert_eq!(
         shown.media[0].bytes(),
         fs::read(dir.path().join("sound")).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn subagents_python_requires_a_delegating_session() {
+    let dir = TempDir::new("python-subagents-unavailable");
+    let context = session(dir.path(), Confinement::Unrestricted, 1000);
+    let output = cell(&context, "subagents.create('test')").await;
+    assert!(
+        output.is_error() && output.text.contains("NameError"),
+        "{}",
+        output.text
+    );
+}
+
+#[tokio::test]
+async fn subagents_python_disabled_by_preference() {
+    let dir = TempDir::new("python-subagents-disabled");
+    let context = session(dir.path(), Confinement::Unrestricted, 1000);
+    context.preferences.modify(|current| {
+        current.effective.subagents = false;
+    });
+    let output = cell(&context, r#"subagents.create("agent-0")"#).await;
+    assert!(output.is_error(), "{}", output.text);
+    assert!(
+        output.text.contains("NameError") || output.text.contains("subagents are disabled"),
+        "{}",
+        output.text
     );
 }

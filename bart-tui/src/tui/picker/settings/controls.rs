@@ -26,7 +26,7 @@ impl Toggle {
 
     pub(super) fn find(p: &Preferences, key: &str) -> Option<Self> {
         Self::permissions(p)
-            .chain([Self::diffs(p), Self::wait_for_reset(p)])
+            .chain([Self::diffs(p), Self::subagents(p), Self::wait_for_reset(p)])
             .find(|t| t.name == key)
     }
 
@@ -58,6 +58,10 @@ impl Toggle {
 
     pub(super) fn diffs(p: &Preferences) -> Self {
         Self::new("Diffs", p.diffs, Change::Diffs(!p.diffs))
+    }
+
+    pub(super) fn subagents(p: &Preferences) -> Self {
+        Self::new("Subagents", p.subagents, Change::Subagents(!p.subagents))
     }
 
     pub(super) fn wait_for_reset(p: &Preferences) -> Self {

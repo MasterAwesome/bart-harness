@@ -107,7 +107,7 @@ impl App {
     fn end_turn(&mut self) {
         self.turn = None;
         match &mut self.surface {
-            Some(Surface::Approval(_)) => self.surface = None,
+            Some(Surface::Approval(approval)) if !approval.delegated => self.surface = None,
             Some(Surface::Picker(Picker::Settings(settings))) => {
                 settings.set_running(false);
                 if self.needs_context() {
@@ -236,7 +236,7 @@ impl App {
                 self.set_status(StatusKind::Info, "approval waiting · Esc to review");
             } else {
                 self.set_picker(None);
-                self.set_approval(answer.clone());
+                self.set_approval(answer.clone(), None);
             }
         }
         if let Some(turn) = &mut self.turn {

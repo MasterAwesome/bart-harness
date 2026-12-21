@@ -60,6 +60,10 @@ impl Search {
         !self.query.is_empty()
     }
 
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
     pub(super) fn lower(&self) -> &str {
         &self.lower
     }

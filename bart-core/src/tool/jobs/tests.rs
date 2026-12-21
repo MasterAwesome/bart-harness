@@ -204,6 +204,33 @@ fn match_excerpt_preserves_late_and_oversized_matches_within_200_bytes() {
 }
 
 #[tokio::test]
+async fn agent_results_arrive_in_full_without_using_process_slots() {
+    let jobs = Jobs::after(0);
+    for id in 1..=4 {
+        jobs.agent_event(
+            ("tester", "generation"),
+            id,
+            AgentOutcome::Completed,
+            None,
+            &"界".repeat(2000),
+            id == 4,
+        );
+    }
+    assert_eq!(jobs.running_count(), 0);
+    jobs.dismiss_finished(&[1, 2, 3, 4]);
+    assert!(jobs.agent_wake());
+    let notes = jobs.take_notifications();
+    assert_eq!(notes.len(), 4);
+    for (index, note) in notes.into_iter().enumerate() {
+        assert!(
+            matches!(note.kind, NotificationKind::AgentEvent { oneoff, .. } if oneoff == (index == 3))
+        );
+        assert!(note.text.contains(&"界".repeat(2000)));
+    }
+    assert!(!jobs.has_notifications());
+}
+
+#[tokio::test]
 async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
     use crate::history::JobOutcome;
     use crate::tool::{
@@ -228,7 +255,17 @@ async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
     context.artifacts.exhaust_quota();
     let unsaved = start_script(&context, "printf '%03072dANSWER\\n' 0", None).await;
     assert_eq!(context.jobs.settled().await, Cleanup::Settled);
-    let notes = context.jobs.take_notifications();
+    context.jobs.agent_event(
+        ("review", "gen"),
+        1,
+        AgentOutcome::Completed,
+        None,
+        "reviewed",
+        false,
+    );
+    assert!(context.jobs.agent_wake());
+    let mut notes = context.jobs.take_notifications();
+    assert!(notes.pop().unwrap().text.contains("reviewed"));
     let mut bytes = 0;
     let mut matched = Vec::new();
     let mut finished = Vec::new();

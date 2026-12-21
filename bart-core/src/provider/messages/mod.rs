@@ -140,6 +140,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
             | Message::UserSource(_)
             | Message::Checkpoint(_)
             | Message::Instruction(_)
+            | Message::Swarm(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
                 let Some(text) = super::prepare::input_text(&request.history, at) else {

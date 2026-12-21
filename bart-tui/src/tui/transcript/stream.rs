@@ -6,12 +6,37 @@ use crate::{
 };
 
 pub(in crate::tui) fn project(transcript: &mut Transcript, session: &Session, width: u16) {
-    for entry in session.journal().entries() {
-        let blocks = transcript.project(entry, session.journal().reviews(), width);
-        transcript.append(blocks, None);
+    project_entries(
+        transcript,
+        session.journal().entries(),
+        session.journal().reviews(),
+        width,
+        true,
+        None,
+    );
+}
+
+pub(in crate::tui) fn project_entries<'a>(
+    transcript: &mut Transcript,
+    entries: impl Iterator<Item = Entry<'a>>,
+    reviews: &std::collections::VecDeque<crate::history::Review>,
+    width: u16,
+    finished: bool,
+    protected: Option<(u64, u64)>,
+) -> Vec<u64> {
+    let mut evicted = Vec::new();
+    for entry in entries {
+        let blocks = transcript.project(entry, reviews, width);
+        evicted.extend(transcript.append(blocks, protected));
     }
-    let end = transcript.end(None, width);
-    transcript.append(end, None);
+    if finished {
+        let end = transcript.end(None, width);
+        evicted.extend(transcript.append(end, protected));
+    }
+    if !finished || !transcript.tail().is_empty() {
+        transcript.sync_tail(width);
+    }
+    evicted
 }
 
 pub(in crate::tui) async fn project_rewind(session: &Session) -> Transcript {
@@ -125,26 +150,30 @@ impl Transcript {
                 self.note("Archived context", text);
                 done.push(self.notice(Text::from(Clean::new(text))));
             }
-            Message::Skill(skill) => {
-                if let Some(
-                    block @ Block {
-                        kind: Kind::User, ..
-                    },
-                ) = self.blocks.back_mut().map(|entry| &mut entry.block)
-                {
-                    let before = block.bytes();
-                    Arc::make_mut(&mut block.rows).push(RenderRow::literal(Line::styled(
-                        Clean::new(&format!("  {}", skill.label())),
-                        muted(Style::new()),
-                    )));
-                    self.bytes += block.bytes() - before;
-                    self.rows += 1;
-                }
-            }
+            Message::Swarm(text) => self.skill(&crate::history::Skill::swarm(text.clone())),
+            Message::Skill(skill) => self.skill(skill),
             Message::UserSource(_) | Message::Checkpoint(_) => {}
         }
         done
     }
+
+    fn skill(&mut self, skill: &crate::history::Skill) {
+        if let Some(
+            block @ Block {
+                kind: Kind::User, ..
+            },
+        ) = self.blocks.back_mut().map(|entry| &mut entry.block)
+        {
+            let before = block.bytes();
+            Arc::make_mut(&mut block.rows).push(RenderRow::literal(Line::styled(
+                Clean::new(&format!("  {}", skill.label())),
+                muted(Style::new()),
+            )));
+            self.bytes += block.bytes() - before;
+            self.rows += 1;
+        }
+    }
+
     pub(super) fn compaction_block(&mut self, detail: DetailSequence) -> Block {
         let text = self
             .spacing
@@ -178,6 +207,41 @@ mod tests {
             let blocks = transcript.apply(event, WIDTH);
             transcript.append(blocks, None);
         }
+    }
+
+    #[test]
+    fn replay_shows_oneoffs_and_stops_without_reusable_successes() {
+        let messages = ["a", "b", "solo", "c"].map(|name| {
+            Message::Notification(Notification {
+                text: "result".into(),
+                kind: NotificationKind::AgentEvent {
+                    woke: name != "solo",
+                    oneoff: name == "solo",
+                    name: name.into(),
+                    generation: "gen".into(),
+                    task_id: 1,
+                    state: if name == "c" {
+                        AgentOutcome::Stopped
+                    } else {
+                        AgentOutcome::Completed
+                    },
+                    usage: None,
+                },
+            })
+        });
+        let mut transcript = Transcript::default();
+        project_entries(
+            &mut transcript,
+            messages.iter().map(Entry::Message),
+            &VecDeque::new(),
+            WIDTH,
+            true,
+            None,
+        );
+        let rows = rendered(&transcript);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], "✓ agent solo");
+        assert!(rows[1].contains("agent c") && rows[1].contains("stopped"));
     }
 
     fn live_with_earlier_answer() -> Transcript {

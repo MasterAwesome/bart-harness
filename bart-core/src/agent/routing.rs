@@ -130,7 +130,7 @@ impl Routing {
         client: Client,
         store: Store,
         settings: Settings,
-        preferences: Current,
+        preferences: crate::preferences::State,
         cwd: std::path::PathBuf,
     ) -> Self {
         Self {
@@ -138,7 +138,7 @@ impl Routing {
             transport: crate::provider::Transport::new(cwd),
             store,
             settings,
-            preferences: preferences.into(),
+            preferences,
             catalog: Catalog::NotLooked,
             turn_output: None,
         }

@@ -149,7 +149,10 @@ fn render(messages: &[Message], form: Form) -> String {
             }
             Message::ToolResult(r) => output(&mut text, r, form),
             Message::Media(file) => media(&mut text, file),
-            Message::Skill(_) | Message::Instruction(_) | Message::Checkpoint(_) => (),
+            Message::Skill(_)
+            | Message::Instruction(_)
+            | Message::Swarm(_)
+            | Message::Checkpoint(_) => (),
         }
     }
     text.pop();
@@ -174,7 +177,7 @@ fn steps(history: &[Message]) -> impl DoubleEndedIterator<Item = &[Message]> {
     history.chunk_by(|_, next| {
         matches!(
             next,
-            Message::ToolResult(_) | Message::Media(_) | Message::Skill(_)
+            Message::ToolResult(_) | Message::Media(_) | Message::Skill(_) | Message::Swarm(_)
         )
     })
 }

@@ -14,12 +14,28 @@ use crate::{
 const VERSION: u64 = 1;
 pub(super) const MAX_LINE_BYTES: u64 = 256 * 1024 * 1024;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NestedHeader {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Header {
     version: u64,
     #[serde(flatten)]
     pub(super) meta: Meta,
     pub(super) project: String,
+    #[serde(flatten)]
+    pub(super) nested: NestedHeader,
 }
 
 impl Header {
@@ -28,6 +44,7 @@ impl Header {
             version: VERSION,
             meta: meta.clone(),
             project: project.to_owned(),
+            nested: NestedHeader::default(),
         }
     }
 }
@@ -62,7 +79,7 @@ pub(super) struct Entries<'a> {
     reader: BufReader<&'a File>,
     consumed: u64,
     pub(super) complete: u64,
-    index: usize,
+    pub(super) index: usize,
     line: Vec<u8>,
     ended: bool,
 }
@@ -77,6 +94,16 @@ impl<'a> Entries<'a> {
             line: Vec::new(),
             ended: false,
         }
+    }
+
+    pub(super) fn tail(file: &'a File, complete: u64, index: usize) -> io::Result<Self> {
+        use std::io::{Seek as _, SeekFrom};
+        let mut entries = Self::new(file);
+        entries.reader.seek(SeekFrom::Start(complete))?;
+        entries.consumed = complete;
+        entries.complete = complete;
+        entries.index = index;
+        Ok(entries)
     }
 
     fn read_line(&mut self) -> io::Result<bool> {

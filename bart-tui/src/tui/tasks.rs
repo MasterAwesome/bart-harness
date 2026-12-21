@@ -124,6 +124,7 @@ impl Shared {
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Kind {
+    Inspect,
     Catalog,
     Providers,
     Sessions,
@@ -144,7 +145,8 @@ pub(super) enum Kind {
 impl Kind {
     fn cancel_on_quit(self) -> bool {
         match self {
-            Self::Catalog
+            Self::Inspect
+            | Self::Catalog
             | Self::Providers
             | Self::Sessions
             | Self::Validate
@@ -172,6 +174,7 @@ pub(super) struct Done {
     pub(super) result: TaskResult,
 }
 pub(super) enum TaskResult {
+    Inspected(Result<super::agents::Loaded, String>),
     LoginStarted(crate::auth::chatgpt::BrowserLogin),
     SignedIn(Result<(), String>),
     Remembered(Result<(), String>),
@@ -250,7 +253,7 @@ pub(super) async fn opened((session, id): (Session, String)) -> Result<Box<Opene
 }
 pub(super) enum OpenFrom {
     New,
-    Fork(String),
+    Fork(String, Arc<crate::tool::Context>),
     Resume(Box<crate::record::Resumed>),
     DeleteCurrent(String),
 }
@@ -276,19 +279,22 @@ impl Opening {
     }
 
     async fn open(self) -> Result<Box<Opened>, String> {
-        let (source, delete_previous) = match self.from {
-            OpenFrom::New => (SessionSource::New, None),
-            OpenFrom::Resume(record) => (SessionSource::Resume(record), None),
-            OpenFrom::Fork(source) => (SessionSource::Fork(source), None),
-            OpenFrom::DeleteCurrent(id) => (SessionSource::New, Some(id)),
+        let (session, delete_previous) = match self.from {
+            OpenFrom::New => (self.plan.open(SessionSource::New).await?, None),
+            OpenFrom::Resume(record) => {
+                (self.plan.open(SessionSource::Resume(record)).await?, None)
+            }
+            OpenFrom::Fork(id, context) => (self.plan.fork(id, context).await?, None),
+            OpenFrom::DeleteCurrent(id) => (self.plan.open(SessionSource::New).await?, Some(id)),
         };
-        let mut session = opened(self.plan.open(source).await?).await?;
+        let mut session = opened(session).await?;
         session.delete_previous = delete_previous;
         Ok(session)
     }
 }
 
 pub(super) enum Task {
+    Inspect(super::agents::Load),
     SignIn,
     FinishLogin(Arc<Shared>, crate::auth::chatgpt::BrowserLogin),
     Copy {
@@ -360,6 +366,7 @@ fn resumed_session(
 impl Task {
     pub(super) fn kind(&self) -> Kind {
         match self {
+            Self::Inspect(_) => Kind::Inspect,
             Self::Copy { .. } => Kind::Copy,
             Self::Remember(..) => Kind::Remember,
             Self::Prefer(..) => Kind::Preferences,
@@ -379,6 +386,7 @@ impl Task {
     }
     async fn run(self) -> TaskResult {
         match self {
+            Self::Inspect(load) => TaskResult::Inspected(blocking(move || load.run()).await),
             Self::SignIn => match crate::auth::chatgpt::BrowserLogin::start().await {
                 Ok(login) => TaskResult::LoginStarted(login),
                 Err(error) => TaskResult::SignedIn(Err(error.to_string())),

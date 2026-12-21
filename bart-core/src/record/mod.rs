@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::history::Message;
+use format::NestedHeader;
 pub(crate) use format::RecordedPrompt;
 use format::{Entries, Entry, Header, Timed};
 
@@ -52,6 +53,18 @@ pub struct Resumed {
     pub name: Option<String>,
     pub(crate) prompt: Option<RecordedPrompt>,
     pub(crate) conversation: Conversation,
+}
+
+pub(crate) struct PendingNested {
+    id: String,
+    directory: tempfile::TempDir,
+}
+
+impl PendingNested {
+    pub(crate) fn commit(self) -> String {
+        let _ = self.directory.keep();
+        self.id
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +126,11 @@ impl Sessions {
         self.dir.join(id)
     }
 
+    pub(crate) fn resolve_root(&self, path: &Path) -> io::Result<PathBuf> {
+        let relative = path.strip_prefix(&self.root).map_err(io::Error::other)?;
+        Ok(self.root.canonicalize()?.join(relative))
+    }
+
     pub(crate) fn create(&self, meta: &Meta, project: &str) -> io::Result<(String, Recorder)> {
         let id = crate::random::uuid_v7()?;
         let path = self.dir.join(&id).join(RECORD);
@@ -121,12 +139,91 @@ impl Sessions {
         Ok((id, Recorder::from_writer(recorder, project.to_owned())))
     }
 
+    pub(crate) fn create_nested(
+        root: &Path,
+        meta: &Meta,
+        project: &str,
+        name: String,
+        role: Option<String>,
+        ephemeral: bool,
+    ) -> io::Result<PendingNested> {
+        if let Err(error) = DirBuilder::new().mode(0o700).create(root)
+            && (error.kind() != io::ErrorKind::AlreadyExists || !root.symlink_metadata()?.is_dir())
+        {
+            return Err(error);
+        }
+        let id = crate::random::uuid_v7()?;
+        let dir = tempfile::Builder::new()
+            .prefix(&id)
+            .rand_bytes(0)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
+        let mut header = Header::new(meta, project);
+        header.nested = NestedHeader {
+            delegated: true,
+            agent_name: Some(name),
+            role,
+            generation_id: Some(id.clone()),
+            ephemeral,
+        };
+        Writer::create_with_header(&dir.path().join(RECORD), header)?;
+        File::open(root)?.sync_all()?;
+        Ok(PendingNested { id, directory: dir })
+    }
+
+    pub(crate) fn delete_nested(root: &Path, id: &str) -> io::Result<()> {
+        if !root.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("invalid agents directory"));
+        }
+        Self::delete_in(root, id)
+    }
+
     pub fn resume(&self, id: &str) -> io::Result<Resumed> {
         let path = self.record(id)?;
         self.resume_file(id, path.clone(), crate::persist::open_append(&path)?)
     }
 
+    pub(crate) fn nested_header(dir: &Path) -> io::Result<(NestedHeader, Meta)> {
+        let file = crate::persist::open(&dir.join(RECORD))?;
+        match Entries::new(&file).next().transpose()? {
+            Some(Entry::Session(header)) => Ok((header.nested, header.meta)),
+            _ => Err(io::Error::other("missing subagent header")),
+        }
+    }
+
+    pub(crate) fn open_nested(&self, dir: &Path) -> io::Result<Resumed> {
+        let path = dir.join(RECORD);
+        let file = crate::persist::open_append(&path)?;
+        let (Some(root), Some(generation)) = (
+            dir.ancestors().nth(2).and_then(Path::file_name),
+            dir.file_name(),
+        ) else {
+            return Err(io::Error::other("invalid subagent directory"));
+        };
+        let digest = Sha256::new()
+            .chain_update(root.as_encoded_bytes())
+            .chain_update([0])
+            .chain_update(generation.as_encoded_bytes())
+            .finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        let id = uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string();
+        self.resume_file_inner(&id, path, file, false)
+    }
+
     fn resume_file(&self, id: &str, path: PathBuf, file: File) -> io::Result<Resumed> {
+        self.resume_file_inner(id, path, file, true)
+    }
+
+    fn resume_file_inner(
+        &self,
+        id: &str,
+        path: PathBuf,
+        file: File,
+        cache_close: bool,
+    ) -> io::Result<Resumed> {
         let mut record = Writer::lock(file)?;
         let Parsed {
             meta,
@@ -142,7 +239,9 @@ impl Sessions {
             .ok_or_else(|| io::Error::other("the record does not describe its session"))?;
         record.file.set_len(complete)?;
         record.retained = retained;
-        record.closed_nonempty = Some((path, self.closed_nonempty.clone()));
+        if cache_close {
+            record.closed_nonempty = Some((path, self.closed_nonempty.clone()));
+        }
         Ok(Resumed {
             id: id.to_owned(),
             record: Recorder::from_writer(record, project),
@@ -154,59 +253,66 @@ impl Sessions {
     }
 
     pub fn fork(&self, id: &str) -> io::Result<Resumed> {
+        let source_dir = self.dir(id);
         let source_path = self.record(id)?;
         let source_file = crate::persist::open(&source_path)?;
         let new_id = crate::random::uuid_v7()?;
-        let source = self.dir(id).join("output");
         let destination = self.dir(&new_id);
         let staging = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(self.dir(id))?;
-        let output = staging.path().join("output");
+            .tempdir_in(&source_dir)?;
         let paths = ForkPaths {
-            source: &source,
+            source: &source_dir.join("output"),
             destination: &destination.join("output"),
         };
-        if source.try_exists()? {
-            fs::create_dir(&output)?;
-            for entry in fs::read_dir(&source)? {
+        copy_output_dir(
+            &source_dir.join("output"),
+            &staging.path().join("output"),
+            &paths,
+        )?;
+        copy_record_file(&source_file, &staging.path().join(RECORD), &paths, true)?;
+        let board_root = self.resolve_root(&source_dir)?;
+        crate::agent::supervisor::swarm::snapshot(&board_root, staging.path())?;
+        let source_agents = source_dir.join("agents");
+        if source_agents.try_exists()? {
+            let dest_agents = staging.path().join("agents");
+            DirBuilder::new().mode(0o700).create(&dest_agents)?;
+            for entry in fs::read_dir(&source_agents)? {
                 let entry = entry?;
-                let name = entry.file_name();
-                if !entry.file_type()?.is_file() || name == crate::tool::RUN_JOURNAL {
+                if !entry.file_type()?.is_dir() {
                     continue;
                 }
-                if name == crate::tool::RUN_DATABASE {
-                    crate::tool::snapshot_runs(&entry.path(), &output.join(name))?;
-                } else {
-                    paths.copy_artifact(&entry.path(), &output.join(name))?;
+                let name = entry.file_name();
+                if name.to_str().is_none_or(|name| name.starts_with('.')) {
+                    continue;
                 }
+                let child_source = entry.path();
+                let child_record = child_source.join(RECORD);
+                let child_file = crate::persist::open(&child_record).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("cannot copy {}: {error}", child_record.display()),
+                    )
+                })?;
+                let child_staging = dest_agents.join(&name);
+                DirBuilder::new().mode(0o700).create(&child_staging)?;
+                let child_paths = ForkPaths {
+                    source: &child_source.join("output"),
+                    destination: &destination.join("agents").join(&name).join("output"),
+                };
+                copy_output_dir(
+                    &child_source.join("output"),
+                    &child_staging.join("output"),
+                    &child_paths,
+                )?;
+                copy_record_file(
+                    &child_file,
+                    &child_staging.join(RECORD),
+                    &child_paths,
+                    false,
+                )?;
             }
         }
-        let writer = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(staging.path().join(RECORD))?;
-        let mut writer = io::BufWriter::new(writer);
-        let mut entries = Entries::new(&source_file);
-        while let Some(mut timed) = entries.read_timed()? {
-            match &mut timed.entry {
-                Entry::Name(name) if !name.ends_with(" (fork)") => name.push_str(" (fork)"),
-                Entry::Messages(messages)
-                | Entry::Compact {
-                    window: messages, ..
-                } => messages.iter_mut().for_each(|m| paths.message(m)),
-                Entry::Repair { history, window } => history
-                    .iter_mut()
-                    .chain(window)
-                    .for_each(|(_, m)| paths.message(m)),
-                _ => {}
-            }
-            serde_json::to_writer(&mut writer, &timed)?;
-            writer.write_all(b"\n")?;
-        }
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
         let resumed = self.resume_file(
             &new_id,
             destination.join(RECORD),
@@ -378,12 +484,17 @@ impl Sessions {
     }
 
     pub fn delete(&self, id: &str) -> io::Result<()> {
-        let _record = match crate::persist::open(&self.record(id)?) {
+        Self::delete_in(&self.dir, id)
+    }
+
+    fn delete_in(root: &Path, id: &str) -> io::Result<()> {
+        let dir = Self::checked_dir(root, id)?;
+        let _record = match crate::persist::open(&dir.join(RECORD)) {
             Ok(file) => Some(Writer::lock(file)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        fs::remove_dir_all(self.dir(id))
+        fs::remove_dir_all(dir)
     }
 
     pub fn delete_if_empty(&self, id: &str) -> io::Result<bool> {
@@ -413,9 +524,13 @@ impl Sessions {
     }
 
     fn record(&self, id: &str) -> io::Result<PathBuf> {
+        Ok(Self::checked_dir(&self.dir, id)?.join(RECORD))
+    }
+
+    fn checked_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
         let mut components = Path::new(id).components();
         match (components.next(), components.next()) {
-            (Some(Component::Normal(_)), None) => Ok(self.dir.join(id).join(RECORD)),
+            (Some(Component::Normal(_)), None) => Ok(root.join(id)),
             _ => Err(io::Error::other(format!("no session named {id:?}"))),
         }
     }
@@ -441,6 +556,14 @@ struct RetainedCheckpoint {
 }
 
 impl Retained {
+    fn bytes(&self) -> usize {
+        self.checkpoints.iter().map(|s| s.window.bytes).fold(
+            self.bytes
+                .saturating_add(self.window.as_ref().map_or(0, |w| w.bytes)),
+            usize::saturating_add,
+        )
+    }
+
     fn apply(&mut self, entry: &Entry) -> io::Result<()> {
         let charge = |message: &Message| {
             crate::history::message_len(message).saturating_add(size_of::<Message>())
@@ -526,17 +649,7 @@ impl Retained {
             | Entry::Prompt(_)
             | Entry::Review(_) => {}
         }
-        if self
-            .bytes
-            .saturating_add(self.window.as_ref().map_or(0, |window| window.bytes))
-            .saturating_add(
-                self.checkpoints
-                    .iter()
-                    .map(|saved| saved.window.bytes)
-                    .fold(0, usize::saturating_add),
-            )
-            > MAX_REPLAY_BYTES
-        {
+        if self.bytes() > MAX_REPLAY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 "retained session replay exceeds the 512 MiB bound",
@@ -546,6 +659,7 @@ impl Retained {
     }
 }
 
+#[derive(Default)]
 struct Parsed {
     retained: Retained,
     complete: u64,
@@ -556,41 +670,161 @@ struct Parsed {
     conversation: Conversation,
 }
 
-fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
-    let mut name = None;
-    let mut prompt = None;
-    let mut meta = None;
-    let mut project = None;
-    let mut conversation = Conversation::default();
-    let mut retained = Retained::default();
-    while let Some(timed) = entries.read_timed()? {
-        let entry = timed.entry;
-        retained.apply(&entry)?;
-        match entry {
-            Entry::Name(latest) => name = Some(latest),
-            Entry::Prompt(latest) => prompt = Some(latest),
-            Entry::Session(header) => {
-                meta = Some(header.meta);
-                project = Some(header.project);
+#[derive(Clone, Copy)]
+pub enum InspectionScope {
+    Recent,
+    Full,
+}
+
+pub struct Inspection {
+    identity: (u64, u64),
+    dir: PathBuf,
+    lines: usize,
+    parsed: Box<Parsed>,
+    start: u64,
+    appended: Option<usize>,
+}
+
+impl Inspection {
+    pub(crate) fn read(
+        dir: &Path,
+        previous: Option<Self>,
+        scope: InspectionScope,
+    ) -> io::Result<Self> {
+        let recent = matches!(scope, InspectionScope::Recent);
+        let file = crate::persist::open(&dir.join(RECORD))?;
+        let meta = file.metadata()?;
+        let identity = (meta.dev(), meta.ino());
+        let mut log = if let Some(mut log) = previous.filter(|log| {
+            log.dir == dir
+                && log.identity == identity
+                && log.parsed.complete <= meta.len()
+                && (recent || log.start == 0)
+        }) {
+            const MAX_INLINE_APPEND: u64 = 64 * 1024;
+            log.appended = (meta.len() - log.parsed.complete <= MAX_INLINE_APPEND)
+                .then(|| log.parsed.conversation.history().len());
+            log
+        } else {
+            let start = if recent {
+                recent_start(&file, meta.len())?
+            } else {
+                0
+            };
+            Self {
+                identity,
+                dir: dir.to_owned(),
+                lines: usize::from(start != 0),
+                start,
+                appended: None,
+                parsed: Box::new(Parsed {
+                    complete: start,
+                    ..Parsed::default()
+                }),
             }
-            Entry::Metadata(latest) => meta = Some(latest),
-            Entry::Messages(messages) => conversation.replay(messages, timed.serial_tools),
-            Entry::Rewind(kept) => conversation.rewind(kept),
-            Entry::Compact { window, estimate } => conversation.compact(window, estimate),
-            Entry::Repair { history, window } => conversation.repair(history, window),
-            Entry::Review(review) => conversation.review(review),
+        };
+        let mut entries = Entries::tail(&file, log.parsed.complete, log.lines)?;
+        while let Some(timed) = entries.read_timed()? {
+            match &timed.entry {
+                Entry::Repair { .. } | Entry::Rewind(_) if log.start != 0 => {
+                    return Self::read(dir, None, InspectionScope::Full);
+                }
+                Entry::Repair { .. }
+                | Entry::Rewind(_)
+                | Entry::Compact { .. }
+                | Entry::Review(_) => log.appended = None,
+                _ => {}
+            }
+            log.parsed.apply(timed)?;
         }
+        log.parsed.complete = entries.complete;
+        log.lines = entries.index;
+        Ok(log)
     }
-    conversation.share_payloads();
-    Ok(Parsed {
-        retained,
-        name,
-        prompt,
-        complete: entries.complete,
-        meta,
-        project,
-        conversation,
-    })
+
+    #[must_use]
+    pub fn partial(&self) -> bool {
+        self.start != 0
+    }
+
+    #[must_use]
+    pub fn appended(&self) -> Option<&[Message]> {
+        self.parsed.conversation.history().get(self.appended?..)
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.parsed.retained.bytes()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = crate::history::Entry<'_>> {
+        self.parsed.conversation.entries()
+    }
+
+    #[must_use]
+    pub fn reviews(&self) -> &std::collections::VecDeque<crate::history::Review> {
+        self.parsed.conversation.reviews()
+    }
+}
+
+fn recent_start(file: &File, len: u64) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt as _;
+    const TAIL: usize = 256 * 1024;
+    if len <= TAIL as u64 {
+        return Ok(0);
+    }
+    Entries::new(file).read_timed()?;
+    let mut bytes = vec![0; TAIL];
+    let start = len - TAIL as u64;
+    file.read_exact_at(&mut bytes, start)?;
+    let mut offset = start;
+    let mut assistant = None;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if offset != start && line.ends_with(b"\n") {
+            if line.starts_with(br#"{"event":"messages","data":[{"role":"user""#) {
+                return Ok(offset);
+            }
+            if assistant.is_none()
+                && line.starts_with(br#"{"event":"messages","data":[{"role":"assistant""#)
+            {
+                assistant = Some(offset);
+            }
+        }
+        offset += line.len() as u64;
+    }
+    Ok(assistant.unwrap_or(0))
+}
+
+impl Parsed {
+    fn apply(&mut self, timed: Timed<Entry>) -> io::Result<()> {
+        let entry = timed.entry;
+        self.retained.apply(&entry)?;
+        match entry {
+            Entry::Name(latest) => self.name = Some(latest),
+            Entry::Prompt(latest) => self.prompt = Some(latest),
+            Entry::Session(header) => {
+                self.meta = Some(header.meta);
+                self.project = Some(header.project);
+            }
+            Entry::Metadata(latest) => self.meta = Some(latest),
+            Entry::Messages(messages) => self.conversation.replay(messages, timed.serial_tools),
+            Entry::Rewind(kept) => self.conversation.rewind(kept),
+            Entry::Compact { window, estimate } => self.conversation.compact(window, estimate),
+            Entry::Repair { history, window } => self.conversation.repair(history, window),
+            Entry::Review(review) => self.conversation.review(review),
+        }
+        Ok(())
+    }
+}
+
+fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
+    let mut parsed = Parsed::default();
+    while let Some(timed) = entries.read_timed()? {
+        parsed.apply(timed)?;
+    }
+    parsed.complete = entries.complete;
+    parsed.conversation.share_payloads();
+    Ok(parsed)
 }
 
 fn in_use(path: &Path) -> io::Result<bool> {
@@ -951,6 +1185,10 @@ impl Writer {
     }
 
     fn create(path: &Path, meta: &Meta, project: &str) -> io::Result<Self> {
+        Self::create_with_header(path, Header::new(meta, project))
+    }
+
+    fn create_with_header(path: &Path, header: Header) -> io::Result<Self> {
         let existing = path.ancestors().skip(1).find(|dir| dir.exists());
         if let Some(dir) = path.parent() {
             DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -961,7 +1199,7 @@ impl Writer {
             .mode(0o600)
             .open(path)?;
         let mut recorder = Self::lock(file)?;
-        recorder.line(Entry::Session(Header::new(meta, project)))?;
+        recorder.line(Entry::Session(header))?;
         for dir in path.ancestors().skip(1) {
             File::open(dir)?.sync_all()?;
             if Some(dir) == existing {
@@ -1018,6 +1256,61 @@ impl Writer {
         }
         written
     }
+}
+
+fn copy_output_dir(source: &Path, target: &Path, paths: &ForkPaths<'_>) -> io::Result<()> {
+    if !source.try_exists()? {
+        return Ok(());
+    }
+    DirBuilder::new().mode(0o700).create(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file() || name == crate::tool::RUN_JOURNAL {
+            continue;
+        }
+        if name == crate::tool::RUN_DATABASE {
+            crate::tool::snapshot_runs(&entry.path(), &target.join(name))?;
+        } else {
+            paths.copy_artifact(&entry.path(), &target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_record_file(
+    source_file: &File,
+    target_path: &Path,
+    paths: &ForkPaths<'_>,
+    mark_fork_name: bool,
+) -> io::Result<()> {
+    let writer = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(target_path)?;
+    let mut writer = io::BufWriter::new(writer);
+    let mut entries = Entries::new(source_file);
+    while let Some(mut timed) = entries.read_timed()? {
+        match &mut timed.entry {
+            Entry::Name(name) if mark_fork_name && !name.ends_with(" (fork)") => {
+                name.push_str(" (fork)");
+            }
+            Entry::Messages(messages)
+            | Entry::Compact {
+                window: messages, ..
+            } => messages.iter_mut().for_each(|m| paths.message(m)),
+            Entry::Repair { history, window } => history
+                .iter_mut()
+                .chain(window)
+                .for_each(|(_, m)| paths.message(m)),
+            _ => {}
+        }
+        serde_json::to_writer(&mut writer, &timed)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    writer.get_ref().sync_all()
 }
 
 struct ForkPaths<'a> {

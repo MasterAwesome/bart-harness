@@ -185,6 +185,16 @@ impl Composer {
             self.insert_with_room(text, room)?;
             return Ok(false);
         }
+        if self.is_empty()
+            && let Some(("/swarm", prompt)) = text.split_once(char::is_whitespace)
+            && !prompt.trim().is_empty()
+        {
+            let mut command = Self::default();
+            command.insert_with_room("/swarm ", room)?;
+            let folded = command.paste(prompt, id, room - command.content_bytes())?;
+            self.append(command);
+            return Ok(folded);
+        }
         if id == usize::MAX {
             return Err("paste numbering exhausted; paste refused");
         }

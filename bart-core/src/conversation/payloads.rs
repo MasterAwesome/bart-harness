@@ -22,7 +22,9 @@ pub(super) fn share_payloads(history: &mut [Message], window: &mut [Message]) {
     };
     for message in history.iter_mut().chain(window.iter_mut()) {
         match message {
-            Message::User(payload) | Message::Instruction(payload) => text(payload),
+            Message::User(payload) | Message::Instruction(payload) | Message::Swarm(payload) => {
+                text(payload);
+            }
             Message::UserSource(source) => text(&mut source.text),
             Message::Notification(note) => text(&mut note.text),
             Message::Skill(skill) => text(&mut skill.text),

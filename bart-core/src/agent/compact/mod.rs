@@ -24,6 +24,7 @@ pub(super) fn estimate(message: &Message) -> u64 {
         Message::Checkpoint(c) => c.estimated_tokens(),
         Message::UserSource(_)
         | Message::Instruction(_)
+        | Message::Swarm(_)
         | Message::Skill(_)
         | Message::Notification(_) => {
             estimated_tokens(crate::history::encoded_len(&message.model_text()))

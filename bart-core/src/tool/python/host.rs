@@ -58,6 +58,12 @@ const LOST: &str = "interpreter had stopped; earlier Python state is gone";
 const REWOUND: &str = "interpreter reset; earlier Python state is gone";
 
 impl Interpreter {
+    pub(in crate::tool) fn unused(&self) -> bool {
+        self.slot
+            .try_lock()
+            .is_ok_and(|slot| matches!(slot.state, State::Empty))
+    }
+
     pub(in crate::tool) fn inventory(&self) -> String {
         self.with_inventory(|cell, value| format!(
             "Python namespace at the last settled cell {cell:?} (not restored state; background mutations may occur): {value}"

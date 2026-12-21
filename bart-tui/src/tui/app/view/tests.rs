@@ -20,7 +20,7 @@ fn paint_status(app: &mut App, width: u16, left: &str, right: &str) -> Vec<Cell>
     let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
     terminal
         .draw(|frame| {
-            app.draw_frame(frame, 0);
+            app.draw_frame(frame, Background::default());
         })
         .unwrap();
     let (row, text) = terminal
@@ -77,6 +77,45 @@ fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Colo
             }
         }
         offset = end;
+    }
+}
+
+#[tokio::test]
+async fn narrow_footer_keeps_jobs_and_agents_distinct_idle_and_busy() {
+    let dir = TempDir::new("tui-footer-counts");
+    let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
+    let (mut app, _) = attached_fixture(dir.path(), provider).await;
+    app.info.confinement = None;
+    app.info.accounting = Accounting::default();
+    let background = Background {
+        running_jobs: 2,
+        agents: 1,
+        active_agents: 1,
+    };
+    for (width, busy) in [(16, false), (26, true), (80, true)] {
+        if busy && app.turn.is_none() {
+            app.agent_event(UiEvent::Started(None), width);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                app.draw_status(frame, area, background, 0);
+            })
+            .unwrap();
+        let footer = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert_eq!(footer.matches("2 jobs").count(), 1, "{footer}");
+        assert_eq!(footer.matches("1 agent").count(), 1, "{footer}");
+        assert!(!footer.contains("Ctrl+S"), "{footer}");
+        if busy {
+            assert!(footer.contains("wait"), "{footer}");
+        }
     }
 }
 
@@ -232,7 +271,7 @@ async fn busy_composer_changes_color_without_a_steer_badge() {
     let mut paint = |app: &mut App| {
         terminal
             .draw(|frame| {
-                app.draw_frame(frame, 0);
+                app.draw_frame(frame, Background::default());
             })
             .unwrap();
         let (rows, _) = terminal.backend().buffer().content.as_chunks::<80>();
@@ -899,6 +938,18 @@ mod cell_click_and_hover {
             },
             UiEvent::Compacted("compaction body".into()),
             UiEvent::Notification(Notification {
+                text: "<agent>\nagent detail\n</agent>".into(),
+                kind: NotificationKind::AgentEvent {
+                    woke: true,
+                    oneoff: true,
+                    name: "review".into(),
+                    generation: "gen".into(),
+                    task_id: 7,
+                    state: crate::history::AgentOutcome::Completed,
+                    usage: None,
+                },
+            }),
+            UiEvent::Notification(Notification {
                 text: "<job id=\"1\" exit=\"0\">\njob detail\n</job>".into(),
                 kind: NotificationKind::JobFinished {
                     id: 1,
@@ -942,6 +993,7 @@ mod cell_click_and_hover {
             ("first", "first output"),
             ("second", "failure preview\nproblem"),
             ("Context compacted", "compaction body"),
+            ("agent review", "agent detail"),
             ("job[1] · echo ok", "job detail"),
         ] {
             let term = paint(&mut app);

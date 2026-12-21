@@ -122,6 +122,44 @@ pub(super) enum Helper {
         arguments: serde_json::Map<String, Value>,
         inline_media: bool,
     },
+    Swarm(Value),
+    #[serde(rename = "subagent_create")]
+    SubagentCreate {
+        name: String,
+        role: Option<String>,
+        route: crate::agent::supervisor::AgentRoute,
+        oneoff: Option<String>,
+    },
+    #[serde(rename = "subagent_models")]
+    SubagentModels {
+        query: String,
+    },
+    #[serde(rename = "subagent_list")]
+    SubagentList {
+        after: Option<String>,
+        limit: usize,
+    },
+    #[serde(rename = "subagent_get")]
+    SubagentGet {
+        name: String,
+    },
+    #[serde(rename = "subagent_ask")]
+    SubagentAsk {
+        name: String,
+        generation: String,
+        prompt: String,
+    },
+    #[serde(rename = "subagent_stop")]
+    SubagentStop {
+        name: String,
+        generation: String,
+        task: Option<u64>,
+    },
+    #[serde(rename = "subagent_close")]
+    SubagentClose {
+        name: String,
+        generation: String,
+    },
 }
 
 #[derive(Deserialize)]

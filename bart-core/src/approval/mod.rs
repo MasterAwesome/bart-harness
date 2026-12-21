@@ -238,15 +238,28 @@ impl Answer {
             .as_ref()
             .is_some_and(|s| !s.is_closed())
     }
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn python_install_for_test(prompt: &str) -> (Self, oneshot::Receiver<bool>) {
+        let (tx, rx) = oneshot::channel();
+        let answer = Self(Arc::new(Pending {
+            sender: Mutex::new(Some(tx)),
+            prompt: prompt.to_owned(),
+            question: Question::PythonInstall,
+        }));
+        (answer, rx)
+    }
 }
 
 pub(crate) struct Reviewer {
+    pub(crate) authority: Option<tokio::sync::watch::Receiver<Vec<Arc<str>>>>,
     cache_key: String,
 }
 
 impl Reviewer {
     pub(crate) fn new(session_key: &str) -> Self {
         Self {
+            authority: None,
             cache_key: reviewer_key(session_key),
         }
     }
@@ -443,7 +456,13 @@ impl Gate<'_> {
                     self.settle().await;
                     self.report.notice(Notice::Review(&done));
                     self.report.flush().await;
-                    if changed(&updates.borrow()) {
+                    if changed(&updates.borrow())
+                        || self
+                            .state
+                            .authority
+                            .as_ref()
+                            .is_some_and(|root| root.has_changed().unwrap_or(false))
+                    {
                         continue;
                     }
                     if done.allowed() {
@@ -519,6 +538,7 @@ fn evidence_item(index: usize, message: &Message) -> Value {
         Message::Checkpoint(c) => ("untrusted_summary", vec![capped(&c.summary, 2048)]),
         Message::Instruction(s) => ("untrusted_repository_instruction", vec![capped(s, 2048)]),
         Message::Skill(skill) => ("untrusted_skill_context", vec![capped(&skill.text, 2048)]),
+        Message::Swarm(text) => ("runtime_context", vec![capped(text, 2048)]),
         Message::ToolResult(r) => (
             "untrusted_tool_result",
             vec![capped(&r.call_id, 256), capped(&r.output, 2048)],
@@ -563,6 +583,14 @@ struct Envelope<'a> {
 }
 
 fn envelope(history: &[Message], action: &Value) -> Result<String, String> {
+    review_input(history, action, None)
+}
+
+fn review_input(
+    history: &[Message],
+    action: &Value,
+    root: Option<&[Arc<str>]>,
+) -> Result<String, String> {
     let mut input = Envelope {
         state: "Persistent interpreter state and media unavailable; review is advisory, not an execution proof.",
         evidence: Vec::new(),
@@ -577,12 +605,28 @@ fn envelope(history: &[Message], action: &Value) -> Result<String, String> {
     let Some(mut available) = LIMIT.checked_sub(base) else {
         return Err("action exceeds the 48 KiB review input limit; split the cell".into());
     };
-    let mut kept: Vec<_> = history
+    let users = root.unwrap_or_default();
+    let mut kept: Vec<_> = users
         .iter()
         .enumerate()
-        .filter(|(_, message)| matches!(message, Message::User(_) | Message::UserSource(_)))
-        .map(|(index, message)| (index, evidence_item(index, message)))
+        .map(|(index, text)| {
+            (
+                index,
+                json!({"index":index,"label":"user_authority","fields":[text]}),
+            )
+        })
         .collect();
+    if root.is_none() {
+        kept.extend(
+            history
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| matches!(message, Message::User(_) | Message::UserSource(_)))
+                .map(|(index, message)| (index, evidence_item(index, message))),
+        );
+    } else if users.is_empty() {
+        return Err("no root user instructions available for delegated review".into());
+    }
     let authority: usize = kept.iter().map(|(_, item)| evidence_cost(item)).sum();
     if authority > available {
         return Err("the original user sources exceed the 48 KiB review input; start a scoped session or use manual approval".into());
@@ -592,10 +636,14 @@ fn envelope(history: &[Message], action: &Value) -> Result<String, String> {
         if available <= OMISSION_BYTES {
             break;
         }
-        if matches!(message, Message::User(_) | Message::UserSource(_)) {
-            continue;
-        }
-        let item = evidence_item(index, message);
+        let index = index + users.len();
+        let item = match message {
+            Message::User(_) | Message::UserSource(_) if root.is_none() => continue,
+            Message::User(text) | Message::UserSource(crate::history::UserSource { text, .. }) => {
+                json!({"index": index, "label": "untrusted_assignment", "fields": [capped(text, 2048)]})
+            }
+            _ => evidence_item(index, message),
+        };
         let cost = evidence_cost(&item);
         if cost <= available {
             available -= cost;
@@ -613,10 +661,11 @@ fn envelope(history: &[Message], action: &Value) -> Result<String, String> {
         input.evidence.push(item);
         next = index + 1;
     }
-    if next < history.len() {
+    let total = history.len() + users.len();
+    if next < total {
         input
             .evidence
-            .push(json!({"omitted_messages": {"from": next, "through": history.len() - 1}}));
+            .push(json!({"omitted_messages": {"from": next, "through": total - 1}}));
     }
     serde_json::to_string(&input).map_err(|e| e.to_string())
 }
@@ -638,7 +687,10 @@ impl Gate<'_> {
         } = self;
         let history = record.history();
         let operation = async {
-            let envelope = envelope(history, action)?;
+            let envelope = match &mut state.authority {
+                Some(root) => review_input(history, action, Some(&root.borrow_and_update()))?,
+                None => envelope(history, action)?,
+            };
             let route = resolve(client, store, reviewer).await?;
             let history = [Message::User(envelope.into())];
             let request = Request {

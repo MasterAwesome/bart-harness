@@ -1177,7 +1177,11 @@ fn ui_rows(preferences: &Preferences) -> Vec<Row> {
         )
     })
     .into();
-    vec![Toggle::diffs(preferences).row(), reasoning]
+    vec![
+        Toggle::diffs(preferences).row(),
+        Toggle::subagents(preferences).row(),
+        reasoning,
+    ]
 }
 
 fn model_label(choice: &crate::choice::Choice) -> String {

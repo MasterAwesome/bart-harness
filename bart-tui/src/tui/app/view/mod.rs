@@ -18,6 +18,13 @@ use crate::tui::theme;
 const STATUS_SEPARATOR: &str = " · ";
 const WIDE_STATUS_WIDTH: usize = 100;
 
+#[derive(Clone, Copy, Default)]
+struct Background {
+    running_jobs: usize,
+    agents: usize,
+    active_agents: usize,
+}
+
 #[derive(Clone, Copy)]
 enum HintContext {
     Mention,
@@ -25,6 +32,7 @@ enum HintContext {
     Skill,
     Slash,
     Command,
+    SwarmPrompt,
     Normal,
 }
 
@@ -136,15 +144,25 @@ impl App {
         let mut reviewable = false;
         let mut spinner_visible = false;
         self.paint.logo = Rect::default();
+        let (agents, active_agents) = self
+            .session
+            .as_ref()
+            .and_then(super::SessionView::agents)
+            .map_or((0, 0), |agents| agents.counts());
+        let background = Background {
+            running_jobs,
+            agents,
+            active_agents,
+        };
         let completed = screen.draw(|frame| {
             if let Some(Surface::Viewer { viewer, .. }) = &self.surface {
                 viewer.draw(frame, &self.status, self.animation().tick);
             } else {
-                reviewable = self.draw_frame(frame, running_jobs);
+                reviewable = self.draw_frame(frame, background);
             }
             let spinner = SPIN[self.animation().tick % SPIN.len()];
             spinner_visible = self.live_visible()
-                && (self.turn.is_some() || running_jobs > 0)
+                && (self.turn.is_some() || running_jobs > 0 || active_agents > 0)
                 && frame
                     .buffer_mut()
                     .content
@@ -167,7 +185,7 @@ impl App {
         })
     }
 
-    fn draw_frame(&mut self, frame: &mut Frame, running_jobs: usize) -> bool {
+    fn draw_frame(&mut self, frame: &mut Frame, background: Background) -> bool {
         let t = theme();
         let feedback = self.status.text().map(|text| {
             (
@@ -263,6 +281,13 @@ impl App {
                 layout,
             );
         }
+        let loading = self.active_task(crate::tui::tasks::Kind::Inspect);
+        if self.surface.is_none()
+            && let Some(pane) = &mut self.agents
+        {
+            self.geometry.conversation = pane.draw(frame, frame.area(), loading, feedback);
+            return false;
+        }
         let lead = 2;
         let find_mode = self.surface.is_none() && self.scrollback.search().in_mode();
         let transcript_rows = u16::from(find_mode);
@@ -330,7 +355,10 @@ impl App {
             composer::ComposerMode::Mention
         } else if matches!(
             hint_context,
-            HintContext::Slash | HintContext::Command | HintContext::Skill
+            HintContext::Slash
+                | HintContext::Command
+                | HintContext::Skill
+                | HintContext::SwarmPrompt
         ) {
             composer::ComposerMode::Command
         } else if self.turn.is_some() {
@@ -353,7 +381,7 @@ impl App {
         if let Some(note) = find_mode.then(|| self.status_hint(status.width)).flatten() {
             frame.render_widget(Paragraph::new(note), status);
         } else {
-            self.draw_status(frame, status, running_jobs, pending);
+            self.draw_status(frame, status, background, pending);
         }
         if hint_rows > 0 {
             let find_bar = find_mode
@@ -366,7 +394,13 @@ impl App {
                 .flatten();
             let hint = find_bar
                 .or_else(|| self.status_hint(hints.width))
-                .unwrap_or_else(|| self.hint_line(usize::from(hints.width), hint_context));
+                .unwrap_or_else(|| {
+                    self.hint_line(
+                        usize::from(hints.width),
+                        hint_context,
+                        background.agents > 0,
+                    )
+                });
             frame.render_widget(hint, hints);
         }
         false
@@ -570,12 +604,12 @@ impl App {
         );
     }
 
-    fn draw_status(&self, frame: &mut Frame, area: Rect, running_jobs: usize, pending: usize) {
+    fn draw_status(&self, frame: &mut Frame, area: Rect, background: Background, pending: usize) {
         let t = theme();
         let wide = usize::from(area.width) >= WIDE_STATUS_WIDTH;
         let prefix = self.usage_prefix(wide);
         let reserved = joined_status_width(prefix.iter().flatten().map(Span::width));
-        let left = self.status_left(running_jobs, usize::from(area.width), pending, reserved);
+        let left = self.status_left(background, usize::from(area.width), pending, reserved);
         let left_width = u16::try_from(left.width())
             .unwrap_or(area.width)
             .min(area.width);
@@ -610,7 +644,11 @@ impl App {
 
     fn status_left(
         &self,
-        running_jobs: usize,
+        Background {
+            running_jobs,
+            agents,
+            active_agents,
+        }: Background,
         width: usize,
         pending: usize,
         reserved: usize,
@@ -631,16 +669,17 @@ impl App {
                 priority: 90,
             });
         }
+        let waiting = running_jobs > 0 || active_agents > 0;
         let marker = if self.turn.is_some() {
             SPIN[self.animation().tick % SPIN.len()]
-        } else if running_jobs == 0 {
+        } else if !waiting {
             "●"
         } else {
             ""
         };
         let activity = if let Some(turn) = &self.turn {
             turn.progress.status(turn.started.elapsed())
-        } else if running_jobs > 0 {
+        } else if waiting {
             "wait".into()
         } else if self.work.on_open.is_some() {
             "queued".into()
@@ -662,6 +701,10 @@ impl App {
                 activity.short.as_deref().unwrap_or(&activity.full),
             )),
         ));
+        let left_room = width
+            .saturating_sub(reserved + usize::from(reserved > 0))
+            .max(minimum.min(width));
+        let activity_index = items.len();
         items.push(activity);
         if running_jobs > 0 {
             items.push(Item {
@@ -674,6 +717,34 @@ impl App {
                 priority: 70,
             });
         }
+        if agents > 0 {
+            let plural = if agents == 1 { "" } else { "s" };
+            items.push(Item {
+                full: format!("{agents} agent{plural}"),
+                short: None,
+                priority: 70,
+            });
+        }
+        if waiting {
+            let (status, counts) = items.split_at_mut(activity_index + 1);
+            let needed = joined_status_width(
+                status.iter().map(|item| text_width(&item.full)).chain(
+                    counts
+                        .iter()
+                        .map(|item| text_width(item.short.as_deref().unwrap_or(&item.full))),
+                ),
+            );
+            if needed > left_room {
+                let activity = &mut status[activity_index];
+                if let Some(compact) = activity.short.take() {
+                    activity.full = compact;
+                } else if needed - text_width(&activity.full) - text_width(STATUS_SEPARATOR)
+                    <= left_room
+                {
+                    activity.full.clear();
+                }
+            }
+        }
         if pending > 0 {
             items.push(Item {
                 full: format!("{pending} pending"),
@@ -681,7 +752,6 @@ impl App {
                 priority: 60,
             });
         }
-        let left_room = width.saturating_sub(reserved + 1).max(minimum.min(width));
         let text = fit(items, left_room);
         let marker_color = if self.turn.is_some() {
             t.prism(self.animation().tick)
@@ -694,7 +764,14 @@ impl App {
                 .flat_map(|(i, part)| {
                     let mut spans = Vec::new();
                     if i > 0 {
-                        spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
+                        if part.contains(" agent")
+                            || part.ends_with(" job")
+                            || part.ends_with(" jobs")
+                        {
+                            spans.push(Span::raw("   "));
+                        } else {
+                            spans.push(Span::styled(STATUS_SEPARATOR, t.style(Ink::Decoration)));
+                        }
                     }
                     if !marker.is_empty()
                         && let Some(rest) = part.strip_prefix(marker)
@@ -723,7 +800,7 @@ impl App {
         )
     }
 
-    fn hint_line(&self, width: usize, context: HintContext) -> Line<'static> {
+    fn hint_line(&self, width: usize, context: HintContext, has_agents: bool) -> Line<'static> {
         let t = theme();
         let interrupt = if width < 8 {
             "Esc"
@@ -760,18 +837,25 @@ impl App {
                     &["↑ edit pending", slash, "Ctrl+O details"]
                 }
             }
-            HintContext::Normal if self.turn.is_some() => {
+            HintContext::Normal | HintContext::SwarmPrompt if self.turn.is_some() => {
                 &[interrupt, "Enter steer", "Tab queue", "Ctrl+O details"]
             }
+            HintContext::SwarmPrompt => &["Enter send", "Ctrl+O details"],
             HintContext::Normal if self.scrollback.in_history() => {
                 &["Ctrl+End latest", slash, "Ctrl+O details"]
             }
             HintContext::Normal => &[slash, "Ctrl+O details"],
         };
+        let show_agents = has_agents
+            && matches!(
+                context,
+                HintContext::Normal | HintContext::Command | HintContext::SwarmPrompt
+            );
         let fitted = fit(
             units
                 .iter()
                 .copied()
+                .chain(show_agents.then_some("Ctrl+S agents"))
                 .chain(main.then_some("Ctrl+F search"))
                 .enumerate()
                 .map(|(i, full)| Item {
@@ -988,6 +1072,11 @@ impl App {
 
     fn menu_rows(&self, width: usize) -> (Vec<Vec<Span<'static>>>, HintContext) {
         let t = theme();
+        let prompt = match parse_slash(self.drafts.composer.text()) {
+            Some((super::keys::Slash::Swarm, Some(_))) => HintContext::SwarmPrompt,
+            Some(_) => HintContext::Command,
+            None => HintContext::Normal,
+        };
         let found = self.mentions();
         if !found.is_empty() {
             return (
@@ -1022,7 +1111,7 @@ impl App {
                         spans
                     })
                     .collect(),
-                if parse_slash(self.drafts.composer.text()).is_some() {
+                if matches!(prompt, HintContext::Command) {
                     HintContext::SlashMention
                 } else {
                     HintContext::Mention
@@ -1035,10 +1124,8 @@ impl App {
                 super::keys::Suggestion::Skill(_) => HintContext::Skill,
                 super::keys::Suggestion::Command(_) => HintContext::Slash,
             }
-        } else if parse_slash(self.drafts.composer.text()).is_some() {
-            HintContext::Command
         } else {
-            HintContext::Normal
+            prompt
         };
         let name_width = menu
             .iter()

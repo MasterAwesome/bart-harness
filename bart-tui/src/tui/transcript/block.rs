@@ -7,10 +7,15 @@ pub(in crate::tui) struct Block {
 
 pub(super) struct JobRow {
     pub(super) detail: DetailSequence,
-    pub(super) id: u32,
-    pub(super) outcome: JobOutcome,
-    pub(super) command: Clean,
+    pub(super) label: Clean,
+    pub(super) outcome: Outcome,
+    pub(super) subject: Clean,
     pub(super) nested: bool,
+}
+
+pub(super) enum Outcome {
+    Command(JobOutcome),
+    Agent(AgentOutcome),
 }
 
 pub(super) enum Kind {
@@ -79,7 +84,7 @@ impl Block {
     }
     pub(super) fn bytes(&self) -> usize {
         let extra: usize = match &self.kind {
-            Kind::Job(job) => size_of::<JobRow>() + job.command.len(),
+            Kind::Job(job) => size_of::<JobRow>() + job.label.len() + job.subject.len(),
             Kind::Tools { calls, .. } => calls
                 .iter()
                 .map(|call| {

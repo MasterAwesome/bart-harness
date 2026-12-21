@@ -20,6 +20,7 @@ use std::{
 use termina::Event;
 use tokio::sync::mpsc;
 
+mod agents;
 mod app;
 mod clipboard;
 mod composer;
@@ -422,6 +423,9 @@ async fn event_loop(
             if matches!(redraw, Redraw::Input) {
                 next_input = painted + INPUT_INTERVAL;
             }
+            if !effects.is_empty() {
+                continue;
+            }
         }
         let now = Instant::now();
         if app.spinning() && next_spin <= now {
@@ -433,12 +437,18 @@ async fn event_loop(
         let msg = tokio::select! {
             () = crate::terminal_text::line_ready() => Msg::Wake,
             () = async {
-                match app.session_view() {
-                    Some(session) => session.live().changed().await,
+                match app.visible_live() {
+                    Some(live) => live.changed().await,
                     None => std::future::pending().await,
                 }
             }, if !dirty && live_visible => Msg::Wake,
             event = input.recv() => Msg::Input(event?),
+            () = async {
+                match app.session_view().and_then(app::SessionView::agents) {
+                    Some(agents) => agents.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => Msg::AgentsChanged,
             Some(batch) = runtime.events.recv() => Msg::Events(batch),
             Some(done) = runtime.tasks.next() => match done {
                 tasks::Done {

@@ -29,8 +29,8 @@ mod execution;
 mod python;
 mod web;
 
-pub(crate) use jobs::Cleanup;
 pub use jobs::Jobs;
+pub(crate) use jobs::{Cleanup, SwarmCompletion};
 pub use output::thousands;
 pub(crate) use web::Route as WebRoute;
 
@@ -66,11 +66,13 @@ pub enum TurnMode {
     #[default]
     Session,
     Prompt(BackgroundJobs),
+    Subagent,
 }
 
 impl TurnMode {
-    pub fn one_turn(self) -> bool {
-        matches!(self, Self::Prompt(_))
+    #[must_use]
+    pub fn autonomous(self) -> bool {
+        !matches!(self, Self::Session)
     }
 }
 
@@ -87,6 +89,8 @@ pub struct Context {
     turn_mode: std::sync::Mutex<TurnMode>,
     environment: std::sync::Mutex<Environment>,
     pub jobs: Arc<Jobs>,
+    pub(crate) supervisor: Option<Arc<crate::agent::supervisor::AgentSupervisor>>,
+    pub(crate) peer: std::sync::OnceLock<crate::agent::supervisor::swarm::Peer>,
     pub live: Arc<Live>,
     pub(crate) diagnostics: Option<Arc<crate::diagnostics::Log>>,
     interpreter: python::Interpreter,
@@ -187,6 +191,8 @@ impl Context {
                 mcp_pending: false,
             }),
             jobs: Arc::new(Jobs::after(highest_job)),
+            supervisor: None,
+            peer: std::sync::OnceLock::new(),
             live: Arc::default(),
             diagnostics: None,
             interpreter: python::Interpreter::default(),
@@ -329,6 +335,10 @@ impl Context {
         self.interpreter.inventory()
     }
 
+    pub(crate) fn can_park(&self) -> bool {
+        self.interpreter.unused() && !self.jobs.any()
+    }
+
     pub(crate) fn python_snapshot(&self) -> String {
         self.interpreter.snapshot()
     }
@@ -374,11 +384,44 @@ impl Context {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub fn agents(&self) -> Option<&Arc<crate::agent::supervisor::AgentSupervisor>> {
+        self.supervisor.as_ref()
+    }
+
+    pub(crate) fn supports_delegation(&self) -> bool {
+        self.supervisor.is_some() && self.turn_mode() == TurnMode::Session
+    }
+
+    pub(crate) fn advertises_subagents(&self) -> bool {
+        self.supports_delegation() && self.preferences.snapshot().effective.subagents
+    }
+
+    pub(crate) fn can_delegate(&self) -> bool {
+        self.supports_delegation()
+            && (self.preferences.snapshot().effective.subagents
+                || self
+                    .agents()
+                    .is_some_and(|agents| agents.swarm_delegation()))
+    }
+
+    pub(crate) fn swarm_active(&self) -> bool {
+        self.can_delegate() && self.agents().is_some_and(|agents| agents.swarm_active())
+    }
+
+    pub(crate) fn in_swarm(&self) -> bool {
+        self.peer
+            .get()
+            .is_some_and(crate::agent::supervisor::swarm::Peer::enabled)
+    }
+
     fn optional_helpers(&self) -> Vec<&'static str> {
+        let member = self.in_swarm();
         self.searches()
             .then_some("web_search")
             .into_iter()
             .chain(self.generators().keys().map(|kind| kind.helper()))
+            .chain(self.can_delegate().then_some("subagents"))
+            .chain((self.swarm_active() || member).then_some("swarm"))
             .collect()
     }
 
@@ -420,6 +463,8 @@ pub(crate) fn definitions(context: &Context) -> Vec<Definition> {
             .collect(),
         modalities,
         mode: context.turn_mode(),
+        subagents: context.advertises_subagents(),
+        swarm: context.in_swarm(),
     })]
 }
 

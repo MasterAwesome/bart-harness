@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::history::{Notification, NotificationKind};
+use crate::history::{AgentOutcome, Notification, NotificationKind};
 
 mod report;
 use report::Finished;
@@ -52,6 +52,7 @@ pub struct Jobs {
 #[derive(Default)]
 struct State {
     running: HashMap<u32, Running>,
+    observer: Option<Arc<Notify>>,
     notifications: Vec<Pending>,
 }
 
@@ -67,6 +68,7 @@ impl State {
                 Pending::Matched { id, .. } => Some(*id),
                 Pending::Finished(job) => Some(job.id),
                 Pending::Plain(note) => note.terminal_job(),
+                Pending::Tagged { .. } | Pending::SwarmFinished(_) => None,
             }))
             .collect::<HashSet<_>>()
             .len()
@@ -74,8 +76,16 @@ impl State {
     }
 }
 
+pub(crate) struct SwarmCompletion(pub Option<crate::history::Usage>);
+
 enum Pending {
     Plain(Notification),
+    Tagged {
+        sender: String,
+        post: i64,
+        body: Arc<String>,
+    },
+    SwarmFinished(SwarmCompletion),
     Matched {
         id: u32,
         body: String,
@@ -88,6 +98,26 @@ impl Pending {
     fn render(self, grant: usize) -> Notification {
         match self {
             Self::Plain(note) => note,
+            Self::Tagged { sender, post, body } => Notification {
+                text: if body.len() <= grant {
+                    body.as_str().into()
+                } else {
+                    format!("{sender} addressed you in swarm post {post}. Read it with swarm.read(after={}, limit=1).", post - 1).into()
+                },
+                kind: NotificationKind::Swarm {
+                    sender: Some(sender),
+                    woke: false,
+                    usage: None,
+                },
+            },
+            Self::SwarmFinished(SwarmCompletion(usage)) => Notification {
+                text: "All swarm assignments finished. Check swarm.tasks() for results.".into(),
+                kind: NotificationKind::Swarm {
+                    sender: None,
+                    woke: false,
+                    usage,
+                },
+            },
             Self::Matched { id, body, partial } => {
                 let text = if grant < body.len() {
                     format!(r#"<match job="{id}" preview="omitted"/>"#)
@@ -197,7 +227,8 @@ fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
     let mut successes = Vec::new();
     for (index, item) in pending.iter().enumerate() {
         match item {
-            Pending::Plain(_) => (),
+            Pending::Plain(_) | Pending::SwarmFinished(_) => (),
+            Pending::Tagged { body, .. } => priority.push((body.len(), index)),
             Pending::Matched { body, .. } => priority.push((body.len(), index)),
             Pending::Finished(job) => {
                 let group = if job.report.priority || job.result_problem.is_some() {
@@ -255,6 +286,10 @@ impl Jobs {
             state: Mutex::default(),
             changed: Notify::new(),
         }
+    }
+
+    pub(crate) fn observe(&self, changed: Arc<Notify>) {
+        self.state().observer = Some(changed);
     }
 
     pub(super) fn reserve(
@@ -344,6 +379,9 @@ impl Jobs {
             "cleanup_error": null, "retained_job": null,
             "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file, "combined_file": combined_file,
         }));
+        if let Some(observer) = &state.observer {
+            observer.notify_one();
+        }
         let display = command.display();
         let mut run = live.start(&format!("job {id}: {display}"), &display, Some(id));
         run.progress().file(collector.path());
@@ -485,7 +523,7 @@ impl Jobs {
     ) -> Result<Value, String> {
         let running = self.state().running.contains_key(&id);
         if running
-            && tokio::time::timeout(timeout, self.wait_for(Some(id)))
+            && tokio::time::timeout(timeout, self.wait_for(id))
                 .await
                 .is_err()
             && self.state().running.contains_key(&id)
@@ -502,7 +540,7 @@ impl Jobs {
         let requested = {
             let state = self.state();
             let Some(job) = state.running.get(&id) else {
-                return if id > 0 && id < self.next_id.load(Ordering::Relaxed) {
+                return if self.known(id) {
                     Ok(None)
                 } else {
                     Err(format!("no job {id}"))
@@ -514,7 +552,7 @@ impl Jobs {
         };
         tokio::time::timeout(
             crate::supervise::CLEANUP + std::time::Duration::from_secs(2),
-            self.wait_for(Some(id)),
+            self.wait_for(id),
         )
         .await
         .map_err(|_| format!("job {id} cleanup deadline exceeded; descendants may remain"))?;
@@ -546,6 +584,21 @@ impl Jobs {
     pub fn any(&self) -> bool {
         let state = self.state();
         !state.running.is_empty() || !state.notifications.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn agent_wake(&self) -> bool {
+        self.state().notifications.iter().any(|item| {
+            matches!(
+                item,
+                Pending::Tagged { .. }
+                    | Pending::SwarmFinished(_)
+                    | Pending::Plain(Notification {
+                        kind: NotificationKind::AgentEvent { .. },
+                        ..
+                    })
+            )
+        })
     }
 
     #[must_use]
@@ -588,15 +641,73 @@ impl Jobs {
     }
 
     pub async fn wake_ready(&self) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if !self.state().notifications.is_empty() {
-                return;
-            }
-            changed.await;
+        self.wait_while(|state| state.notifications.is_empty())
+            .await;
+    }
+
+    pub(crate) fn swarm_tag(&self, sender: &str, post: i64, body: Arc<String>) {
+        self.state().notifications.push(Pending::Tagged {
+            sender: sender.into(),
+            post,
+            body,
+        });
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn swarm_finished(&self, completion: SwarmCompletion) {
+        self.state()
+            .notifications
+            .push(Pending::SwarmFinished(completion));
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn take_swarm_finished(&self) -> Option<SwarmCompletion> {
+        let mut state = self.state();
+        let index = state
+            .notifications
+            .iter()
+            .position(|item| matches!(item, Pending::SwarmFinished(_)))?;
+        match state.notifications.remove(index) {
+            Pending::SwarmFinished(completion) => Some(completion),
+            _ => None,
         }
+    }
+
+    pub(crate) fn dismiss_swarm(&self) {
+        self.state()
+            .notifications
+            .retain(|item| !matches!(item, Pending::SwarmFinished(_) | Pending::Tagged { .. }));
+    }
+
+    pub(crate) fn agent_event(
+        &self,
+        (name, generation): (&str, &str),
+        task_id: u64,
+        state: AgentOutcome,
+        usage: Option<crate::history::Usage>,
+        reply: &str,
+        oneoff: bool,
+    ) {
+        let note = Notification {
+            text: format!(
+                "<agent name=\"{}\" task=\"{task_id}\" state=\"{}\">\n{}\n</agent>",
+                crate::xml::attr(name),
+                state.label(),
+                crate::xml::text(reply),
+            )
+            .into(),
+            kind: NotificationKind::AgentEvent {
+                woke: false,
+                oneoff,
+                name: name.into(),
+                generation: generation.into(),
+                task_id,
+                state,
+                usage,
+            },
+        };
+        self.state().notifications.push(Pending::Plain(note));
+        self.changed.notify_waiters();
     }
 
     pub fn take_notifications(&self) -> Vec<Notification> {
@@ -678,7 +789,7 @@ impl Jobs {
     pub async fn settled(&self) -> Cleanup {
         if tokio::time::timeout(
             crate::supervise::CLEANUP + std::time::Duration::from_secs(2),
-            self.wait_for(None),
+            self.wait_all(),
         )
         .await
         .is_err()
@@ -695,17 +806,25 @@ impl Jobs {
             .unwrap()
     }
 
-    async fn wait_for(&self, id: Option<u32>) {
+    fn known(&self, id: u32) -> bool {
+        id > 0 && id < self.next_id.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn wait_all(&self) {
+        self.wait_while(|state| !state.running.is_empty()).await;
+    }
+
+    async fn wait_for(&self, id: u32) {
+        self.wait_while(|state| state.running.contains_key(&id))
+            .await;
+    }
+
+    async fn wait_while(&self, pending: impl Fn(&State) -> bool) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self
-                .state()
-                .running
-                .keys()
-                .any(|key| id.is_none_or(|id| *key == id))
-            {
+            if !pending(&self.state()) {
                 return;
             }
             changed.await;
@@ -730,7 +849,12 @@ pub(super) struct Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.jobs.state().running.remove(&self.id);
+        let mut state = self.jobs.state();
+        state.running.remove(&self.id);
+        if let Some(observer) = &state.observer {
+            observer.notify_one();
+        }
+        drop(state);
         self.jobs.changed.notify_waiters();
     }
 }

@@ -19,11 +19,19 @@ pub struct UsageSummary {
 
 impl UsageSummary {
     fn observe(&mut self, message: &Message) {
-        let Message::Assistant(assistant) = message else {
-            return;
+        let usage = match message {
+            Message::Assistant(assistant) => {
+                self.last = assistant.usage;
+                self.last
+            }
+            Message::Notification(note) => match note.kind {
+                crate::history::NotificationKind::AgentEvent { usage, .. }
+                | crate::history::NotificationKind::Swarm { usage, .. } => usage,
+                _ => None,
+            },
+            _ => None,
         };
-        self.last = assistant.usage;
-        if let Some(usage) = self.last {
+        if let Some(usage) = usage {
             self.output_tokens = Some(
                 self.output_tokens
                     .unwrap_or(0)

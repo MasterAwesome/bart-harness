@@ -55,6 +55,21 @@ pub(super) struct Scrollback {
 }
 
 impl Scrollback {
+    pub(super) fn replace_history(&mut self, prepend: u64) {
+        let shift = |anchor: Anchor| (anchor.0.saturating_add(prepend), anchor.1, anchor.2);
+        let anchor = self.anchor.map(shift);
+        let pending = self.pending.take().map(|pending| PendingScroll {
+            origin: pending.origin.map(shift),
+            delta: pending.delta,
+        });
+        *self = Self {
+            search: std::mem::take(&mut self.search),
+            anchor,
+            pending,
+            ..Self::default()
+        };
+    }
+
     pub(super) fn in_history(&self) -> bool {
         self.anchor.is_some() || (self.pending.is_some() && !self.shown.is_empty())
     }

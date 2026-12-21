@@ -40,6 +40,20 @@ impl App {
                     self.set_status(StatusKind::Error, format!("Sign-in failed. {error}"));
                 }
             }
+            TaskResult::Inspected(result) => {
+                if let Some(pane) = &mut self.agents {
+                    match result {
+                        Ok(view) => {
+                            pane.receive(view);
+                            if let Some(Surface::Viewer { live, .. }) = &mut self.surface {
+                                live.clone_from(&pane.view.live);
+                            }
+                        }
+                        Err(error) => pane.error = Some(error),
+                    }
+                    self.sync_agents(0);
+                }
+            }
             TaskResult::Closed => {}
             TaskResult::Copied(what) => self.set_status(StatusKind::Info, format!("copied {what}")),
             TaskResult::CopyToTerminal { text, what } => {
@@ -177,17 +191,20 @@ impl App {
         for text in recent_inputs {
             self.remember_input(text);
         }
+        self.agents = None;
+        self.cancel_task(Kind::Inspect);
         session.interactive();
         self.info.accounting = session.accounting();
         self.replace_transcript(transcript);
         let settings = session.live_settings();
         self.info.preferences = settings.current();
+        let context = session.tool_context();
         self.session = Some(SessionView {
             settings,
             id: id.clone(),
             inbox: session.inbox(),
             live: session.live(),
-            context: session.tool_context(),
+            context,
             jobs: session.jobs(),
         });
         if self.first_run {

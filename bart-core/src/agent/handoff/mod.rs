@@ -204,9 +204,11 @@ impl Plan {
         let budget = Budget::new(input.budget, input.max_output_tokens);
         let mut skills = HashSet::new();
         let mut standing = Vec::new();
+        let mut swarm = false;
         for (index, message) in history.iter().enumerate().rev() {
             match message {
                 Message::Skill(skill) if skills.insert(&skill.path) => (),
+                Message::Swarm(_) if !swarm => swarm = true,
                 Message::Instruction(_) => (),
                 _ => continue,
             }

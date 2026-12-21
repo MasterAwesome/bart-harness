@@ -94,6 +94,8 @@ impl Writer {
                     NotificationKind::JobFinished { .. } => "job_finished",
                     NotificationKind::JobMatched { .. } => "job_matched",
                     NotificationKind::JobCommandExited { .. } => "job_command_exited",
+                    NotificationKind::AgentEvent { .. } => "agent_event",
+                    NotificationKind::Swarm { .. } => "swarm",
                 };
                 if let Some(fields) = event.as_object_mut() {
                     fields.remove("kind");
@@ -210,7 +212,7 @@ pub(super) async fn session(
         };
         let cause = match work {
             Work::Turn(_) => "user",
-            Work::Wake(_) => "job",
+            Work::Wake(ref session) => session.wake_cause(),
             Work::Compact(_) => "compact",
         };
         output.emit(json!({"cause": cause}), "turn_started");
@@ -270,6 +272,7 @@ pub(super) async fn session(
                 "error": error,
                 "message": writer.message,
                 "jobs_running": session.jobs().running_ids(),
+                "agents_active": session.tool_context().agents().map_or(0, |agents| agents.active()),
             }),
             "turn_done",
         );

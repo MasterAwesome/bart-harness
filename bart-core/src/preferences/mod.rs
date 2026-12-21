@@ -120,6 +120,7 @@ pub struct Preferences {
     pub wait_for_reset: bool,
     pub reasoning_summaries: ReasoningText,
     pub diffs: bool,
+    pub subagents: bool,
     pub python: Python,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<crate::choice::Choice>,
@@ -175,6 +176,7 @@ impl Default for Preferences {
             wait_for_reset: true,
             reasoning_summaries: ReasoningText::Inline,
             diffs: true,
+            subagents: true,
             python: Python::System,
             search: None,
             generation: BTreeMap::new(),
@@ -366,6 +368,7 @@ pub enum Change {
     WaitForReset(bool),
     ReasoningSummaries(ReasoningText),
     Diffs(bool),
+    Subagents(bool),
     Python(Python),
     Search(Option<crate::choice::Choice>),
     Generator(Generation, Option<Generator>),
@@ -433,6 +436,7 @@ impl Change {
             Self::ReasoningSummaries(mode) => preferences.reasoning_summaries = *mode,
             Self::Python(runtime) => preferences.python.clone_from(runtime),
             Self::Diffs(enabled) => preferences.diffs = *enabled,
+            Self::Subagents(enabled) => preferences.subagents = *enabled,
             Self::Search(route) => preferences.search.clone_from(route),
             Self::Generator(kind, choice) => {
                 if let Some(generator) = choice {

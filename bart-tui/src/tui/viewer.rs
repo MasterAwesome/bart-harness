@@ -148,7 +148,7 @@ pub(super) struct Viewer {
     empty: bool,
     waiting: bool,
     painted: Option<FrameStamp>,
-    code_key: Option<(Selection, u16, usize, Option<String>)>,
+    code_key: Option<(Selection, u16, u64)>,
 }
 struct Content<'a> {
     title: String,
@@ -467,22 +467,14 @@ impl Viewer {
         }
         let code = detail_excerpt::head(&content.code, MAX_CODE_BYTES);
         let code_excerpt = code.len() < content.code.len() || !content.code_complete;
-        let cached = self
-            .code_key
-            .as_ref()
-            .is_some_and(|(selected, width, code, review)| {
-                *selected == self.selected
-                    && *width == size.width
-                    && *code == content.code.len()
-                    && review.as_deref() == content.review
-            });
-        if !cached {
-            self.code_key = Some((
-                self.selected,
-                size.width,
-                content.code.len(),
-                content.review.map(str::to_owned),
-            ));
+        let key = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (code, code_excerpt, content.code_complete, content.review).hash(&mut hasher);
+            (self.selected, size.width, hasher.finish())
+        };
+        if self.code_key != Some(key) {
+            self.code_key = Some(key);
             let mut code_lines: Vec<_> = content
                 .review
                 .map(|review| {
@@ -1085,6 +1077,26 @@ mod tests {
         viewer.prepare(size, &[], &runtime, &mut status);
         let copied = viewer.key(key(KeyCode::Char('c')), &[], &runtime, &mut status);
         assert!(matches!(copied, Some(Action::Copy { text, .. }) if text.contains(output)));
+    }
+
+    #[test]
+    fn replacing_live_source_refreshes_same_length_code() {
+        let first = std::sync::Arc::new(Live::default());
+        let second = std::sync::Arc::new(Live::default());
+        let _old = first.start("test", "print('before')", Some(1));
+        let _new = second.start("test", "print('latest')", Some(1));
+        let mut viewer = Viewer::new(&[], &first, true);
+        let mut status = Status::default();
+        for (live, expected) in [(&first, "before"), (&second, "latest")] {
+            viewer.prepare(Size::new(40, 16), &[], live, &mut status);
+            assert!(
+                viewer
+                    .code
+                    .lines
+                    .iter()
+                    .any(|row| row.line().to_string().contains(expected))
+            );
+        }
     }
 
     #[test]

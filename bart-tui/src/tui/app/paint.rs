@@ -19,6 +19,10 @@ impl App {
         self.paint.record(None);
         self.scrollback.cancel_click();
         self.scrollback.clear_hover();
+        if let Some(pane) = &mut self.agents {
+            pane.scrollback.cancel_click();
+            pane.scrollback.clear_hover();
+        }
     }
 
     pub(super) fn resize_pending(&mut self) {
@@ -44,16 +48,27 @@ impl App {
             if let Some(line) = crate::terminal_text::pending_line() {
                 self.set_status(StatusKind::Warning, line);
             }
+            let tick = self.animation().tick;
             if let Some(Surface::Viewer { viewer, live, .. }) = &mut self.surface {
                 viewer.prepare(
                     self.geometry.size,
-                    self.transcript.details(),
+                    self.agents
+                        .as_ref()
+                        .map_or(&self.transcript, |pane| &pane.view.transcript)
+                        .details(),
                     live,
                     &mut self.status,
                 );
+            } else if self.surface.is_none()
+                && let Some(pane) = &mut self.agents
+            {
+                if pane.needs_history() {
+                    self.sync_agents(0);
+                } else {
+                    pane.prepare(self.geometry.size.width, tick, &mut self.status);
+                }
             } else if self.live_visible() {
-                self.transcript
-                    .prepare_tail(self.geometry.size.width, self.animation().tick);
+                self.transcript.prepare_tail(self.geometry.size.width, tick);
                 self.scrollback
                     .prepare(self.geometry.size.width, &self.transcript);
                 self.scrollback
@@ -77,6 +92,10 @@ impl App {
             self.animation_mut().visible = false;
             self.scrollback.cancel_click();
             self.scrollback.clear_hover();
+            if let Some(pane) = &mut self.agents {
+                pane.scrollback.cancel_click();
+                pane.scrollback.clear_hover();
+            }
         }
         if let Some(painted) = &painted
             && painted.review
@@ -93,7 +112,11 @@ impl App {
     pub(super) fn resized(&mut self, size: ratatui::layout::Size) {
         if size != self.geometry.size {
             self.geometry.size = size;
+            self.sync_agents(0);
             self.scrollback.resize(size.width, &self.transcript);
+            if let Some(pane) = &mut self.agents {
+                pane.resize(size.width);
+            }
             self.animation_mut().visible = false;
             self.resize_pending();
         }

@@ -83,13 +83,15 @@ pub(super) struct Surface {
     )>,
     pub(super) modalities: crate::provider::Modalities,
     pub(super) mode: super::TurnMode,
+    pub(super) subagents: bool,
+    pub(super) swarm: bool,
 }
 
 fn description(surface: &Surface) -> String {
     let mut text = header(surface);
     text.push_str(&files(surface.modalities));
-    text.push_str(&commands(surface.escape, surface.mode.one_turn()));
-    text.push_str(&types(surface.mode.one_turn()));
+    text.push_str(&commands(surface.escape, surface.mode.autonomous()));
+    text.push_str(&types(surface.mode.autonomous()));
     if surface.web_search {
         text.push_str(WEB_SEARCH);
     }
@@ -113,12 +115,18 @@ def {}(prompt: str{references}) -> list[Path]:
     if surface.mcp {
         text.push_str(&mcp(surface.modalities.any_input()));
     }
+    if surface.subagents {
+        text.push_str(SUBAGENTS);
+    }
+    if surface.swarm {
+        text.push_str(BOARD);
+    }
     text.push_str("```\n");
     text
 }
 
 fn header(surface: &Surface) -> String {
-    let wait_note = if surface.mode.one_turn() {
+    let wait_note = if surface.mode.autonomous() {
         " or build.wait()"
     } else {
         ""
@@ -189,7 +197,7 @@ def write(path, content: str):
     )
 }
 
-fn commands(escape: bool, one_turn: bool) -> String {
+fn commands(escape: bool, autonomous: bool) -> String {
     let default = super::execution::DEFAULT_SECONDS;
     let (options, approval) = if escape {
         (
@@ -199,7 +207,7 @@ fn commands(escape: bool, one_turn: bool) -> String {
     } else {
         ("", "")
     };
-    let wait_guidance = if one_turn {
+    let wait_guidance = if autonomous {
         "build.wait() returns a Result even on nonzero exit. A wait timeout raises BartError and leaves the job running."
     } else {
         "read(build) and build.outcome are snapshots, not waits."
@@ -222,8 +230,8 @@ def bg_run(argv, *, notify=None, cwd=None, env=None{options}) -> Job:
     )
 }
 
-fn types(one_turn: bool) -> String {
-    let wait = if one_turn {
+fn types(autonomous: bool) -> String {
+    let wait = if autonomous {
         format!(
             "    def wait(self, *, timeout: float = {}) -> Result: ...\n",
             super::execution::MAX_SECONDS
@@ -256,6 +264,61 @@ const WEB_SEARCH: &str = r#"
 def web_search(*queries: str) -> list[str]:
     """Call bare — web_search("SSE framing", "RFC 7636") — no print needed; bare results follow query order.
     Assign only if Python parses or filters the returned strings (skips the preview). Failures independent."""
+"#;
+
+const SUBAGENTS: &str = r#"
+class Subagent:
+    """Worker in this workspace. status: 'idle', 'working', 'stopping', 'delivering', 'closing', 'close failed' or 'killed'."""
+    name: str
+    role: str | None
+    task: int | None
+    status: str
+    queued: int
+    jobs_running: int
+    provider: str
+    model: str
+    effort: str | None
+    def ask(self, prompt: str) -> int:
+        """Assign work to a reusable agent. Requests run in order; returns a task ID. Results arrive automatically."""
+    def stop(self) -> Subagent:
+        """Cancel active and queued work and stop this agent's background jobs."""
+    def close(self) -> Subagent:
+        """Stop jobs and delete history and private files. Workspace edits remain."""
+
+class subagents:
+    """Provider/model default to yours; omitted effort uses that model's default."""
+    @staticmethod
+    def oneoff(name: str, prompt: str, *, provider: str | None = None, model: str | None = None, effort: str | None = None) -> Subagent:
+        """Run one independent request and close automatically on reply (stops its remaining jobs)."""
+    @staticmethod
+    def create(name: str, *, role: str | None = None, provider: str | None = None, model: str | None = None, effort: str | None = None) -> Subagent:
+        """Create an idle reusable agent. Start work with a.ask(prompt); close it when done."""
+    @staticmethod
+    def models(query: str = "") -> dict:
+        """Return {provider: {model_id: [effort, ...] or None}}.
+        List all models or use query to match part of a provider name, model ID or display name (case-insensitive)."""
+    @staticmethod
+    def list(*, after: str | None = None, limit: int = 50) -> list[Subagent]: ...
+    @staticmethod
+    def get(name: str) -> Subagent | None: ...
+"#;
+
+const BOARD: &str = r#"
+class Swarm:
+    """Shared message board (preloaded built-in, not an import). Use after/limit for pagination."""
+    me: str
+    def post(self, text: str, *, to: str | list[str] | None = None, topic: str | None = None) -> int:
+        """Return the post ID. Silent without to=. First post creates the topic. Address peers by name or use to="main" for the coordinator."""
+    def submit(self, topic: str, text: str) -> int:
+        """Queue work for the next free topic owner other than yourself. Returns the post ID."""
+    def read(self, *, after: int = 0, limit: int = 50, topic: str | None = None) -> list[dict]:
+        """Posts after id (optional topic filter): [{'id', 'sender', 'text', 'topic', 'to', 'tasks'}]."""
+    def find(self, query: str = "", *, after: str = "", limit: int = 50) -> dict[str, str | None]:
+        """Search members by name or role; returns {name: role}."""
+    def topics(self, *, after: str = "", limit: int = 50) -> list[str]: ...
+    def owners(self, topic: str, *, after: str = "", limit: int = 50) -> list[str]: ...
+
+swarm: Swarm
 "#;
 
 fn mcp(display: bool) -> String {
@@ -296,7 +359,9 @@ pub(super) fn definition(surface: &Surface) -> Definition {
 
 fn helper_configuration(context: &Context) -> Value {
     json!({
-        "one_turn": context.turn_mode().one_turn(),
+        "autonomous": context.turn_mode().autonomous(),
+        "delegating_session": context.supports_delegation(),
+        "subagent": context.turn_mode() == super::TurnMode::Subagent,
         "saved_dir": context.spill_dir,
         "request_bytes": MAX_FRAME_BYTES,
         "process_default_seconds": super::execution::DEFAULT_SECONDS,

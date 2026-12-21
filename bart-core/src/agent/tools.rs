@@ -162,14 +162,14 @@ impl Session {
             .mode()
             != Mode::None
             || self.context.confinement().jailed()
-            || (self.interactive && call.name == "python");
+            || (self.interactive_approvals && call.name == "python");
         let mut report = ReviewReporter { reporter: on_event };
         let mut gate = crate::approval::Gate {
             client: &self.routing.client,
             store: &self.routing.store,
             state: &mut self.reviewer,
             record: &mut self.journal,
-            interactive: self.interactive,
+            interactive: self.interactive_approvals,
             report: &mut report,
             stopped: false,
             preferences: &self.context.preferences,

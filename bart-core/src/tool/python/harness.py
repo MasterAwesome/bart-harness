@@ -179,13 +179,13 @@ def _activity(title, invoke, outcome=lambda value: "completed"):
     return value
 
 
-def _call(name, **arguments):
+def _call(name, /, **arguments):
     def invoke():
         reply = _exchange({"call": {"name": name, "arguments": arguments}})
         if "error" in reply:
             raise BartError(reply["error"])
         return reply["result"]
-    if name in ("web_search", "mcp_batch", "media", "job", "remaining", "displayed", "run_numbers", "run_read", "run_export"):
+    if name in ("web_search", "mcp_batch", "media", "job", "remaining", "displayed", "run_numbers", "run_read", "run_export", "subagent_models", "subagent_list", "subagent_get"):
         return invoke()
     if name in ("run", "background"):
         argv = arguments["argv"]
@@ -205,6 +205,17 @@ def _call(name, **arguments):
         title = f"job[{arguments['job']}].kill()"
     elif name == "job_wait":
         title = f"job[{arguments['id']}].wait()"
+    elif name == "swarm":
+        title = f"swarm.{arguments['op']}()"
+    elif name == "subagent_create":
+        method = "oneoff" if arguments["oneoff"] is not None else "create"
+        title = f"subagents.{method}({arguments['name']!r})"
+    elif name == "subagent_ask":
+        title = f"subagent[{arguments['name']}].ask()"
+    elif name == "subagent_stop":
+        title = f"subagent[{arguments['name']}].stop()"
+    elif name == "subagent_close":
+        title = f"subagent[{arguments['name']}].close()"
     else:
         title = f"{name}()"
     def outcome(value):
@@ -636,7 +647,7 @@ class Job(Result):
             return getattr(self._snapshot(), name)
         raise AttributeError(name)
 
-    if _CONFIG["one_turn"]:
+    if _CONFIG["autonomous"]:
         def wait(self, *, timeout=_CONFIG["wait_default_seconds"]):
             """Wait up to timeout seconds for this job to finish and return its Result."""
             return Result(**_call("job_wait", id=self.id, timeout=timeout))
@@ -2166,6 +2177,183 @@ def execute_cell(code, diffs, cell_number):
 
 
 _optional_helpers = {helper.__name__: helper for helper in (web_search, _generator("image"), _generator("audio"), _generator("video"))}
+if _CONFIG["delegating_session"] or _CONFIG["subagent"]:
+    def _swarm_page(after, limit, kind):
+        if type(after) is not kind or (kind is int and not 0 <= after <= (1 << 63) - 1):
+            raise BartError("invalid swarm cursor")
+        if type(limit) is not int or not 0 <= limit <= 255:
+            raise BartError("swarm page limit must be between 0 and 255")
+        return dict(after=after, limit=limit)
+
+    def _swarm_label(value):
+        if not isinstance(value, str) or not value.strip():
+            raise BartError("expected a nonempty string")
+        return value
+
+    class _Board:
+        def _request(self, op, **kwargs):
+            return _call("swarm", op=op, **kwargs)
+
+        @property
+        def me(self):
+            return self._request("identity")
+
+        def topics(self, *, after="", limit=50):
+            return self._request("topics", **_swarm_page(after, limit, str))
+
+        def owners(self, topic, *, after="", limit=50):
+            return self._request("owners", topic=_swarm_label(topic), **_swarm_page(after, limit, str))
+
+        def find(self, query="", *, after="", limit=50):
+            if not isinstance(query, str):
+                raise BartError("query must be a string")
+            return self._request("find", query=query, **_swarm_page(after, limit, str))
+
+        def read(self, *, after=0, limit=50, topic=None):
+            if topic is not None:
+                _swarm_label(topic)
+            return self._request("read", topic=topic, **_swarm_page(after, limit, int))
+
+        def _post(self, text, to, topic, urgent):
+            _swarm_label(text)
+            if type(urgent) is not bool:
+                raise BartError("urgent must be a bool")
+            if topic is not None:
+                _swarm_label(topic)
+            if to is None:
+                to = []
+            elif isinstance(to, str):
+                to = [to]
+            elif not isinstance(to, (list, tuple)):
+                raise BartError("to must be a name or sequence of names")
+            return self._request("post", text=text, to=[_swarm_label(n) for n in to], topic=topic, queue=False, urgent=urgent)
+
+        def submit(self, topic, text):
+            return self._request("post", text=_swarm_label(text), to=[], topic=_swarm_label(topic), queue=True, urgent=False)
+
+if _CONFIG["subagent"]:
+    class _PeerBoard(_Board):
+        def post(self, text, *, to=None, topic=None):
+            return self._post(text, to, topic, False)
+
+    _optional_helpers["swarm"] = _PeerBoard()
+
+if _CONFIG["delegating_session"]:
+    class Subagent:
+        def __init__(self, data):
+            self.name = data["name"]
+            self._generation = data["generation"]
+            self.role = data["role"]
+            self.provider = data["provider"]
+            self.model = data["model"]
+            self.effort = data["effort"]
+
+        def _current(self):
+            data = _call("subagent_get", name=self.name)
+            return data if data and data["generation"] == self._generation else {}
+
+        @property
+        def task(self):
+            return self._current().get("task")
+
+        @property
+        def status(self):
+            return self._current().get("status", "killed")
+
+        @property
+        def queued(self):
+            return self._current().get("queued", 0)
+
+        @property
+        def jobs_running(self):
+            return self._current().get("jobs_running", 0)
+
+        def ask(self, prompt):
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise BartError("subagent prompt must be a non-empty string")
+            return _call("subagent_ask", name=self.name, generation=self._generation, prompt=prompt)
+
+        def stop(self):
+            _call("subagent_stop", name=self.name, generation=self._generation, task=None)
+            return self
+
+        def close(self):
+            _call("subagent_close", name=self.name, generation=self._generation)
+            return self
+
+        def __repr__(self):
+            return (f"Subagent(name={self.name!r}, provider={self.provider!r}, model={self.model!r}, "
+                    f"effort={self.effort!r}, task={self.task!r})")
+
+
+    def _addresses(agents):
+        if not all(isinstance(a, Subagent) for a in agents):
+            raise BartError("expected subagent handles")
+        return [(a.name, a._generation) for a in agents]
+
+    class _MainBoard(_Board):
+        def post(self, text, *, to=None, topic=None, urgent=False):
+            return self._post(text, to, topic, urgent)
+
+        def tasks(self, *, after=0, limit=50, pending=False, message=None):
+            if type(pending) is not bool:
+                raise BartError("pending must be a bool")
+            if message is not None and (type(message) is not int or not 1 <= message <= (1 << 63) - 1):
+                raise BartError("message must be a positive integer")
+            return self._request("tasks", pending=pending, message=message, **_swarm_page(after, limit, int))
+
+        def add(self, *agents, topic=None):
+            if topic is not None:
+                _swarm_label(topic)
+            self._request("add", members=_addresses(agents), topic=topic)
+
+        def remove(self, *agents, topic=None):
+            if topic is not None:
+                _swarm_label(topic)
+            self._request("remove", members=_addresses(agents), topic=topic)
+
+    _optional_helpers["swarm"] = _MainBoard()
+
+    class Subagents:
+        def models(self, query=""):
+            if not isinstance(query, str):
+                raise BartError("models query must be a string")
+            return _call("subagent_models", query=query)
+
+        def create(self, name, *, role=None, provider=None, model=None, effort=None):
+            return self._create(name, role, provider, model, effort, None)
+
+        def oneoff(self, name, prompt, *, provider=None, model=None, effort=None):
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise BartError("subagent oneoff requires a non-empty prompt")
+            return self._create(name, None, provider, model, effort, prompt)
+
+        def _create(self, name, role, provider, model, effort, oneoff):
+            if not isinstance(name, str) or not name.strip():
+                raise BartError("subagent name must be a non-empty string")
+            if role is not None and not isinstance(role, str):
+                raise BartError("subagent role must be a string or None")
+            route = dict(provider=provider, model=model, effort=effort)
+            for key, value in route.items():
+                if value is not None and (not isinstance(value, str) or not value.strip()):
+                    raise BartError(f"subagent {key} must be a non-empty string or None")
+            return Subagent(_call("subagent_create", name=name, role=role, route=route, oneoff=oneoff))
+
+        def list(self, *, after=None, limit=50):
+            if after is not None and not isinstance(after, str):
+                raise BartError("after must be a name or None")
+            if type(limit) is not int or not 0 <= limit <= sys.maxsize:
+                raise BartError("limit must be a nonnegative list length")
+            return [Subagent(entry) for entry in _call("subagent_list", after=after, limit=limit)]
+
+        def get(self, name):
+            if not isinstance(name, str) or not name.strip():
+                raise BartError("subagent name must be a non-empty string")
+            data = _call("subagent_get", name=name)
+            return None if data is None else Subagent(data)
+
+    _optional_helpers["subagents"] = Subagents()
+
 _enabled = []
 
 while line := _read_line():

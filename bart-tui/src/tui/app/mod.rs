@@ -61,6 +61,7 @@ pub(super) struct Preparation {
 }
 
 struct Approval {
+    delegated: bool,
     answer: crate::approval::Answer,
     confirm: Confirm,
     command: Option<String>,
@@ -74,6 +75,7 @@ pub(super) struct App {
     drafts: Drafts,
     transcript: Transcript,
     scrollback: super::scrollback::Scrollback,
+    agents: Option<Box<super::agents::AgentsPane>>,
     surface: Option<Surface>,
     status: super::status::Status,
     paint: Paint,
@@ -327,11 +329,11 @@ impl SessionView {
     pub(super) fn id(&self) -> &str {
         &self.id
     }
-    pub(super) fn live(&self) -> &Arc<crate::tool::Live> {
-        &self.live
-    }
     pub(super) fn registry(&self) -> Arc<crate::mcp::Registry> {
         self.context.mcp()
+    }
+    pub(super) fn agents(&self) -> Option<&Arc<crate::agent::supervisor::AgentSupervisor>> {
+        self.context.agents()
     }
     pub(super) fn running_jobs(&self) -> usize {
         self.jobs.running_count()
@@ -347,6 +349,7 @@ pub(in crate::tui) enum Msg {
     Painted(Option<view::Painted>),
     Wake,
     RegistryChanged,
+    AgentsChanged,
     Size(ratatui::layout::Size),
     Clipboard(io::Result<String>),
     Begin(Option<Box<crate::record::Resumed>>),
@@ -427,6 +430,7 @@ impl App {
             },
             turn: None,
             drafts: Drafts::default(),
+            agents: None,
             transcript: Transcript::default(),
             scrollback: super::scrollback::Scrollback::default(),
             surface: None,
@@ -470,6 +474,7 @@ impl App {
             Msg::PrepareFrame => self.prepare_frame(),
             Msg::Painted(painted) => self.painted(painted),
             Msg::Wake => {}
+            Msg::AgentsChanged => self.sync_agents(0),
             Msg::RegistryChanged => {
                 if let Some(Surface::Picker(picker)) = &mut self.surface {
                     picker.registry_changed();
@@ -557,9 +562,25 @@ impl App {
             && let Some(answer) = self.turn.as_mut().and_then(|turn| turn.waiting.take())
             && answer.pending()
         {
-            self.set_approval(answer);
+            self.set_approval(answer, None);
+        }
+        if matches!(
+            self.surface,
+            None | Some(Surface::Viewer { picker: None, .. })
+        ) && !self
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Approve { .. }))
+            && let Some((origin, answer)) = self
+                .session
+                .as_ref()
+                .and_then(SessionView::agents)
+                .and_then(|agents| agents.approval())
+        {
+            self.set_approval(answer, Some(&origin));
         }
         if surface != self.surface.as_ref().map(std::mem::discriminant) {
+            self.sync_agents(0);
             self.invalidate_paint();
         }
         std::mem::take(&mut self.effects)
@@ -618,7 +639,7 @@ impl App {
         }
     }
 
-    fn set_approval(&mut self, answer: crate::approval::Answer) {
+    fn set_approval(&mut self, answer: crate::approval::Answer, origin: Option<&str>) {
         self.cancel_task(Kind::Image);
         self.status.clear();
         let text = Clean::new(answer.prompt());
@@ -654,6 +675,9 @@ impl App {
             .unwrap_or_default()
             .trim_end_matches(':')
             .into();
+        if let Some(label) = origin {
+            confirm.title = format!("{label} · {}", confirm.title);
+        }
         if !confirm.review.lines.is_empty() {
             confirm.review.lines.remove(0);
         }
@@ -669,6 +693,7 @@ impl App {
             None
         };
         self.surface = Some(Surface::Approval(Approval {
+            delegated: origin.is_some(),
             answer,
             confirm,
             command,
@@ -711,6 +736,41 @@ impl App {
         self.effects.push(Effect::Send(command));
     }
 
+    fn sync_agents(&mut self, step: isize) {
+        let viewing = match self.surface {
+            None => false,
+            Some(Surface::Viewer { .. }) => true,
+            _ => return,
+        };
+        let busy = self.active_task(Kind::Inspect);
+        let Some(pane) = &mut self.agents else { return };
+        let Some(agents) = self.session.as_ref().and_then(SessionView::agents) else {
+            return;
+        };
+        if !pane.sync(agents, step, self.geometry.size.height, busy, viewing) {
+            return;
+        }
+        let load = pane.load(
+            agents.clone(),
+            self.info.preferences.clone(),
+            self.geometry.size.width,
+        );
+        self.cancel_task(Kind::Inspect);
+        if let Some(load) = load {
+            self.start_task(Task::Inspect(load));
+        }
+    }
+
+    fn details_source(&self) -> Option<(&Transcript, Arc<crate::tool::Live>)> {
+        if let Some(pane) = &self.agents {
+            if pane.on_board() {
+                return None;
+            }
+            return Some((&pane.view.transcript, pane.view.live.clone()));
+        }
+        Some((&self.transcript, self.session.as_ref()?.live.clone()))
+    }
+
     fn close_details(&mut self) {
         if let Some(Surface::Viewer { picker, .. }) = self.surface.take() {
             self.surface = picker.map(Surface::Picker);
@@ -718,13 +778,14 @@ impl App {
     }
 
     fn open_detail(&mut self, detail: super::transcript::DetailSequence) {
-        let Some(viewer) = Viewer::open_detail(self.transcript.details(), detail) else {
+        let Some((transcript, live)) = self.details_source() else {
+            return;
+        };
+        let Some(viewer) = Viewer::open_detail(transcript.details(), detail) else {
             self.set_status(StatusKind::Info, "detail is no longer retained");
             return;
         };
-        if let Some(session) = &self.session {
-            self.show_viewer(viewer, session.live.clone());
-        }
+        self.show_viewer(viewer, live);
     }
 
     fn open_details(&mut self, error: Option<String>) {
@@ -732,16 +793,20 @@ impl App {
         if let Some(error) = error {
             self.transcript.note("picker details", &error);
         }
-        let Some(session) = &self.session else {
+        let Some((transcript, live)) = self.details_source() else {
             return;
         };
-        let viewer = Viewer::new(self.transcript.details(), &session.live, latest);
-        self.show_viewer(viewer, session.live.clone());
+        let viewer = Viewer::new(transcript.details(), &live, latest);
+        self.show_viewer(viewer, live);
     }
 
     fn show_viewer(&mut self, viewer: Viewer, live: Arc<crate::tool::Live>) {
         self.scrollback.clear_hover();
         self.scrollback.cancel_click();
+        if let Some(pane) = &mut self.agents {
+            pane.scrollback.clear_hover();
+            pane.scrollback.cancel_click();
+        }
         self.cancel_picker_tasks();
         self.cancel_task(Kind::Image);
         self.cancel_task(Kind::Prepare);
@@ -754,6 +819,13 @@ impl App {
             live,
             picker,
         });
+    }
+
+    pub(in crate::tui) fn visible_live(&self) -> Option<&crate::tool::Live> {
+        if let Some(pane) = &self.agents {
+            return Some(&pane.view.live);
+        }
+        Some(&self.session.as_ref()?.live)
     }
 
     pub(in crate::tui) fn session_view(&self) -> Option<&SessionView> {
@@ -775,6 +847,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    mod agents;
     use super::*;
     use crate::{
         history::test_support::{PNG, PNG_BASE64},

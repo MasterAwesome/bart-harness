@@ -545,6 +545,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
             | Message::UserSource(_)
             | Message::Checkpoint(_)
             | Message::Instruction(_)
+            | Message::Swarm(_)
             | Message::Skill(_)
             | Message::Notification(_) => {
                 let Some(text) = prepare::input_text(history, at) else {

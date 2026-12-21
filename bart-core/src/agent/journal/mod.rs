@@ -306,7 +306,7 @@ impl Journal {
         self.resume_notices = start..self.history().len();
     }
 
-    pub(super) async fn finish(&mut self, notifications: impl FnOnce() -> Vec<Notification>) {
+    pub(super) async fn flush_exit(&mut self, notifications: impl FnOnce() -> Vec<Notification>) {
         self.recover(crate::conversation::INTERRUPTED_BY_EXIT).await;
         self.settle_recording().await;
         self.stage_append(
@@ -316,6 +316,10 @@ impl Journal {
                 .collect(),
         );
         self.settle_recording().await;
+    }
+
+    pub(super) async fn finish(&mut self, notifications: impl FnOnce() -> Vec<Notification>) {
+        self.flush_exit(notifications).await;
         self.recorder = None;
     }
 

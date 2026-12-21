@@ -11,8 +11,8 @@ mod tools;
 
 pub(super) use answers::LookupError as AnswerLookupError;
 pub(super) use block::Block;
-use block::{JobRow, Kind};
-pub(super) use stream::{project, project_rewind};
+use block::{JobRow, Kind, Outcome};
+pub(super) use stream::{project, project_entries, project_rewind};
 use tools::{Subject, diff_style, tools};
 
 use std::{ops::Range, sync::Arc};
@@ -28,7 +28,7 @@ use super::{
     theme,
 };
 use crate::{
-    history::{JobOutcome, Notification, NotificationKind},
+    history::{AgentOutcome, JobOutcome, Notification, NotificationKind},
     tool::{Diff, Status},
 };
 
@@ -294,6 +294,9 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
+    pub(super) fn cached_bytes(&self) -> usize {
+        self.bytes + self.details.iter().map(Detail::bytes).sum::<usize>()
+    }
     pub(super) fn details(&self) -> &[Detail] {
         &self.details
     }
@@ -693,13 +696,32 @@ impl Transcript {
     }
 
     fn notify(&mut self, notification: Notification, done: &mut Vec<Block>, width: u16) {
+        if matches!(
+            notification.kind,
+            NotificationKind::Swarm { woke: false, .. }
+        ) {
+            return;
+        }
         let job = notification.terminal_job();
         let Notification { text, kind } = notification;
-        self.flush_text(done);
+        let visible = match &kind {
+            NotificationKind::AgentEvent {
+                oneoff,
+                woke,
+                state,
+                ..
+            } => *oneoff || (*woke && *state != AgentOutcome::Completed),
+            NotificationKind::Swarm { sender: None, .. } => false,
+            _ => true,
+        };
+        if visible {
+            self.flush_text(done);
+        }
         let body = text.split_once('\n').map_or("", |(_, body)| body);
         let body = body
             .strip_suffix("\n</job>")
             .or_else(|| body.strip_suffix("\n</match>"))
+            .or_else(|| body.strip_suffix("\n</agent>"))
             .unwrap_or(body);
         let (title, code, output) = match &kind {
             NotificationKind::JobFinished {
@@ -728,26 +750,51 @@ impl Transcript {
                 "caller owns cleanup; subsequent output discarded",
             ),
             NotificationKind::Recovery => ("Python state reset".into(), "".into(), text.as_ref()),
+            NotificationKind::Swarm { sender, .. } => (
+                sender.as_ref().map_or_else(
+                    || "All assignments finished".to_owned(),
+                    |name| format!("{name} addressed main"),
+                ),
+                "".into(),
+                text.as_ref(),
+            ),
             NotificationKind::JobLost { id } => (
                 format!("resume: job {id} · effects unknown"),
                 "".into(),
                 "job may still be running",
             ),
+            NotificationKind::AgentEvent {
+                name,
+                task_id,
+                state,
+                ..
+            } => (
+                format!("agent {name}  task {task_id}  {}", state.label()),
+                "".into(),
+                body,
+            ),
         };
         let sequence = self.next_detail.take_next();
-        if let NotificationKind::JobFinished {
-            id,
-            outcome,
-            command,
-            ..
-        } = &kind
-        {
+        let completed = match &kind {
+            NotificationKind::JobFinished { id, outcome, .. } => Some((
+                format!("job[{id}]"),
+                Outcome::Command(*outcome),
+                Clean::new(&code),
+            )),
+            NotificationKind::AgentEvent { name, state, .. } if visible => Some((
+                format!("agent {name}"),
+                Outcome::Agent(*state),
+                Clean::default(),
+            )),
+            _ => None,
+        };
+        if let Some((label, outcome, subject)) = completed {
             let nested = self.spacing.under_reasoning;
             let job = JobRow {
                 detail: sequence,
-                id: *id,
-                outcome: *outcome,
-                command: Clean::new(&clean_job_command(command)),
+                label: Clean::new(&label),
+                outcome,
+                subject,
                 nested,
             };
             let row = job_row(
@@ -759,7 +806,12 @@ impl Transcript {
         }
         if matches!(
             kind,
-            NotificationKind::JobMatched { .. } | NotificationKind::JobCommandExited { .. }
+            NotificationKind::JobMatched { .. }
+                | NotificationKind::JobCommandExited { .. }
+                | NotificationKind::Swarm {
+                    sender: Some(_),
+                    ..
+                }
         ) {
             self.emit(
                 Kind::Notice,
@@ -1076,14 +1128,20 @@ fn user(text: &str, steer: bool, pastes: &super::paste::Previews) -> RenderText 
 fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {
     let t = theme();
     let (mark, style, status): (_, _, String) = match job.outcome {
-        JobOutcome::Exit(0) => ("✓", t.style(Ink::Success), String::new()),
-        JobOutcome::Exit(code) => ("✗", t.style(Ink::Error), format!("exit {code}")),
-        JobOutcome::Signal(signal) => ("✗", t.style(Ink::Error), format!("signal {signal}")),
-        JobOutcome::Killed => ("■", muted(Style::new()), "stopped · effects unknown".into()),
-        JobOutcome::Unknown => ("?", muted(Style::new()), "status unknown".into()),
+        Outcome::Command(JobOutcome::Exit(0)) | Outcome::Agent(AgentOutcome::Completed) => {
+            ("✓", t.style(Ink::Success), String::new())
+        }
+        Outcome::Command(JobOutcome::Killed) | Outcome::Agent(AgentOutcome::Stopped) => {
+            ("■", muted(Style::new()), "stopped · effects unknown".into())
+        }
+        Outcome::Command(JobOutcome::Unknown) => {
+            ("?", muted(Style::new()), "status unknown".into())
+        }
+        Outcome::Command(error) => ("✗", t.style(Ink::Error), error.label()),
+        Outcome::Agent(error) => ("✗", t.style(Ink::Error), error.label().into()),
     };
     let lead_w = if nested { 4 } else { 0 };
-    let name = format!("job[{}]", job.id);
+    let name = clip_end(&job.label, usize::from(width).saturating_sub(lead_w + 2));
     let room = usize::from(width).saturating_sub(lead_w + 3 + text::width(&name));
     let status = if status.is_empty() {
         status
@@ -1096,15 +1154,18 @@ fn job_row(job: &JobRow, width: u16, nested: bool) -> RenderRow {
         text::width(&status) + 2
     };
     let room = room.saturating_sub(reserved);
-    let subject = if room > 3 && !job.command.is_empty() {
+    let subject = if room > 3 && !job.subject.is_empty() {
         format!(
             " · {}",
-            clip_end(&job.command.replace('\n', " ⏎ "), room - 3)
+            clip_end(&job.subject.replace('\n', " ⏎ "), room - 3)
         )
     } else {
         String::new()
     };
-    let quiet = muted(Style::new().italic());
+    let quiet = match job.outcome {
+        Outcome::Agent(_) => t.style(Ink::Secondary),
+        Outcome::Command(_) => muted(Style::new().italic()),
+    };
     let mut spans = Vec::with_capacity(6);
     if nested {
         spans.push(Span::styled("  ↳ ", t.style(Ink::Decoration)));

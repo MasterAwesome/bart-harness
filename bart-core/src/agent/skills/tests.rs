@@ -9,6 +9,10 @@ fn explicit_prefix_loads_bounded_text_without_interpreting_metadata() {
     let file = folder.join("SKILL.md");
     let body = "---\nname: fixture-skill\nmodel: not-a-runtime-override\n---\nReview the requested change.\n";
     std::fs::write(&file, body).unwrap();
+    let reserved = dir.path().join("swarm");
+    std::fs::create_dir(&reserved).unwrap();
+    std::fs::write(reserved.join("SKILL.md"), body).unwrap();
+    assert!(load(dir.path(), "swarm").unwrap().is_none());
     let skill = load(dir.path(), "fixture-skill").unwrap().unwrap();
     assert!(skill.text.ends_with(body));
     let message = crate::history::Message::Skill(skill.clone());

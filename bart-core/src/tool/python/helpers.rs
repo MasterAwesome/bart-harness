@@ -136,10 +136,10 @@ pub(super) async fn prepare(
             }
         }
         Helper::JobWait { id, timeout } => {
-            if !review.context.turn_mode().one_turn() {
+            if !review.context.turn_mode().autonomous() {
                 channel
                     .reply(&HostMessage::Error(
-                        "job wait is only available in one-turn sessions",
+                        "job wait is only available in autonomous sessions",
                     ))
                     .await?;
                 return Ok(None);
@@ -483,7 +483,60 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             }
             Ok(Helped::Mcp(outcome, label))
         }
+        Helper::Swarm(value) => {
+            let request: crate::agent::supervisor::swarm::Request =
+                serde_json::from_value(value)
+                    .map_err(|error| format!("invalid swarm request: {error}"))?;
+            crate::agent::supervisor::swarm::call(context, request)
+                .await
+                .map(Helped::Value)
+        }
+        Helper::SubagentCreate {
+            name,
+            role,
+            route,
+            oneoff,
+        } => {
+            let info = agents(context)?.create(name, role, route, oneoff).await?;
+            Ok(Helped::Value(json!(info)))
+        }
+        Helper::SubagentModels { query } => {
+            Ok(Helped::Value(json!(agents(context)?.models(&query).await?)))
+        }
+        Helper::SubagentList { after, limit } => Ok(Helped::Value(json!(
+            agents(context)?.page(after.as_deref(), limit)
+        ))),
+        Helper::SubagentGet { name } => Ok(Helped::Value(json!(agents(context)?.get(&name)))),
+        Helper::SubagentAsk {
+            name,
+            generation,
+            prompt,
+        } => {
+            let task = agents(context)?.ask(&name, &generation, prompt)?;
+            Ok(Helped::Value(json!(task)))
+        }
+        Helper::SubagentStop {
+            name,
+            generation,
+            task,
+        } => {
+            agents(context)?.stop(&name, &generation, task)?;
+            Ok(Helped::Value(Value::Null))
+        }
+        Helper::SubagentClose { name, generation } => {
+            agents(context)?.close(&name, &generation).await?;
+            Ok(Helped::Value(Value::Null))
+        }
     }
+}
+
+fn agents(
+    context: &Context,
+) -> Result<&std::sync::Arc<crate::agent::supervisor::AgentSupervisor>, String> {
+    context
+        .agents()
+        .filter(|_| context.can_delegate())
+        .ok_or_else(|| "subagents are disabled in this session".into())
 }
 
 async fn generate(

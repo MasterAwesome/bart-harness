@@ -140,7 +140,14 @@ pub fn skill_summaries() -> Vec<SkillSummary> {
     skills
 }
 
+pub(super) fn swarm_command(text: &str) -> bool {
+    text.split(char::is_whitespace).next() == Some("/swarm")
+}
+
 pub(super) fn resolve(text: &str, first_label: Option<&str>) -> Result<Option<Skill>, String> {
+    if swarm_command(text) {
+        return Ok(Some(Skill::swarm(super::prompt::SWARM.into())));
+    }
     let Some(command) = text.strip_prefix('/') else {
         return Ok(None);
     };
@@ -155,7 +162,8 @@ pub(super) fn resolve(text: &str, first_label: Option<&str>) -> Result<Option<Sk
 
 fn load(root: &Path, name: &str) -> Result<Option<Skill>, String> {
     let mut components = Path::new(name).components();
-    if !matches!(components.next(), Some(Component::Normal(_)))
+    if name == "swarm"
+        || !matches!(components.next(), Some(Component::Normal(_)))
         || components.next().is_some()
         || name.contains(['/', '\\'])
         || name.chars().any(char::is_control)

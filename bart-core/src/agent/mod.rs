@@ -8,6 +8,7 @@ mod request;
 mod routing;
 mod skills;
 pub use skills::{SkillSummary, skill_summaries};
+pub mod supervisor;
 mod tools;
 pub use input::{
     FULL as INPUT_FULL, Inbox, Input, InputId, InputSize, RejectedInput, Submission, Turn,
@@ -260,9 +261,10 @@ pub struct Session {
     cache_key: String,
     journal: Journal,
     publication: Option<Publication>,
+    delivery: Option<usize>,
     inbox: Inbox,
     wakes_paused: bool,
-    interactive: bool,
+    interactive_approvals: bool,
     reviewer: crate::approval::Reviewer,
 }
 
@@ -319,7 +321,7 @@ impl Session {
         client: Client,
         store: Store,
         settings: Settings,
-        preferences: Current,
+        preferences: impl Into<crate::preferences::State>,
         mut context: Context,
         cache_key: String,
         record: Option<Recorder>,
@@ -331,7 +333,13 @@ impl Session {
                 "bart: diagnostic logging unavailable: {error}"
             ));
         }
-        let mut routing = Routing::new(client, store, settings, preferences, context.cwd.clone());
+        let mut routing = Routing::new(
+            client,
+            store,
+            settings,
+            preferences.into(),
+            context.cwd.clone(),
+        );
         context.set_python(&routing.preferences().effective.python);
         context.preferences = routing.preferences.clone();
         routing.configure_tools(&context);
@@ -351,9 +359,10 @@ impl Session {
             cache_key,
             journal: Journal::new(record),
             publication: None,
+            delivery: None,
             inbox: Inbox::default(),
             wakes_paused: false,
-            interactive: false,
+            interactive_approvals: false,
             reviewer,
         }
     }
@@ -375,6 +384,7 @@ impl Session {
 
     async fn resume(&mut self, meta: Option<&Meta>, restored: journal::Restored) {
         self.journal.resume(meta, restored).await;
+        self.sync_history();
         self.compaction = CompactionGate::default();
         self.rebase_context();
         self.journal.settle_recording().await;
@@ -468,6 +478,9 @@ impl Session {
     }
 
     fn apply_switch(&mut self, settings: Settings, catalog: routing::Catalog) {
+        if let Some(agents) = self.context.agents() {
+            agents.select(&settings);
+        }
         self.routing.select(settings, catalog);
         self.routing.configure_tools(&self.context);
         self.sync_modalities();
@@ -495,7 +508,14 @@ impl Session {
             }
             Err(error) => format!("removed messages were not saved: {error}"),
         };
+        if let Some(agents) = self.context.agents() {
+            agents.reset().await?;
+        }
         let text = self.journal.rewind(at).await?;
+        self.sync_history();
+        if !self.context.swarm_active() {
+            self.context.jobs.dismiss_swarm();
+        }
         self.compaction = CompactionGate::default();
         self.rebase_context();
         on_event.event(Event::Accounting(self.accounting()));
@@ -513,7 +533,10 @@ impl Session {
     }
 
     pub fn interactive(&mut self) {
-        self.interactive = true;
+        self.interactive_approvals = true;
+        if let Some(agents) = self.context.agents() {
+            agents.forward_approvals();
+        }
     }
 
     pub fn preferences(&self) -> Current {
@@ -539,6 +562,21 @@ impl Session {
         if let Change::Python(crate::preferences::Python::Custom(path)) = change {
             self.context.validate_python(path).await?;
         }
+        let reset_agents = matches!(
+            change,
+            Change::Sandbox(_)
+                | Change::Network(_)
+                | Change::Python(_)
+                | Change::Generator(..)
+                | Change::Search(_)
+                | Change::Subagents(false)
+        );
+        let admission = self
+            .context
+            .agents()
+            .filter(|_| reset_agents)
+            .map(|agents| agents.ensure_idle())
+            .transpose()?;
         let before = self.routing.context_budget().ok();
         let result = self
             .routing
@@ -559,8 +597,18 @@ impl Session {
                 return Err(error);
             }
         };
+        if reset_agents && let Some(agents) = self.context.agents() {
+            if matches!(change, Change::Subagents(false)) {
+                agents.suspend_swarm_delegation();
+            }
+            if let Err(error) = agents.stop_drivers().await {
+                let message = format!("subagent cleanup: {error}");
+                warning =
+                    Some(warning.map_or_else(|| message.clone(), |w| format!("{w}; {message}")));
+            }
+        }
         if let Some((confinement, mcp)) = confinement {
-            self.apply_confinement(confinement, &mcp, &mut warning, &mut on_event)
+            self.apply_confinement(confinement, &mcp, admission, &mut warning, &mut on_event)
                 .await;
         }
         self.routing.configure_tools(&self.context);
@@ -576,6 +624,7 @@ impl Session {
         &mut self,
         confinement: Confinement,
         mcp: &crate::mcp::Config,
+        admission: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
         warning: &mut Option<String>,
         on_event: &mut impl Reporter,
     ) {
@@ -592,6 +641,7 @@ impl Session {
         };
         let mcp_only = self.context.confinement() == confinement && self.context.mcp_pending();
         let (cleanup, restart) = self.context.reconfine(confinement, mcp).await;
+        drop(admission);
         if !mcp_only {
             self.wakes_paused |= cleanup == tool::Cleanup::Unconfirmed;
             self.report_jobs(on_event).await;
@@ -694,13 +744,33 @@ impl Session {
             file.route = Some(route);
             messages.push(Message::Media(file));
         }
-        messages.extend(input.skills.iter().cloned().map(Message::Skill));
+        if self.context.turn_mode() != tool::TurnMode::Subagent
+            && skills::swarm_command(&input.text)
+        {
+            if input.text.trim_end() == "/swarm" {
+                return Err(Error::Context("usage: /swarm <prompt>".into()));
+            }
+            if !self.context.supports_delegation() {
+                return Err(Error::Context(
+                    "/swarm is only available in interactive sessions".into(),
+                ));
+            }
+            messages.push(Message::Swarm(prompt::SWARM.into()));
+        } else {
+            messages.extend(input.skills.iter().cloned().map(Message::Skill));
+        }
         let bytes = messages
             .iter()
             .map(crate::history::message_len)
             .fold(self.journal.bytes(), usize::saturating_add);
         Self::check_history_size(bytes)?;
         Ok(messages)
+    }
+
+    fn sync_history(&self) {
+        if let Some(agents) = self.context.agents() {
+            agents.sync_history(self.journal.history());
+        }
     }
 
     async fn add_input(
@@ -734,10 +804,8 @@ impl Session {
         } else {
             Event::InputAccepted(&input)
         });
-        for message in appended {
-            if let Message::Skill(skill) = message {
-                on_event.event(Event::SkillAttached(skill));
-            }
+        for skill in &input.skills {
+            on_event.event(Event::SkillAttached(skill));
         }
         drop(input);
         self.wakes_paused = false;
@@ -851,10 +919,10 @@ impl Session {
 
     fn check_history_size(bytes: usize) -> Result<(), Error> {
         if bytes > journal::MAX_HISTORY_BYTES {
-            Err(Error::Context(
-                "conversation exceeds the 128 MiB safety limit; rewind or start a new session"
-                    .into(),
-            ))
+            Err(Error::Context(format!(
+                "conversation exceeds the {} MiB safety limit; rewind or start a new session",
+                journal::MAX_HISTORY_BYTES / (1024 * 1024)
+            )))
         } else {
             Ok(())
         }
@@ -871,6 +939,10 @@ impl Session {
 
     async fn settle_recording_with(&mut self, on_event: &mut impl Reporter) {
         self.journal.settle_recording().await;
+        if let Some(start) = self.delivery {
+            self.delivered(start).await;
+            self.delivery = None;
+        }
         if let Some(reason) = self.journal.take_recording_notice() {
             on_event.event(Event::RecordingStopped(reason));
         }
@@ -882,7 +954,33 @@ impl Session {
         }
     }
 
+    async fn delivered(&self, start: usize) {
+        if let Some(agents) = self.context.agents() {
+            agents
+                .delivered(
+                    &self.journal.history()[start..],
+                    self.journal.recording_warning().is_none(),
+                )
+                .await;
+        }
+    }
+
     pub async fn finish(&mut self) -> Finish {
+        let children = match self.context.agents() {
+            Some(agents) => agents.shutdown().await.err(),
+            None => None,
+        };
+        let mut finish = self.finish_runtime().await;
+        if let Some(error) = children {
+            finish.cleanup_error = Some(match finish.cleanup_error {
+                Some(other) => format!("{other}; subagent cleanup: {error}"),
+                None => format!("subagent cleanup: {error}"),
+            });
+        }
+        finish
+    }
+
+    async fn finish_runtime(&mut self) -> Finish {
         self.context.stop();
         self.routing.transport.close().await;
         let mut cleanup_errors = Vec::new();
@@ -892,6 +990,14 @@ impl Session {
         if self.context.jobs.settled().await == tool::Cleanup::Unconfirmed {
             cleanup_errors.push(tool::Cleanup::Unconfirmed.notice().to_owned());
         }
+        if self.delivery.is_some() || self.context.jobs.agent_wake() {
+            let start = *self.delivery.get_or_insert(self.journal.history().len());
+            self.journal
+                .flush_exit(|| self.context.jobs.take_notifications())
+                .await;
+            self.delivered(start).await;
+            self.delivery = None;
+        }
         self.journal
             .finish(|| self.context.jobs.take_notifications())
             .await;
@@ -899,6 +1005,15 @@ impl Session {
         Finish {
             recording_notice: self.journal.take_recording_notice().map(str::to_owned),
             cleanup_error: (!cleanup_errors.is_empty()).then(|| cleanup_errors.join("; ")),
+        }
+    }
+
+    #[must_use]
+    pub fn wake_cause(&self) -> &'static str {
+        if self.context.jobs.agent_wake() {
+            "agent"
+        } else {
+            "job"
         }
     }
 
@@ -915,7 +1030,19 @@ impl Session {
             return Ok(());
         }
         self.recover(&mut on_event).await;
-        self.report_jobs(&mut on_event).await;
+        let mut notes = self.context.jobs.take_notifications();
+        if notes.is_empty() {
+            return Ok(());
+        }
+        for note in &mut notes {
+            if let NotificationKind::AgentEvent { woke, .. }
+            | NotificationKind::Swarm { woke, .. } = &mut note.kind
+            {
+                *woke = true;
+            }
+        }
+        self.stage_publication(notes.into_iter().map(Message::Notification).collect(), None);
+        self.settle_recording_with(&mut on_event).await;
         self.respond(&mut on_event).await
     }
 
@@ -1064,11 +1191,31 @@ impl Session {
     }
 
     fn stage_append(&mut self, messages: Vec<Message>) -> &[Message] {
+        let start = self.journal.history().len();
         let appended = self.journal.stage_append(messages);
         compact::appended(&mut self.context_tokens, appended);
         for message in appended {
-            if let Message::ToolResult(result) = message {
-                self.context.jobs.dismiss_finished(&result.waited_jobs);
+            match message {
+                Message::ToolResult(result) => {
+                    self.context.jobs.dismiss_finished(&result.waited_jobs);
+                }
+                Message::Notification(Notification {
+                    kind: NotificationKind::AgentEvent { .. },
+                    ..
+                }) => {
+                    self.delivery.get_or_insert(start);
+                }
+                Message::Swarm(_) => {
+                    if let Some(agents) = self.context.agents() {
+                        agents.activate_swarm();
+                    }
+                }
+                Message::User(text) => {
+                    if let Some(agents) = self.context.agents() {
+                        agents.user_input(text);
+                    }
+                }
+                _ => (),
             }
         }
         appended

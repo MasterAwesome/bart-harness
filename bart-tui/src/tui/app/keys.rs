@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::agents::AgentAction;
 use crate::tui::{transcript::AnswerLookupError, viewer::Action as ViewerAction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,9 +17,11 @@ pub(super) enum Slash {
     Mcps,
     Compact,
     Rewind,
+    Agents,
+    Swarm,
     Quit,
 }
-pub(super) const COMMANDS: [(Slash, &str, &str); 14] = [
+pub(super) const COMMANDS: [(Slash, &str, &str); 16] = [
     (Slash::Attach, "attach", "attach a file (/attach PATH)"),
     (Slash::New, "new", "start a new session"),
     (Slash::Fork, "fork", "branch this session into a new one"),
@@ -47,6 +50,16 @@ pub(super) const COMMANDS: [(Slash, &str, &str); 14] = [
         Slash::Rewind,
         "rewind",
         "remove a message you sent, and what followed it",
+    ),
+    (
+        Slash::Agents,
+        "agents",
+        "show agents, swarm boards and transcripts",
+    ),
+    (
+        Slash::Swarm,
+        "swarm",
+        "coordinate agents on a shared board (/swarm PROMPT)",
     ),
     (Slash::Quit, "quit", "leave bart"),
 ];
@@ -126,6 +139,10 @@ impl App {
                 if self.global_key(key) {
                     return;
                 }
+                if self.surface.is_none() && self.agents.is_some() {
+                    self.agent_key(key);
+                    return;
+                }
                 if self.surface.is_none() {
                     if key.code == KeyCode::End && key.modifiers.contains(Modifiers::CONTROL) {
                         self.scrollback.follow();
@@ -148,7 +165,11 @@ impl App {
                     return;
                 }
                 if let Some(Surface::Viewer { viewer, live, .. }) = &mut self.surface {
-                    match viewer.key(key, self.transcript.details(), live, &mut self.status) {
+                    let transcript = self
+                        .agents
+                        .as_ref()
+                        .map_or(&self.transcript, |pane| &pane.view.transcript);
+                    match viewer.key(key, transcript.details(), live, &mut self.status) {
                         Some(ViewerAction::Close) => {
                             self.close_details();
                         }
@@ -184,6 +205,12 @@ impl App {
                     if let Err(reason) = viewer.paste(&text) {
                         self.set_status(StatusKind::Info, reason);
                     }
+                } else if self.surface.is_none()
+                    && let Some(pane) = &mut self.agents
+                {
+                    if let Err(reason) = pane.paste(&text) {
+                        self.set_status(StatusKind::Info, reason);
+                    }
                 } else if self.surface.is_none() && self.scrollback.search().in_mode() {
                     if self.scrollback.search().prompting() {
                         match self.scrollback.search_paste(&text) {
@@ -204,6 +231,44 @@ impl App {
             }
             Event::FocusIn => self.refresh_screen(),
             _ => {}
+        }
+    }
+
+    fn agent_key(&mut self, key: KeyEvent) {
+        let Some(pane) = &mut self.agents else { return };
+        let action = pane.key(key);
+        self.agent_action(action);
+    }
+
+    fn agent_action(&mut self, action: AgentAction) {
+        let Some(pane) = &mut self.agents else {
+            return;
+        };
+        let agents = self.session.as_ref().and_then(SessionView::agents);
+        match action {
+            AgentAction::Sync(step) => self.sync_agents(step),
+            AgentAction::Close => {
+                self.agents = None;
+                self.cancel_task(Kind::Inspect);
+            }
+            AgentAction::Jump(name) => {
+                if let Some(info) = agents
+                    .and_then(|a| a.get(&name))
+                    .filter(|i| i.member && pane.on_board())
+                {
+                    pane.jump_to(info);
+                    self.sync_agents(0);
+                }
+            }
+            AgentAction::Stop => {
+                if let Some(agents) = agents
+                    && let Err(reason) = pane.stop(agents)
+                {
+                    self.sync_agents(0);
+                    self.set_status(StatusKind::Info, format!("Stop rejected: {reason}"));
+                }
+            }
+            AgentAction::None => (),
         }
     }
 
@@ -235,7 +300,9 @@ impl App {
                 } else if self.turn.is_some() {
                     self.interrupt(false);
                 } else if self.surface.is_none() {
-                    if self.scrollback.search().in_mode() {
+                    if let Some(pane) = &mut self.agents {
+                        pane.clear_search();
+                    } else if self.scrollback.search().in_mode() {
                         self.scrollback.clear_search();
                     } else {
                         self.cancel_task(Kind::Image);
@@ -245,6 +312,21 @@ impl App {
                     }
                 }
                 self.set_status(StatusKind::Info, "press ctrl+c again to quit");
+            }
+            KeyCode::Char('s')
+                if key.modifiers == Modifiers::CONTROL
+                    && self.surface.is_none()
+                    && self.session.is_some()
+                    && self.agents.as_ref().map_or_else(
+                        || !self.scrollback.search().in_mode(),
+                        |pane| !pane.in_search(),
+                    ) =>
+            {
+                if self.agents.is_some() {
+                    self.agent_action(AgentAction::Close);
+                } else {
+                    self.command(Slash::Agents, None);
+                }
             }
             KeyCode::Char('o') => {
                 if matches!(self.surface, Some(Surface::Viewer { .. })) {
@@ -299,7 +381,14 @@ impl App {
                     self.surface = None;
                 }
                 ConfirmOutcome::Configure => {
-                    self.interrupt(false);
+                    if answer.delegated {
+                        self.effects.push(Effect::Approve {
+                            answer: answer.answer.clone(),
+                            allow: false,
+                        });
+                    } else {
+                        self.interrupt(false);
+                    }
                     self.load_context();
                     self.set_picker(Some(Picker::interpreter(
                         self.info.preferences.effective.clone(),
@@ -418,6 +507,7 @@ impl App {
             && !alt
             && !key.modifiers.contains(Modifiers::SHIFT)
             && let Some((command, argument)) = parse_slash(self.drafts.composer.text())
+            && !(command == Slash::Swarm && argument.is_some())
         {
             self.cancel_task(Kind::Image);
             self.drafts.clear_command();
@@ -574,19 +664,42 @@ impl App {
             Event::Mouse(mouse) if self.surface.is_none() => {
                 use termina::event::{MouseButton, MouseEventKind};
                 let painted = self.geometry.resized_at.is_none() && self.conversation_painted();
+                if painted
+                    && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && let Some(pane) = &mut self.agents
+                    && pane.sidebar_click(mouse.column, mouse.row)
+                {
+                    self.sync_agents(0);
+                    return;
+                }
+                if let Some(pane) = &mut self.agents
+                    && pane.on_board()
+                {
+                    if painted {
+                        let action = pane.board_mouse(mouse);
+                        self.agent_action(action);
+                    }
+                    return;
+                }
+                let main = self.agents.is_none();
+                let (scrollback, transcript) = match &mut self.agents {
+                    Some(pane) => (&mut pane.scrollback, &mut pane.view.transcript),
+                    None => (&mut self.scrollback, &mut self.transcript),
+                };
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         self.drafts.composer.clear_selection();
-                        self.scrollback.clear_selection();
-                        if painted && self.drafts.composer.contains(mouse.column, mouse.row) {
-                            self.scrollback.clear_search();
+                        scrollback.clear_selection();
+                        if main && painted && self.drafts.composer.contains(mouse.column, mouse.row)
+                        {
+                            scrollback.clear_search();
                             self.drafts.composer.select(mouse.column, mouse.row, false);
                             return;
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left)
                     | MouseEventKind::Up(MouseButton::Left)
-                        if self.drafts.composer.selecting() =>
+                        if main && self.drafts.composer.selecting() =>
                     {
                         if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
                             self.drafts.composer.select(mouse.column, mouse.row, true);
@@ -603,29 +716,26 @@ impl App {
                 let hit = area.contains((mouse.column, mouse.row).into()) && painted;
                 let clickable = mouse.modifiers.is_empty() && painted;
                 match mouse.kind {
-                    MouseEventKind::ScrollUp => self.scrollback.scroll_line(false),
-                    MouseEventKind::ScrollDown => self.scrollback.scroll_line(true),
+                    MouseEventKind::ScrollUp => scrollback.scroll_line(false),
+                    MouseEventKind::ScrollDown => scrollback.scroll_line(true),
                     MouseEventKind::Moved => {
-                        self.scrollback.hover((hit && clickable).then_some(row));
+                        scrollback.hover((hit && clickable).then_some(row));
                     }
                     MouseEventKind::Down(MouseButton::Left) if hit => {
-                        self.scrollback.press(row, column, clickable);
+                        scrollback.press(row, column, clickable);
                     }
                     MouseEventKind::Drag(MouseButton::Left) if painted => {
                         if mouse.row < area.y || mouse.row >= area.bottom() {
-                            self.scrollback.select_beyond(mouse.row < area.y, column);
+                            scrollback.select_beyond(mouse.row < area.y, column);
                         } else {
-                            self.scrollback.select(row, column, true);
+                            scrollback.select(row, column, true);
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(detail) =
-                            self.scrollback.release((hit && clickable).then_some(row))
+                        if let Some(detail) = scrollback.release((hit && clickable).then_some(row))
                         {
                             self.open_detail(detail);
-                        } else if let Some(text) =
-                            self.scrollback.selected_text(&mut self.transcript)
-                        {
+                        } else if let Some(text) = scrollback.selected_text(transcript) {
                             let chars = format!("{} chars", text.chars().count());
                             self.copy_text(text, chars);
                         }
@@ -661,6 +771,7 @@ impl App {
                 Some(path) => self.start_task(Task::Attach(path.trim().into())),
                 None => self.insert("/attach "),
             },
+            Slash::Swarm => self.insert("/swarm "),
             Slash::Quit => self.effects.push(Effect::Quit),
             Slash::Mcps => {
                 if let Some(session) = &self.session {
@@ -668,8 +779,13 @@ impl App {
                 }
             }
             Slash::Copy => self.copy_answer(argument.as_deref()),
+            Slash::Agents => {
+                self.agents = Some(Box::default());
+                self.sync_agents(0);
+            }
             Slash::Settings => {
                 if let Some(Surface::Approval(approval)) = &self.surface
+                    && !approval.delegated
                     && let Some(turn) = &mut self.turn
                 {
                     turn.waiting = Some(approval.answer.clone());
@@ -720,7 +836,7 @@ impl App {
                 }
                 self.open(
                     self.info.settings.clone(),
-                    OpenFrom::Fork(session.id.clone()),
+                    OpenFrom::Fork(session.id.clone(), session.context.clone()),
                 );
             }
             Slash::Resume | Slash::Delete => {

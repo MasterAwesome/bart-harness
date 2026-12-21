@@ -166,6 +166,7 @@ pub enum Message {
     UserSource(UserSource),
     Checkpoint(Arc<Checkpoint>),
     Instruction(Arc<str>),
+    Swarm(Arc<str>),
     Skill(Skill),
     Assistant(Assistant),
     ToolResult(Arc<ToolResult>),
@@ -251,6 +252,7 @@ impl Message {
         use std::borrow::Cow;
         match self {
             Self::User(text) | Self::Instruction(text) => Cow::Borrowed(text),
+            Self::Swarm(text) => Cow::Owned(Skill::swarm(text.clone()).render()),
             Self::Notification(note) if note.kind == NotificationKind::Recovery => {
                 Cow::Owned(crate::xml::line("session", &note.text))
             }
@@ -271,6 +273,15 @@ pub struct Skill {
 }
 
 impl Skill {
+    #[must_use]
+    pub fn swarm(text: Arc<str>) -> Self {
+        Self {
+            name: "swarm".into(),
+            path: std::path::PathBuf::new(),
+            text,
+        }
+    }
+
     pub(crate) fn root() -> Option<std::path::PathBuf> {
         std::env::home_dir().map(|home| home.join(".agents/skills"))
     }
@@ -279,7 +290,9 @@ impl Skill {
         use std::fmt::Write as _;
         let mut text = format!(r#"<skill name="{}""#, crate::xml::attr(&self.name));
         let dir = self.path.parent().unwrap_or(&self.path);
-        if Self::root().is_none_or(|root| root.join(&self.name) != dir) {
+        if !self.path.as_os_str().is_empty()
+            && Self::root().is_none_or(|root| root.join(&self.name) != dir)
+        {
             let _ = write!(
                 text,
                 r#" base="{}""#,
@@ -297,6 +310,9 @@ impl Skill {
     }
 
     pub fn label(&self) -> String {
+        if self.path.as_os_str().is_empty() {
+            return format!("Skill: {} · built-in", self.name);
+        }
         let path = std::env::home_dir()
             .and_then(|home| {
                 self.path
@@ -321,7 +337,7 @@ pub struct Notification {
     pub kind: NotificationKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotificationKind {
     Recovery,
@@ -345,6 +361,44 @@ pub enum NotificationKind {
         outcome: JobOutcome,
         command: String,
     },
+    Swarm {
+        sender: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        woke: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+    },
+    AgentEvent {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        woke: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        oneoff: bool,
+        generation: String,
+        name: String,
+        task_id: u64,
+        state: AgentOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOutcome {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl AgentOutcome {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +426,9 @@ impl Notification {
         match self.kind {
             NotificationKind::Recovery
             | NotificationKind::JobMatched { .. }
-            | NotificationKind::JobCommandExited { .. } => None,
+            | NotificationKind::JobCommandExited { .. }
+            | NotificationKind::Swarm { .. }
+            | NotificationKind::AgentEvent { .. } => None,
             NotificationKind::JobLost { id }
             | NotificationKind::JobFinished { id, .. }
             | NotificationKind::JobDetached { id } => Some(id),
@@ -645,6 +701,24 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
     #[serde(flatten, with = "cost::fields")]
     pub cost: Option<Cost>,
+}
+
+impl Usage {
+    pub(crate) fn accumulate(&mut self, next: Self) {
+        fn add(total: &mut Option<u64>, value: Option<u64>) {
+            if let Some(n) = value {
+                *total = Some(total.unwrap_or_default().saturating_add(n));
+            }
+        }
+        self.input_tokens = self.input_tokens.saturating_add(next.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(next.output_tokens);
+        add(&mut self.cache_read_tokens, next.cache_read_tokens);
+        add(&mut self.cache_write_tokens, next.cache_write_tokens);
+        add(&mut self.reasoning_tokens, next.reasoning_tokens);
+        if let Some(cost) = next.cost {
+            self.cost = Some(self.cost.map_or(cost, |sum| sum + cost));
+        }
+    }
 }
 
 pub fn message_len(message: &Message) -> usize {
