@@ -121,9 +121,6 @@ impl<'a> Entries<'a> {
         if self.line.last() != Some(&b'\n') {
             return Ok(false);
         }
-        if self.index == 0 {
-            check_header(&self.line)?;
-        }
         self.index += 1;
         Ok(true)
     }
@@ -134,6 +131,7 @@ impl<'a> Entries<'a> {
             event: &'a str,
             data: String,
         }
+        self.read_timed()?;
         let mut last = None;
         while self.read_line()? {
             if let Ok(Name {
@@ -148,37 +146,56 @@ impl<'a> Entries<'a> {
     }
 
     pub(super) fn read_timed(&mut self) -> io::Result<Option<Timed<Entry>>> {
-        let index = self.index;
         if !self.read_line()? {
             return Ok(None);
         }
-        let entry: Timed<Entry> =
-            serde_json::from_slice(&self.line).map_err(|error| corrupt(index, &error))?;
-        if index > 0 && matches!(entry.entry, Entry::Session(_)) {
-            return Err(io::Error::other(format!(
-                "the record has a second session header at line {}",
-                self.index
-            )));
-        }
+        let entry = self.decode()?;
         self.complete = self.consumed;
         Ok(Some(entry))
     }
+
+    fn decode(&self) -> io::Result<Timed<Entry>> {
+        let entry = serde_json::from_slice::<Timed<Entry>>(&self.line).map_err(|error| {
+            let error = io::Error::other(format!(
+                "the record is malformed at line {}: {error}",
+                self.index
+            ));
+            if self.index == 1 {
+                header_error(&self.line, error)
+            } else {
+                error
+            }
+        })?;
+        match (&entry.entry, self.index) {
+            (Entry::Session(header), 1) if header.version == VERSION => Ok(entry),
+            (Entry::Session(header), 1) => Err(io::Error::other(format!(
+                "the record uses session format {}; this Bart reads format {VERSION}",
+                header.version
+            ))),
+            (Entry::Session(_), line) => Err(io::Error::other(format!(
+                "the record has a second session header at line {line}"
+            ))),
+            (_, 1) => Err(io::Error::other(
+                "the record does not start with a versioned session header",
+            )),
+            _ => Ok(entry),
+        }
+    }
 }
 
-fn check_header(line: &[u8]) -> io::Result<()> {
-    let value: serde_json::Value =
-        serde_json::from_slice(line).map_err(|error| corrupt(0, &error))?;
+fn header_error(line: &[u8], parse_error: io::Error) -> io::Error {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return parse_error;
+    };
     let version = (value.get("event").and_then(serde_json::Value::as_str) == Some("session"))
         .then(|| value.pointer("/data/version"))
         .flatten();
     match version.and_then(serde_json::Value::as_u64) {
-        Some(VERSION) => Ok(()),
-        Some(other) => Err(io::Error::other(format!(
+        Some(VERSION) => parse_error,
+        Some(other) => io::Error::other(format!(
             "the record uses session format {other}; this Bart reads format {VERSION}"
-        ))),
-        None => Err(io::Error::other(
-            "the record does not start with a versioned session header",
         )),
+        None => io::Error::other("the record does not start with a versioned session header"),
     }
 }
 
@@ -205,11 +222,4 @@ pub(super) struct Timed<T> {
     pub(super) time_ms: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) serial_tools: bool,
-}
-
-pub(super) fn corrupt(index: usize, error: &serde_json::Error) -> io::Error {
-    io::Error::other(format!(
-        "the record is malformed at line {}: {error}",
-        index + 1
-    ))
 }

@@ -438,7 +438,7 @@ impl Menu {
         }
         if self.visible.is_empty()
             && room > 0
-            && (!self.filter.is_empty() || self.feedback.is_empty())
+            && (self.feedback.is_empty() || (!self.filter.is_empty() && !self.sections.is_empty()))
         {
             lines.push(Line::from(Span::styled(
                 if self.filter.is_empty() {

@@ -65,14 +65,9 @@ fn assert_usage_styles(row: &[Cell], expected: &str, context: Option<(&str, Colo
                 assert_eq!(cell.fg, color, "{part}");
                 assert_eq!(cell.modifier.contains(Modifier::BOLD), bold, "{part}");
             }
-        } else if index == 0 {
-            let color = if part.starts_with("sandbox on") {
-                t.color(Ink::Success)
-            } else {
-                t.color(Ink::Primary)
-            };
+        } else if part.starts_with("sandbox on") {
             for cell in &row[offset..end] {
-                assert_eq!(cell.fg, color, "{part}");
+                assert_eq!(cell.fg, t.color(Ink::Success), "{part}");
                 assert!(cell.modifier.contains(Modifier::BOLD), "{part}");
             }
         }
@@ -197,26 +192,25 @@ async fn status_paints_live_compaction_pressure_and_drops_low_priority_items_fir
             }),
             120,
         );
-        let wide_expected =
-            format!("sandbox off · {wide_label} · $0.08 · 85% cached · 1.2k out · 5h 12% used");
+        let wide_expected = format!("{wide_label} · $0.08 · 85% cached · 1.2k out · 5h 12% used");
         let row = paint_status(&mut app, 120, "● ready", &wide_expected);
         assert_usage_styles(&row, &wide_expected, Some((wide_label, color, bold)));
 
-        let narrow_expected = format!("sandbox off · {narrow_label} · $0.08");
+        let narrow_expected = format!("{narrow_label} · $0.08");
         let row = paint_status(&mut app, 80, "● ready", &narrow_expected);
         assert_usage_styles(&row, &narrow_expected, Some((narrow_label, color, bold)));
     }
     for (width, expected, context) in [
         (
             100,
-            "sandbox off · 152k/200k · $0.08 · 85% cached · 1.2k out · 5h 12% used",
+            "152k/200k · $0.08 · 85% cached · 1.2k out · 5h 12% used",
             "152k/200k",
         ),
-        (99, "sandbox off · ctx 76% · $0.08", "ctx 76%"),
-        (38, "sandbox off · ctx 76% · $0.08", "ctx 76%"),
-        (30, "sandbox off · ctx 76%", "ctx 76%"),
-        (19, "sandbox off", "ctx 76%"),
-        (18, "", "ctx 76%"),
+        (99, "ctx 76% · $0.08", "ctx 76%"),
+        (23, "ctx 76% · $0.08", "ctx 76%"),
+        (22, "ctx 76%", "ctx 76%"),
+        (15, "ctx 76%", "ctx 76%"),
+        (14, "", "ctx 76%"),
     ] {
         let row = paint_status(&mut app, width, "● ready", expected);
         assert_usage_styles(
@@ -233,14 +227,14 @@ async fn status_handles_unknown_budget_and_cost_without_output_tokens() {
     let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
     let (mut app, _) = attached_fixture(dir.path(), provider).await;
     for (tokens, cost, estimate, expected) in [
-        (540, Some(0.004), true, "sandbox off · ~540 · ~$0.004"),
-        (1_500, Some(0.0001), false, "sandbox off · ~1.5k · <$0.001"),
-        (2_000, Some(-1.0), false, "sandbox off · ~2k"),
-        (999_500, Some(f64::NAN), false, "sandbox off · ~1M"),
-        (1_200_000, Some(f64::INFINITY), false, "sandbox off · ~1.2M"),
-        (u64::MAX, None, false, "sandbox off · ~18446744073709.6M"),
-        (0, Some(-0.0), false, "sandbox off · $0.00"),
-        (0, None, false, "sandbox off"),
+        (540, Some(0.004), true, "~540 · ~$0.004"),
+        (1_500, Some(0.0001), false, "~1.5k · <$0.001"),
+        (2_000, Some(-1.0), false, "~2k"),
+        (999_500, Some(f64::NAN), false, "~1M"),
+        (1_200_000, Some(f64::INFINITY), false, "~1.2M"),
+        (u64::MAX, None, false, "~18446744073709.6M"),
+        (0, Some(-0.0), false, "$0.00"),
+        (0, None, false, ""),
     ] {
         app.agent_event(
             UiEvent::Accounting(Accounting {

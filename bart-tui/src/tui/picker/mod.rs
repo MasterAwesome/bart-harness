@@ -9,7 +9,6 @@ use crate::{
     mcp::Registry,
     preferences::{Change, Preferences},
     provider::{Model, Provider},
-    record::Summary,
 };
 
 mod mcp;
@@ -21,6 +20,7 @@ mod settings;
 use mcp::McpPicker;
 use models::ModelPicker;
 use rewind::RewindPicker;
+pub(super) use sessions::Scope;
 use sessions::SessionPicker;
 use settings::SettingsPicker;
 
@@ -94,6 +94,7 @@ pub(super) enum Choice {
     NeedsLogin(String),
     SignIn,
     CopyLoginLink(String),
+    SessionScope,
     Resume(String, std::path::PathBuf),
     Delete(String),
     Toggle(String),
@@ -153,12 +154,8 @@ impl Picker {
         Self::Settings(Box::new(picker))
     }
 
-    pub(super) fn sessions(
-        purpose: Purpose,
-        sessions: Vec<Summary>,
-        current: Option<String>,
-    ) -> Self {
-        Self::Sessions(SessionPicker::new(purpose, sessions, current))
+    pub(super) fn sessions(purpose: Purpose, current: Option<String>) -> Self {
+        Self::Sessions(SessionPicker::new(purpose, current))
     }
 
     pub(super) fn messages(messages: Vec<(usize, Arc<str>)>) -> Self {

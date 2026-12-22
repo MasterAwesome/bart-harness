@@ -2,7 +2,7 @@ use super::{
     app::{CatalogUse, Delivery, Preparation, PreparedInput},
     clipboard,
     composer::Draft,
-    picker::{self, Purpose},
+    picker::{self, Scope},
 };
 use crate::{
     agent::{Input, Session, SessionSource, Settings},
@@ -128,6 +128,7 @@ pub(super) enum Kind {
     Catalog,
     Providers,
     Sessions,
+    Resume,
     Validate,
     Open,
     Image,
@@ -149,6 +150,7 @@ impl Kind {
             | Self::Catalog
             | Self::Providers
             | Self::Sessions
+            | Self::Resume
             | Self::Validate
             | Self::Image
             | Self::Files
@@ -195,7 +197,7 @@ pub(super) enum TaskResult {
     Opened(Result<Box<Opened>, String>),
     InputPrepared(Box<Preparation>),
     Resumed(Result<Box<Resumed>, String>),
-    Sessions(Purpose, Result<Vec<crate::record::Summary>, String>),
+    Sessions(Scope, Result<Vec<crate::record::Summary>, String>),
     Providers(Option<picker::Route>, Result<Vec<picker::Entry>, String>),
     ImageRead(Result<Option<InlineMedia>, String>),
     FilesIndexed(Result<Box<super::mention::Index>, String>),
@@ -316,7 +318,7 @@ pub(super) enum Task {
         purpose: CatalogUse,
     },
     Providers(Arc<Shared>, Option<picker::Route>),
-    Sessions(Sessions, Purpose),
+    Sessions(Sessions, Scope),
     Resume(Arc<Shared>, String),
     Validate {
         shared: Arc<Shared>,
@@ -373,7 +375,8 @@ impl Task {
             Self::Close { ticket, .. } => ticket.kind,
             Self::Catalog { .. } | Self::SignIn | Self::FinishLogin(..) => Kind::Catalog,
             Self::Providers(..) => Kind::Providers,
-            Self::Sessions(..) | Self::Resume(..) => Kind::Sessions,
+            Self::Sessions(..) => Kind::Sessions,
+            Self::Resume(..) => Kind::Resume,
             Self::Validate { .. } => Kind::Validate,
             Self::Open(..) => Kind::Open,
             Self::Image | Self::Attach(_) => Kind::Image,
@@ -447,9 +450,14 @@ impl Task {
                 }
                 TaskResult::Providers(route, entries)
             }
-            Self::Sessions(sessions, purpose) => {
-                TaskResult::Sessions(purpose, blocking(move || sessions.list_all()).await)
-            }
+            Self::Sessions(sessions, scope) => TaskResult::Sessions(
+                scope,
+                blocking(move || match scope {
+                    Scope::Here => sessions.list_here(),
+                    Scope::All => sessions.list_all(),
+                })
+                .await,
+            ),
             Self::Resume(shared, id) => TaskResult::Resumed(
                 blocking(move || {
                     let record = shared

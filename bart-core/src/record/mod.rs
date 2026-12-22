@@ -28,6 +28,8 @@ pub(crate) type PendingWrite = Pin<Box<dyn Future<Output = io::Result<()>> + Sen
 
 use crate::conversation::{Conversation, Repairs};
 
+type ProjectCache = HashMap<String, Cached>;
+type Summaries = HashMap<PathBuf, Arc<ProjectCache>>;
 type ClosedNonempty = Arc<Mutex<Option<(PathBuf, Identity)>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +44,7 @@ pub struct Meta {
 pub struct Sessions {
     root: PathBuf,
     dir: PathBuf,
-    summaries: Arc<Mutex<HashMap<String, Cached>>>,
+    summaries: Arc<Mutex<Summaries>>,
     closed_nonempty: ClosedNonempty,
 }
 
@@ -327,102 +329,131 @@ impl Sessions {
         Ok(resumed)
     }
 
-    fn list_directories(
+    fn summaries(&self) -> std::sync::MutexGuard<'_, Summaries> {
+        self.summaries.lock().expect(crate::NOT_POISONED)
+    }
+
+    fn scan_project(
         &self,
-        directories: impl IntoIterator<Item = PathBuf>,
-    ) -> io::Result<Vec<Summary>> {
-        let cached = self.summaries.lock().expect(crate::NOT_POISONED).clone();
-        let mut refreshed = HashMap::new();
-        let mut found = Vec::new();
-        for dir in directories {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+        dir: &Path,
+        cached: Option<&ProjectCache>,
+        found: &mut Vec<Summary>,
+    ) -> io::Result<ProjectCache> {
+        let mut project = ProjectCache::new();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(project),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let Some(entry) = dir_entry(entry)? else {
+                continue;
             };
-            for entry in entries {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = entry.path().join(RECORD);
+            let file = match crate::persist::open(&path) {
+                Ok(file) => file,
+                Err(error) => {
+                    let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+                        Ok(modified) => modified,
+                        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(meta_err) => return Err(meta_err),
+                    };
+                    let missing = error.kind() == io::ErrorKind::NotFound;
+                    found.push(Summary {
+                        id,
+                        modified,
+                        description: Err(if missing {
+                            "session.jsonl is missing".into()
+                        } else {
+                            error.to_string()
+                        }),
+                        in_use: !missing,
+                        here: dir == self.dir,
+                    });
                     continue;
                 }
-                let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let path = entry.path().join(RECORD);
-                let metadata = match fs::metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        found.push(Summary {
-                            id,
-                            modified: entry.metadata()?.modified()?,
-                            description: Err("session.jsonl is missing".into()),
-                            in_use: false,
-                            here: dir == self.dir,
-                        });
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let modified = metadata.modified()?;
-                let identity = Identity {
-                    size: metadata.len(),
-                    modified,
-                };
-                let description = cached
-                    .get(&id)
-                    .filter(|cached| cached.identity == identity)
-                    .map_or_else(
-                        || summarize(&path).map_err(|error| error.to_string()),
-                        |cached| cached.description.clone(),
-                    );
-                refreshed.insert(
-                    id.clone(),
-                    Cached {
-                        identity,
-                        description: description.clone(),
-                    },
+            };
+            let metadata = file.metadata()?;
+            let modified = metadata.modified()?;
+            let identity = Identity {
+                size: metadata.len(),
+                modified,
+            };
+            let in_use = in_use(&file)?;
+            let description = cached
+                .and_then(|cache| cache.get(&id))
+                .filter(|cached| cached.identity == identity)
+                .map_or_else(
+                    || summarize_file(&file).map_err(|error| error.to_string()),
+                    |cached| cached.description.clone(),
                 );
-                let in_use = in_use(&path)?;
-                found.push(Summary {
-                    id,
-                    modified,
-                    description,
-                    in_use,
-                    here: dir == self.dir,
-                });
-            }
+            project.insert(
+                id.clone(),
+                Cached {
+                    identity,
+                    description: description.clone(),
+                },
+            );
+            found.push(Summary {
+                id,
+                modified,
+                description,
+                in_use,
+                here: dir == self.dir,
+            });
         }
-        let descriptions: Vec<_> = found
-            .iter()
-            .map(|summary| (&summary.id, &summary.description))
-            .collect();
-        if (found.len() * size_of::<Summary>())
-            .saturating_add(crate::history::encoded_len(&descriptions))
-            > 128 * 1024 * 1024
-        {
+        Ok(project)
+    }
+
+    fn sort_summaries(found: &mut [Summary]) -> io::Result<()> {
+        let total = found.iter().fold(0usize, |acc, summary| {
+            acc.saturating_add(summary_bytes(summary))
+        });
+        if total > 128 * 1024 * 1024 {
             return Err(io::Error::other(
                 "session listing exceeds the 128 MiB safety limit",
             ));
         }
-        *self.summaries.lock().expect(crate::NOT_POISONED) = refreshed;
         found.sort_by_key(|summary| std::cmp::Reverse(summary.modified));
+        Ok(())
+    }
+
+    pub fn list_here(&self) -> io::Result<Vec<Summary>> {
+        let cached = self.summaries().get(&self.dir).cloned();
+        let mut found = Vec::new();
+        let project = self.scan_project(&self.dir, cached.as_deref(), &mut found)?;
+        Self::sort_summaries(&mut found)?;
+        self.summaries().insert(self.dir.clone(), Arc::new(project));
         Ok(found)
     }
 
     pub fn list_all(&self) -> io::Result<Vec<Summary>> {
         let projects = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.summaries().clear();
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error),
         };
-        let mut directories = Vec::new();
+        let cached = self.summaries().clone();
+        let mut refreshed = HashMap::new();
+        let mut found = Vec::new();
         for project in projects {
-            let project = project?;
-            if project.file_type()?.is_dir() {
-                directories.push(project.path());
-            }
+            let Some(project) = dir_entry(project)? else {
+                continue;
+            };
+            let dir = project.path();
+            let entries =
+                self.scan_project(&dir, cached.get(&dir).map(AsRef::as_ref), &mut found)?;
+            refreshed.insert(dir, Arc::new(entries));
         }
-        self.list_directories(directories)
+        Self::sort_summaries(&mut found)?;
+        *self.summaries() = refreshed;
+        Ok(found)
     }
 
     pub fn latest(&self) -> io::Result<Option<String>> {
@@ -433,14 +464,17 @@ impl Sessions {
         };
         let mut latest = None;
         for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            let Some(entry) = dir_entry(entry)? else {
                 continue;
-            }
+            };
             let modified = match fs::metadata(entry.path().join(RECORD)) {
                 Ok(metadata) => metadata.modified()?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    entry.metadata()?.modified()?
+                    match entry.metadata().and_then(|meta| meta.modified()) {
+                        Ok(modified) => modified,
+                        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => continue,
+                        Err(meta_err) => return Err(meta_err),
+                    }
                 }
                 Err(error) => return Err(error),
             };
@@ -514,7 +548,7 @@ impl Sessions {
         {
             return Ok(true);
         }
-        let outline = outline(&record.file)?;
+        let outline = Outline::read(&record.file)?;
         if outline.messages == 0 && outline.name.is_none() {
             fs::remove_dir_all(self.dir(id))?;
             Ok(false)
@@ -827,8 +861,37 @@ fn parse(mut entries: Entries<'_>) -> io::Result<Parsed> {
     Ok(parsed)
 }
 
-fn in_use(path: &Path) -> io::Result<bool> {
-    let file = crate::persist::open(path)?;
+fn dir_entry(entry: io::Result<fs::DirEntry>) -> io::Result<Option<fs::DirEntry>> {
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match entry.file_type() {
+        Ok(kind) if kind.is_dir() => Ok(Some(entry)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn summary_bytes(summary: &Summary) -> usize {
+    let description = match &summary.description {
+        Ok(d) => d
+            .preview
+            .len()
+            .saturating_add(d.meta.cwd.as_os_str().len())
+            .saturating_add(d.meta.provider.len())
+            .saturating_add(d.meta.model.len())
+            .saturating_add(d.meta.effort.as_deref().map_or(0, str::len)),
+        Err(error) => error.len(),
+    };
+    std::mem::size_of::<Summary>()
+        .saturating_add(summary.id.len())
+        .saturating_add(description)
+}
+
+fn in_use(file: &File) -> io::Result<bool> {
     match file.try_lock_shared() {
         Ok(()) => {
             file.unlock()?;
@@ -840,13 +903,16 @@ fn in_use(path: &Path) -> io::Result<bool> {
 }
 
 fn summarize(path: &Path) -> io::Result<Description> {
-    let file = crate::persist::open(path)?;
+    summarize_file(&crate::persist::open(path)?)
+}
+
+fn summarize_file(file: &File) -> io::Result<Description> {
     let Outline {
         meta,
         first_user,
         name,
         ..
-    } = outline(&file)?;
+    } = Outline::read(file)?;
     let meta = meta.ok_or_else(|| io::Error::other("record has no session description"))?;
     let mut preview = name
         .or_else(|| {
@@ -874,44 +940,51 @@ struct Outline {
     first_user: Option<(usize, Arc<str>)>,
 }
 
-fn outline(file: &File) -> io::Result<Outline> {
-    let mut outline = Outline::default();
-    for entry in Entries::new(file) {
-        match entry? {
-            Entry::Name(name) => outline.name = Some(name),
-            Entry::Session(header) => outline.meta = Some(header.meta),
-            Entry::Metadata(meta) => outline.meta = Some(meta),
+impl Outline {
+    fn read(file: &File) -> io::Result<Self> {
+        let mut outline = Self::default();
+        for entry in Entries::new(file) {
+            outline.apply(entry?)?;
+        }
+        Ok(outline)
+    }
+
+    fn apply(&mut self, entry: Entry) -> io::Result<()> {
+        match entry {
+            Entry::Name(name) => self.name = Some(name),
+            Entry::Session(header) => self.meta = Some(header.meta),
+            Entry::Metadata(meta) => self.meta = Some(meta),
             Entry::Messages(messages) => {
                 for message in messages {
-                    if outline.first_user.is_none()
+                    if self.first_user.is_none()
                         && let Message::User(text) = message
                     {
-                        outline.first_user = Some((outline.messages, text));
+                        self.first_user = Some((self.messages, text));
                     }
-                    outline.messages += 1;
+                    self.messages += 1;
                 }
             }
             Entry::Rewind(kept) => {
-                if kept > outline.messages {
+                if kept > self.messages {
                     return Err(io::Error::other("rewind is outside history"));
                 }
-                outline.messages = kept;
-                outline.first_user.take_if(|(at, _)| *at >= kept);
+                self.messages = kept;
+                self.first_user.take_if(|(at, _)| *at >= kept);
             }
             Entry::Repair { history, .. } => {
                 for (at, _) in history {
-                    if let Some((first, _)) = &mut outline.first_user
+                    if let Some((first, _)) = &mut self.first_user
                         && at <= *first
                     {
                         *first += 1;
                     }
-                    outline.messages += 1;
+                    self.messages += 1;
                 }
             }
             Entry::Compact { .. } | Entry::Prompt(_) | Entry::Review(_) => {}
         }
+        Ok(())
     }
-    Ok(outline)
 }
 
 type Release = Arc<(Mutex<bool>, Condvar)>;

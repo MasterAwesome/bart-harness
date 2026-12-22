@@ -592,7 +592,7 @@ impl App {
     }
 
     fn cancel_picker_tasks(&mut self) {
-        for kind in [Kind::Catalog, Kind::Providers, Kind::Sessions] {
+        for kind in [Kind::Catalog, Kind::Providers, Kind::Sessions, Kind::Resume] {
             self.cancel_task(kind);
         }
     }
@@ -774,6 +774,7 @@ impl App {
     fn close_details(&mut self) {
         if let Some(Surface::Viewer { picker, .. }) = self.surface.take() {
             self.surface = picker.map(Surface::Picker);
+            self.load_sessions();
         }
     }
 
@@ -2171,5 +2172,160 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_completion_keeps_unrelated_resume_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
+        let mut app = fixture_app(dir.path(), provider);
+        app.delete("old");
+        app.select_session("other".into(), dir.path().to_owned());
+        let [
+            Effect::Spawn(delete, Task::Delete(..)),
+            Effect::Spawn(resume, Task::Resume(..)),
+        ] = app.effects.as_slice()
+        else {
+            panic!("expected delete and resume tasks");
+        };
+        let (delete, resume) = (*delete, *resume);
+        app.update(Msg::Done(Done {
+            ticket: delete,
+            result: TaskResult::Deleted("old".into(), Ok(())),
+        }));
+        app.update(Msg::Done(Done {
+            ticket: resume,
+            result: TaskResult::Resumed(Err("resume failed".into())),
+        }));
+        assert_eq!(app.status.text(), Some("resume failed"));
+    }
+
+    #[tokio::test]
+    async fn delete_completion_updates_picker_behind_viewer_and_cancels_stale_scope_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, _) = crate::provider::mock::serve(dir.path(), vec![]).await;
+        let (mut app, mut runtime) = attached_fixture(dir.path(), provider).await;
+        let summary = |id: &str, here, unreadable| crate::record::Summary {
+            id: id.to_owned(),
+            here,
+            in_use: false,
+            modified: std::time::SystemTime::now(),
+            description: if unreadable {
+                Err("bad record".into())
+            } else {
+                Ok(crate::record::Description {
+                    meta: crate::record::Meta {
+                        cwd: dir.path().to_path_buf(),
+                        provider: "p".into(),
+                        model: "m".into(),
+                        effort: None,
+                    },
+                    preview: id.into(),
+                })
+            },
+        };
+        let key = |code, modifiers| {
+            Msg::Input(ReadEvent::Terminal(Event::Key(KeyEvent::new(
+                code, modifiers,
+            ))))
+        };
+        let paint = |app: &mut App| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            let painted = app.render_frame(&mut terminal, 0).unwrap();
+            app.update(Msg::Painted(Some(painted)));
+        };
+
+        app.insert("/delete");
+        let effects = app.update(key(KeyCode::Enter, Modifiers::NONE));
+        let here_ticket = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Spawn(ticket, Task::Sessions(_, picker::Scope::Here)) => Some(*ticket),
+                _ => None,
+            })
+            .expect("opening /delete should load Scope::Here");
+        app.update(Msg::Done(Done {
+            ticket: here_ticket,
+            result: TaskResult::Sessions(
+                picker::Scope::Here,
+                Ok(vec![summary("a", true, false), summary("b", true, true)]),
+            ),
+        }));
+
+        let effects = app.update(key(KeyCode::Tab, Modifiers::NONE));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Spawn(_, Task::Sessions(_, picker::Scope::All))
+        )));
+        app.update(key(KeyCode::Tab, Modifiers::NONE));
+
+        let effects = app.update(key(KeyCode::Enter, Modifiers::NONE));
+        assert!(effects.is_empty());
+        paint(&mut app);
+        let effects = app.update(key(KeyCode::Enter, Modifiers::NONE));
+        let delete_ticket = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Spawn(ticket, Task::Delete(_, id)) if id == "a" => Some(*ticket),
+                _ => None,
+            })
+            .expect("confirming delete should spawn Task::Delete");
+
+        app.update(key(KeyCode::Down, Modifiers::NONE));
+        app.update(key(KeyCode::Char('o'), Modifiers::CONTROL));
+        assert!(matches!(app.surface, Some(Surface::Viewer { .. })));
+
+        app.update(Msg::Done(Done {
+            ticket: delete_ticket,
+            result: TaskResult::Deleted("a".into(), Ok(())),
+        }));
+
+        app.update(key(KeyCode::Escape, Modifiers::NONE));
+        let Some(Surface::Picker(picker)) = &app.surface else {
+            panic!("closing details should restore the sessions picker");
+        };
+        assert_eq!(picker.menu().selected_key(), Some("b"));
+
+        let effects = app.update(key(KeyCode::Tab, Modifiers::NONE));
+        let stale_all_ticket = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Spawn(ticket, Task::Sessions(_, picker::Scope::All)) => Some(*ticket),
+                _ => None,
+            })
+            .expect("Tab should load Scope::All");
+        app.update(key(KeyCode::Tab, Modifiers::NONE));
+        let effects = app.update(key(KeyCode::Enter, Modifiers::NONE));
+        assert!(effects.is_empty());
+        paint(&mut app);
+        let effects = app.update(key(KeyCode::Enter, Modifiers::NONE));
+        let delete_b = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Spawn(ticket, Task::Delete(_, id)) if id == "b" => Some(*ticket),
+                _ => None,
+            })
+            .expect("confirming delete of b should spawn Task::Delete");
+        let effects = app.update(Msg::Done(Done {
+            ticket: delete_b,
+            result: TaskResult::Deleted("b".into(), Ok(())),
+        }));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Cancel(Kind::Sessions))),
+            "deleting while Scope::All is in flight must cancel the stale scan"
+        );
+        app.update(Msg::Done(Done {
+            ticket: stale_all_ticket,
+            result: TaskResult::Sessions(picker::Scope::All, Ok(vec![summary("b", true, true)])),
+        }));
+        let Some(Surface::Picker(picker)) = &app.surface else {
+            panic!("picker should remain open for Tab scope after deleting last local session");
+        };
+        assert_eq!(picker.menu().selected_key(), None);
+
+        runtime.running.take().unwrap().driver.stop().await.unwrap();
     }
 }

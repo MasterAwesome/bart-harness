@@ -198,13 +198,20 @@ fn only_the_current_format_is_read_and_other_records_are_left_unchanged() {
     let user = r#"{"event":"messages","data":[{"role":"user","content":"x"}],"time_ms":0}"#;
     for contents in [
         header.replace("\"version\":1", "\"version\":2"),
+        "{\"event\":\"session\",\"data\":{\"version\":2,\"future\":true},\"time_ms\":0}\n".into(),
         header.replace("\"version\":1,", ""),
         format!("{user}\n"),
         format!("{header}{header}"),
     ] {
         let torn = format!("{contents}{{\"event\"");
         fs::write(&path, &torn).unwrap();
-        assert!(sessions.resume(&id).is_err(), "{contents}");
+        let err = sessions.resume(&id).err().expect("expected error");
+        if contents.contains("\"version\":2") {
+            assert!(
+                err.to_string().contains("session format 2"),
+                "expected format-version error for {contents}, got {err}"
+            );
+        }
         let listed = sessions.list_all().unwrap();
         let summary = listed.iter().find(|summary| summary.id == id).unwrap();
         assert!(summary.description.is_err(), "{contents}");
@@ -779,4 +786,133 @@ async fn fork_clones_history_and_artifacts_independently() {
 
     sessions.delete(&source_id).unwrap();
     assert_eq!(fs::read(&forked_artifact).unwrap(), b"captured cell output");
+}
+
+#[tokio::test]
+async fn list_here_rejects_invalid_preview_payloads() {
+    let dir = TempDir::new("record-invalid-preview");
+    for event in ["messages", "prompt", "review", "compact"] {
+        let sessions = Sessions::new(&dir.path().join(event), Path::new("/work"));
+        let (id, recorder) = sessions.create(&meta("/work", "m"), "").unwrap();
+        recorder
+            .append(&Message::User("first".into()))
+            .await
+            .unwrap();
+        drop(recorder);
+        let row = format!("{{\"event\":\"{event}\",\"data\":[null],\"time_ms\":1}}\n");
+        append_bytes(&sessions.dir(&id).join(RECORD), row.as_bytes());
+
+        let summaries = sessions.list_here().unwrap();
+        assert!(summaries[0].description.is_err(), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn list_here_and_list_all_cache_and_preview_track_updates() {
+    let dir = TempDir::new("record-list-scope");
+    let root = dir.path().join("sessions");
+    let here_sessions = Sessions::new(&root, Path::new("/work/here"));
+    let other_sessions = Sessions::new(&root, Path::new("/work/other"));
+
+    let (here_id, here_rec) = here_sessions.create(&meta("/work/here", "m1"), "").unwrap();
+    here_rec
+        .append(&Message::User("first prompt".into()))
+        .await
+        .unwrap();
+    here_rec
+        .append(&Message::User("second prompt".into()))
+        .await
+        .unwrap();
+    here_rec
+        .prompt(&RecordedPrompt {
+            instructions: "sys".into(),
+            tools: Vec::new(),
+        })
+        .await
+        .unwrap();
+    here_rec
+        .compact(
+            &[Message::User("first prompt".into())],
+            crate::conversation::Estimate {
+                messages: 1,
+                tokens: 5,
+            },
+        )
+        .await
+        .unwrap();
+    here_rec
+        .review(&crate::history::Review::Unavailable(
+            crate::history::Unavailable {
+                call_id: "c1".into(),
+                reason: "offline".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    drop(here_rec);
+
+    let (other_id, other_rec) = other_sessions
+        .create(&meta("/work/other", "m2"), "")
+        .unwrap();
+    other_rec
+        .append(&Message::User("other project".into()))
+        .await
+        .unwrap();
+    drop(other_rec);
+
+    let broken_dir = here_sessions.dir("broken");
+    fs::create_dir_all(broken_dir.join(RECORD)).unwrap();
+
+    let here = here_sessions.list_here().unwrap();
+    assert_eq!(here.len(), 2);
+    let here_summary = here.iter().find(|s| s.id == here_id).unwrap();
+    assert!(here_summary.here);
+    assert_eq!(
+        here_summary.description.as_ref().unwrap().preview,
+        "first prompt"
+    );
+    let broken_summary = here.iter().find(|s| s.id == "broken").unwrap();
+    assert!(broken_summary.description.is_err());
+    assert!(broken_summary.in_use);
+
+    let all = here_sessions.list_all().unwrap();
+    assert_eq!(all.len(), 3);
+    let other_summary = all.iter().find(|s| s.id == other_id).unwrap();
+    assert!(!other_summary.here);
+    assert_eq!(
+        other_summary.description.as_ref().unwrap().preview,
+        "other project"
+    );
+
+    let resumed = here_sessions.resume(&here_id).unwrap();
+    resumed.record.rewind(0).await.unwrap();
+    resumed
+        .record
+        .append(&Message::User("after rewind".into()))
+        .await
+        .unwrap();
+    resumed
+        .record
+        .repair(vec![(0, Message::Instruction("prepended".into()))], vec![])
+        .await
+        .unwrap();
+    drop(resumed);
+
+    let updated = here_sessions.list_here().unwrap();
+    let here_summary = updated.iter().find(|s| s.id == here_id).unwrap();
+    assert_eq!(
+        here_summary.description.as_ref().unwrap().preview,
+        "after rewind"
+    );
+
+    let resumed = here_sessions.resume(&here_id).unwrap();
+    resumed.record.rename("custom title").await.unwrap();
+    drop(resumed);
+
+    let renamed = here_sessions.list_here().unwrap();
+    let here_summary = renamed.iter().find(|s| s.id == here_id).unwrap();
+    assert_eq!(
+        here_summary.description.as_ref().unwrap().preview,
+        "custom title"
+    );
 }

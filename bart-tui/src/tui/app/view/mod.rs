@@ -1196,13 +1196,11 @@ impl App {
             .cost
             .filter(|cost| cost.usd().is_finite() && cost.usd() >= 0.0)
             .map(|cost| Span::styled(format_cost(cost), t.style(Ink::Literal)));
-        let confinement = self.info.confinement.map(|mode| {
-            let ink = match mode {
-                crate::tool::Confinement::Jailed(_) => Ink::Success,
-                crate::tool::Confinement::Unrestricted => Ink::Primary,
-            };
-            Span::styled(mode.label(), t.style(ink).bold())
-        });
+        let confinement = self
+            .info
+            .confinement
+            .filter(|mode| mode.jailed())
+            .map(|mode| Span::styled(mode.label(), t.style(Ink::Success).bold()));
         [confinement, context, cost]
     }
 

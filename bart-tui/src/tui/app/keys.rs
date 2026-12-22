@@ -442,6 +442,7 @@ impl App {
                         format!("not logged in; run `{hint}` in a shell"),
                     );
                 }
+                Choice::SessionScope => self.load_sessions(),
                 Choice::Resume(id, cwd) => {
                     self.set_picker(None);
                     self.select_session(id, cwd)
@@ -840,14 +841,14 @@ impl App {
                 );
             }
             Slash::Resume | Slash::Delete => {
-                self.start_task(Task::Sessions(
-                    self.shared.sessions.clone(),
-                    if command == Slash::Resume {
-                        Purpose::Resume
-                    } else {
-                        Purpose::Delete
-                    },
-                ));
+                let purpose = if command == Slash::Resume {
+                    Purpose::Resume
+                } else {
+                    Purpose::Delete
+                };
+                let current = self.session.as_ref().map(|s| s.id.clone());
+                self.set_picker(Some(Picker::sessions(purpose, current)));
+                self.load_sessions();
             }
             Slash::Model => self.load_providers(None),
             Slash::Effort => match argument.as_deref().map(str::trim) {

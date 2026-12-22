@@ -80,9 +80,7 @@ impl App {
                 }
                 Err(error) => self.set_status(StatusKind::Error, error),
             },
-            TaskResult::Sessions(purpose, result) => {
-                self.sessions_loaded(purpose, result);
-            }
+            TaskResult::Sessions(scope, result) => self.sessions_loaded(scope, result),
             TaskResult::Providers(route, result) => match result {
                 Ok(mut entries) => {
                     if let Some(route) = route {
@@ -146,6 +144,7 @@ impl App {
                 Kind::Catalog,
                 Kind::Providers,
                 Kind::Sessions,
+                Kind::Resume,
                 Kind::Image,
                 Kind::Files,
                 Kind::Prepare,
@@ -317,18 +316,35 @@ impl App {
         }
     }
 
-    pub(super) fn sessions_loaded(
+    pub(super) fn load_sessions(&mut self) {
+        if let Some(Surface::Picker(Picker::Sessions(picker))) = &self.surface
+            && let Some(scope) = picker.missing_scope()
+            && !self.active_task(Kind::Sessions)
+        {
+            self.status.clear();
+            self.start_task(Task::Sessions(self.shared.sessions.clone(), scope));
+        }
+    }
+
+    fn sessions_loaded(
         &mut self,
-        purpose: Purpose,
+        scope: picker::Scope,
         result: Result<Vec<crate::record::Summary>, String>,
     ) {
+        let Some(Surface::Picker(Picker::Sessions(picker))) = &mut self.surface else {
+            return;
+        };
         match result {
             Ok(list) => {
-                let current = self.session.as_ref().map(|s| s.id.clone());
-                self.set_picker(Some(Picker::sessions(purpose, list, current)));
+                picker.loaded(scope, list);
+                self.load_sessions();
             }
             Err(error) => {
-                self.set_status(StatusKind::Error, format!("cannot list sessions: {error}"))
+                match scope {
+                    picker::Scope::Here => self.set_picker(None),
+                    picker::Scope::All => picker.show_here(),
+                }
+                self.set_status(StatusKind::Error, format!("cannot list sessions: {error}"));
             }
         }
     }
@@ -337,10 +353,28 @@ impl App {
         self.status.clear();
         match result {
             Ok(()) => {
-                if let Some(Surface::Picker(picker)) = &mut self.surface
-                    && !picker.remove(id)
-                {
-                    self.set_picker(None);
+                match &mut self.surface {
+                    Some(Surface::Picker(picker)) => {
+                        if !picker.remove(id) {
+                            self.set_picker(None);
+                            return;
+                        }
+                    }
+                    Some(Surface::Viewer {
+                        picker: slot @ Some(_),
+                        ..
+                    }) => {
+                        if let Some(picker) = slot
+                            && !picker.remove(id)
+                        {
+                            *slot = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if self.active_task(Kind::Sessions) {
+                    self.cancel_task(Kind::Sessions);
+                    self.load_sessions();
                 }
             }
             Err(error) => self.set_status(StatusKind::Error, format!("cannot delete: {error}")),
