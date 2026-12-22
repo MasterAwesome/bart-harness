@@ -26,6 +26,7 @@ pub(crate) use generate::{GenerationRequest, GeneratorRoute};
 mod http;
 mod media;
 mod messages;
+mod negotiate;
 mod persistent;
 pub use media::{Capability, Modalities};
 pub use persistent::PERSISTENT;
@@ -36,7 +37,9 @@ pub(crate) mod search;
 mod sse;
 mod transport;
 
-pub use catalog::{DEFAULT_EFFORTS, Model, ServiceTier, Visibility, model, models};
+pub use catalog::{
+    DEFAULT_EFFORTS, ImageDetail, Model, ServiceTier, Verbosity, Visibility, model, models,
+};
 use catalog::{Page, Paging, data_models};
 pub use claude_code::available as claude_code_available;
 pub(crate) use config::is_builtin;
@@ -68,7 +71,7 @@ enum Kind {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HttpProtocol {
     Responses,
@@ -264,6 +267,27 @@ impl Provider {
         })
     }
 
+    pub(crate) fn default_verbosity<'a>(&self, entry: Option<&'a Model>) -> Option<&'a str> {
+        if self.protocol() != Protocol::Responses {
+            return None;
+        }
+        match entry.map(|model| &model.verbosity) {
+            Some(Verbosity::Default(value)) => Some(value.as_str()),
+            Some(Verbosity::Unsupported) => None,
+            Some(Verbosity::Unknown) | None => Some("low"),
+        }
+    }
+
+    pub(crate) fn default_image_detail(&self, entry: Option<&Model>) -> ImageDetail {
+        if self.protocol() == Protocol::Responses {
+            entry
+                .and_then(|model| model.image_detail)
+                .unwrap_or(ImageDetail::Original)
+        } else {
+            ImageDetail::High
+        }
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         let responses = self.protocol() == Protocol::Responses;
         Capabilities {
@@ -394,6 +418,7 @@ pub(crate) struct Request<'a> {
     pub(crate) reasoning_effort: Option<&'a str>,
     pub(crate) summaries: bool,
     pub(crate) verbosity: Option<&'a str>,
+    pub(crate) image_detail: ImageDetail,
     pub(crate) max_output_tokens: Option<u64>,
     pub(crate) cache: Option<Cache<'a>>,
 }

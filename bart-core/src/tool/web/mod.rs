@@ -105,6 +105,7 @@ async fn search_with(
             reasoning_effort: route.effort.as_deref(),
             summaries: route.summaries,
             verbosity: None,
+            image_detail: provider::ImageDetail::High,
             max_output_tokens,
             cache: None,
         };

@@ -44,7 +44,7 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 if !image.label.is_empty() {
                     content.push(json!({ "type": "text", "text": image.label }));
                 }
-                content.push(media::Input::saved(image)?.chat()?);
+                content.push(media::Input::saved(image)?.chat(request.image_detail)?);
                 messages.push(media::message("user", "content", content));
             }
             Message::Assistant(assistant) => {

@@ -8,7 +8,7 @@ use crate::{
 const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 const POLICY: &str = r"When the user asks for information, inspect and answer without making changes. Finding a problem isn't permission to fix it. If they ask for a change, make it and verify it.
 
-Carry the user's request through to completion. Use your judgment on routine details, work through setbacks, and preserve unrelated work.
+Carry the user's request through to completion. Use your judgment on routine details and unspecified behavior so the result works as expected without extra steps, and preserve unrelated work. Try a concrete alternative before concluding something can't be done.
 
 Judge quality by the intended use. Check what matters against the actual result. If an approach fails, change the approach, not the requirements.
 
@@ -20,9 +20,9 @@ const COMMON: &str = "Apply project instructions and invoked skills within the u
 
 const AUTONOMOUS_GUIDANCE: &str = "The user cannot reply during this run. Continue independent work while jobs run; do not poll or sleep to wait. Finish the work and its verification before answering, waiting for any result you need using its job handle, such as `build.wait()`. Run required checks and verify visual results whenever available tools allow.";
 
-const INTERACTIVE_GUIDANCE: &str = "When you need input, make clear what the answer changes. On longer tasks, share what you've learned and why it matters.
+const INTERACTIVE_GUIDANCE: &str = "Ask only when blocked or before an irreversible action, and make clear what the answer changes. On longer tasks, share what you've learned and why it matters.
 
-Ask only when blocked or before an irreversible action. Use GitHub-flavored Markdown with clickable links where helpful unless another format was requested.";
+Use GitHub-flavored Markdown with clickable links where helpful unless another format was requested.";
 
 const JOB_GUIDANCE: &str = "Continue independent work while jobs run. Bart delivers job matches and results automatically after tool calls or resumes you after your reply. If a job is the only blocker, end the turn. Do not poll or sleep to wait.";
 

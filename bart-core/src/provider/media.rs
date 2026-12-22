@@ -430,7 +430,7 @@ impl<'a> Input<'a> {
         self.data
     }
 
-    pub(super) fn chat(self) -> std::io::Result<Value> {
+    pub(super) fn chat(self, image_detail: super::ImageDetail) -> std::io::Result<Value> {
         let key = match Capability::input(self.mime) {
             Capability::Image => "image_url",
             Capability::Video => "video_url",
@@ -451,10 +451,13 @@ impl<'a> Input<'a> {
         };
         let mut part = json!({"type": key});
         part[key]["url"] = self.url().into();
+        if key == "image_url" && image_detail != super::ImageDetail::Omit {
+            part[key]["detail"] = "high".into();
+        }
         Ok(part)
     }
 
-    pub(super) fn responses(self) -> Value {
+    pub(super) fn responses(self, image_detail: super::ImageDetail) -> Value {
         let (kind, key) = match Capability::input(self.mime) {
             Capability::Image => ("input_image", "image_url"),
             Capability::Audio => ("input_audio", "audio_url"),
@@ -464,6 +467,11 @@ impl<'a> Input<'a> {
         let mut part = json!({"type": kind});
         if kind == "input_file" {
             part["filename"] = self.name.into();
+        }
+        if kind == "input_image"
+            && let Some(detail) = image_detail.wire()
+        {
+            part["detail"] = detail.into();
         }
         part[key] = self.url().into();
         part

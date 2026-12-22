@@ -131,7 +131,7 @@ impl Options {
                     content.push(
                         super::media::Input::saved(image)
                             .map_err(Error::media_file)?
-                            .responses(),
+                            .responses(request.image_detail),
                     );
                     let mut item = super::media::message("user", "content", content);
                     item["type"] = "message".into();

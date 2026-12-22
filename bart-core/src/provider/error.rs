@@ -230,7 +230,7 @@ impl std::error::Error for Error {
     }
 }
 
-pub(super) async fn http_error(response: reqwest::Response) -> Error {
+pub(super) async fn read_http_error(response: reqwest::Response) -> (Rejection, Option<Vec<u8>>) {
     let rejection = Rejection::new(response.status(), response.headers());
     let collected = crate::http_body::read(
         response,
@@ -238,7 +238,12 @@ pub(super) async fn http_error(response: reqwest::Response) -> Error {
         time::Instant::now() + ERROR_BODY_TIMEOUT,
     )
     .await;
-    rejection.body(collected.as_deref().ok())
+    (rejection, collected.ok())
+}
+
+pub(super) async fn http_error(response: reqwest::Response) -> Error {
+    let (rejection, body) = read_http_error(response).await;
+    rejection.body(body.as_deref())
 }
 
 pub(super) struct Rejection {
@@ -248,6 +253,10 @@ pub(super) struct Rejection {
 }
 
 impl Rejection {
+    pub(super) fn status(&self) -> StatusCode {
+        self.status
+    }
+
     pub(super) fn new(status: StatusCode, headers: &header::HeaderMap) -> Self {
         Self {
             status,
@@ -268,6 +277,10 @@ impl Rejection {
 
     pub(super) fn event(self, event: &Value) -> Error {
         let now = unix_now();
+        let event = event
+            .as_array()
+            .and_then(|rows| rows.first())
+            .unwrap_or(event);
         let error = &event["error"];
         let message = error_message(event, now);
         if matches!(

@@ -303,7 +303,8 @@ impl Routing {
                     .settings
                     .provider
                     .supports_summaries(entry, self.settings.reasoning_effort.as_deref()),
-            verbosity: entry.and_then(|model| model.verbosity.as_deref()),
+            verbosity: self.settings.provider.default_verbosity(entry),
+            image_detail: self.settings.provider.default_image_detail(entry),
             max_output_tokens: entry.and_then(|model| model.max_output_tokens),
             cache,
         }

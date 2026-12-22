@@ -705,6 +705,7 @@ impl Gate<'_> {
                 reasoning_effort: reviewer.effort.as_deref(),
                 summaries: false,
                 verbosity: None,
+                image_detail: provider::ImageDetail::High,
                 max_output_tokens: route.max_output_tokens,
                 cache: Some(provider::Cache {
                     key: &state.cache_key,

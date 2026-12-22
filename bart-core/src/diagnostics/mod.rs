@@ -267,6 +267,11 @@ impl Trace {
         self.snapshot("headers");
     }
 
+    pub(crate) fn retry_headers(&mut self) {
+        self.status = None;
+        self.headers = None;
+    }
+
     pub(crate) fn chunk(&mut self, bytes: usize) {
         if bytes == 0 {
             return;

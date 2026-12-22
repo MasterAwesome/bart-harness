@@ -96,6 +96,7 @@ pub(super) struct Snapshot {
     reasoning_effort: Option<String>,
     summaries: bool,
     verbosity: Option<String>,
+    image_detail: super::ImageDetail,
     max_output_tokens: Option<u64>,
     cache: Option<(String, u64)>,
 }
@@ -124,6 +125,7 @@ impl Snapshot {
             reasoning_effort: request.reasoning_effort.map(str::to_owned),
             summaries: request.summaries,
             verbosity: request.verbosity.map(str::to_owned),
+            image_detail: request.image_detail,
             max_output_tokens: request.max_output_tokens,
             cache: request
                 .cache
@@ -148,6 +150,7 @@ impl Snapshot {
             reasoning_effort: self.reasoning_effort.as_deref(),
             summaries: self.summaries,
             verbosity: self.verbosity.as_deref(),
+            image_detail: self.image_detail,
             max_output_tokens: self.max_output_tokens,
             cache: self.cache.as_ref().map(|(key, window)| Cache {
                 key,

@@ -56,6 +56,7 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
         reasoning_effort: None,
         summaries: false,
         verbosity: None,
+        image_detail: super::super::ImageDetail::High,
         max_output_tokens: None,
         cache: Some(Cache {
             key: "key",
@@ -76,6 +77,64 @@ fn service_tier_on_the_wire() {
         let body = serde_json::to_value(&payload).unwrap();
         assert_eq!(body.get("service_tier"), tier.map(|t| json!(t)).as_ref());
     }
+}
+
+#[test]
+fn image_detail_on_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.png");
+    std::fs::write(&path, crate::history::test_support::PNG).unwrap();
+    let image = Message::Media(Media {
+        digest: crate::history::InlineMedia::new(
+            crate::history::test_support::PNG.to_vec(),
+            None,
+            String::new(),
+        )
+        .unwrap()
+        .digest(),
+        route: None,
+        call_id: None,
+        number: 1,
+        path,
+        media_type: "image/png".into(),
+        label: String::new(),
+        byte_len: crate::history::test_support::PNG.len(),
+    });
+    let history = [image];
+    let provider = provider("https://fixture.invalid/v1");
+    for (detail, expected) in [
+        (super::super::ImageDetail::Original, Some("original")),
+        (super::super::ImageDetail::High, Some("high")),
+        (super::super::ImageDetail::Omit, None),
+    ] {
+        let mut req = request(&provider, &history);
+        req.image_detail = detail;
+        let snapshot = super::super::prepare::Snapshot::new(&req);
+        let snap_req = snapshot.request();
+        let options = responses::options(&snap_req);
+        let body = serde_json::to_value(options.payload(&snap_req, 0).unwrap()).unwrap();
+        assert_eq!(
+            body["input"][0]["content"][0]
+                .get("detail")
+                .and_then(Value::as_str),
+            expected
+        );
+    }
+    let chat_provider = Provider::custom(
+        "chat",
+        &super::super::Custom {
+            protocol: super::super::HttpProtocol::Chat,
+            url: "https://fixture.invalid/v1".into(),
+            key: false,
+        },
+    )
+    .unwrap();
+    let chat_req = request(&chat_provider, &history);
+    let chat_body = super::super::chat::body(&chat_req).unwrap();
+    assert_eq!(
+        chat_body["messages"][1]["content"][0]["image_url"]["detail"],
+        "high"
+    );
 }
 
 #[test]
@@ -1165,4 +1224,184 @@ fn responses_custom_python_gating_stream_and_replay() {
         json!({"code":"print(1)", "restart":true})
     );
     assert_eq!(items[1]["type"], "function_call_output");
+}
+
+#[tokio::test]
+async fn websocket_downgrades_and_caches_unsupported_quality_options() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = Arc::clone(&seen);
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut bytes = [0; 4096];
+            let read = tcp.read(&mut bytes).await.unwrap();
+            head.extend_from_slice(&bytes[..read]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let key = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+            .unwrap()
+            .1
+            .trim();
+        let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(format!(
+            "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        )));
+        tcp.write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut ws = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        let mut response_num = 0usize;
+        while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            recorded.lock().unwrap().push(frame.clone());
+            if frame.get("text").is_some() {
+                let err = json!({
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "unsupported_parameter",
+                        "param": "text.verbosity",
+                        "message": "Unsupported parameter: 'text.verbosity'"
+                    }
+                });
+                ws.send(WsMessage::Text(err.to_string().into()))
+                    .await
+                    .unwrap();
+            } else if frame["input"][0]["content"][0]["detail"] == "original" {
+                let err = json!({
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_value",
+                        "param": "input[0].content[0].detail",
+                        "message": "Invalid value: 'original'. Supported values are: 'low', 'high', 'auto'."
+                    }
+                });
+                ws.send(WsMessage::Text(err.to_string().into()))
+                    .await
+                    .unwrap();
+            } else {
+                response_num += 1;
+                let item = json!({
+                    "id": format!("msg_{response_num}"),
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}]
+                });
+                ws.send(WsMessage::Text(
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": item
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                ws.send(WsMessage::Text(
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": format!("resp_{response_num}"),
+                            "object": "response",
+                            "status": "completed",
+                            "model": "ws-legacy",
+                            "output": [item]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("img.png");
+    std::fs::write(&png, crate::history::test_support::PNG).unwrap();
+    let history = [Message::Media(Media {
+        number: 1,
+        digest: crate::history::InlineMedia::new(
+            crate::history::test_support::PNG.to_vec(),
+            None,
+            String::new(),
+        )
+        .unwrap()
+        .digest(),
+        route: None,
+        call_id: None,
+        path: png,
+        media_type: "image/png".into(),
+        label: String::new(),
+        byte_len: crate::history::test_support::PNG.len(),
+    })];
+    let provider = provider(&origin);
+    let mut req = request(&provider, &history);
+    req.model = "ws-legacy";
+    req.verbosity = provider.default_verbosity(None);
+    req.image_detail = provider.default_image_detail(None);
+    let route = super::Route::default();
+    let client = crate::http_client::new().unwrap();
+    let cred = super::Resolved::Chatgpt(
+        serde_json::from_value(json!({
+            "access": "token",
+            "refresh": "refresh",
+            "expires_at": i64::MAX,
+            "account_id": "acct",
+            "residency": null,
+            "installation_id": "inst"
+        }))
+        .unwrap(),
+    );
+    let mut ignore = |_: super::Delta<'_>| {};
+    route
+        .send(
+            provider.http().unwrap(),
+            &client,
+            Some(&cred),
+            &req,
+            &mut ignore,
+            None,
+        )
+        .await
+        .unwrap();
+    route
+        .send(
+            provider.http().unwrap(),
+            &client,
+            Some(&cred),
+            &req,
+            &mut ignore,
+            None,
+        )
+        .await
+        .unwrap();
+
+    server.abort();
+    let frames = seen.lock().unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0]["text"]["verbosity"], "low");
+    assert_eq!(frames[0]["input"][0]["content"][0]["detail"], "original");
+    assert!(frames[1].get("text").is_none());
+    assert_eq!(frames[1]["input"][0]["content"][0]["detail"], "original");
+    assert!(frames[2].get("text").is_none());
+    assert_eq!(frames[2]["input"][0]["content"][0]["detail"], "high");
+    assert!(frames[3].get("text").is_none());
+    assert_eq!(frames[3]["input"][0]["content"][0]["detail"], "high");
 }

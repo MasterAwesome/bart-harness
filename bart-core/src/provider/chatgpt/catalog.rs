@@ -111,9 +111,28 @@ pub(in crate::provider) fn models(list: &Value) -> Result<Vec<Model>, Error> {
                 });
             model.default_effort = row["default_reasoning_level"].as_str().map(str::to_owned);
             model.summaries = row["supports_reasoning_summary_parameter"].as_bool();
-            if row["support_verbosity"] == true {
-                model.verbosity = row["default_verbosity"].as_str().map(str::to_owned);
-            }
+            model.verbosity = if row["support_verbosity"] == true {
+                row["default_verbosity"]
+                    .as_str()
+                    .map_or(super::super::Verbosity::Unsupported, |value| {
+                        super::super::Verbosity::Default(value.to_owned())
+                    })
+            } else {
+                super::super::Verbosity::Unsupported
+            };
+            model.image_detail = if row["use_responses_lite"] == true {
+                Some(super::super::ImageDetail::Omit)
+            } else {
+                row["supports_image_detail_original"]
+                    .as_bool()
+                    .map(|supported| {
+                        if supported {
+                            super::super::ImageDetail::Original
+                        } else {
+                            super::super::ImageDetail::High
+                        }
+                    })
+            };
             Some((row["priority"].as_i64().unwrap_or(i64::MAX), model))
         })
         .collect();

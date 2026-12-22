@@ -668,11 +668,15 @@ def _job(number):
 _SAVED = pathlib.Path(_CONFIG["saved_dir"])
 
 
+class _Missing(BartError, KeyError):
+    __str__ = BartError.__str__
+
+
 def _saved(name, label):
     path = _SavedPath(_SAVED / name)
     path.reference = label
     if not path.is_file():
-        raise BartError(f"{label} does not exist in this session")
+        raise _Missing(f"{label} does not exist in this session")
     return path
 
 
@@ -687,14 +691,24 @@ class _Numbered(collections.abc.Mapping):
         numbers = set()
         for name in os.listdir(_SAVED):
             stem = name.split(".", 1)[0]
-            if stem.startswith(prefix) and stem[len(prefix):].isdigit():
-                numbers.add(int(stem[len(prefix):]))
+            tail = stem[len(prefix):]
+            if stem.startswith(prefix) and tail.isascii() and tail.isdigit():
+                numbers.add(int(tail))
         return sorted(numbers)
 
     def __getitem__(self, number):
         if type(number) is not int or number < 1:
-            raise BartError(f"{self._label}[N] takes a positive number")
+            raise _Missing(f"{self._label}[N] takes a positive number")
         return self._value(number)
+
+    def __contains__(self, number):
+        return self.get(number) is not None
+
+    def get(self, number, default=None):
+        try:
+            return self[number]
+        except _Missing:
+            return default
 
     def __iter__(self):
         return iter(self._numbers())
@@ -719,9 +733,22 @@ class _Runs(_Numbered):
         numbers = set(_call("run_numbers", cell=self._cell, view=self._view))
         for path in _SAVED.glob(f"{self._prefix}*.{self._ext}"):
             number = path.stem[len(self._prefix):]
-            if number.isdigit():
+            if number.isascii() and number.isdigit():
                 numbers.add(int(number))
         return sorted(numbers)
+
+    def __contains__(self, number):
+        return type(number) is int and number >= 1 and number in self._numbers()
+
+    def get(self, number, default=None):
+        if type(number) is not int or number < 1:
+            return default
+        name = f"{self._prefix}{number}.{self._ext}"
+        if (_SAVED / name).is_file():
+            return _saved(name, f"{self._label}[{number}]")
+        if number not in self._numbers():
+            return default
+        return self[number]
 
     def _path(self, run):
         name = f"{self._prefix}{run}.{self._ext}"
@@ -759,6 +786,12 @@ class Cell:
 
     def __repr__(self):
         return f"cell[{self._number}]"
+
+    def __eq__(self, other):
+        return isinstance(other, Cell) and self._number == other._number
+
+    def __hash__(self):
+        return hash(self._number)
 
     def remaining(self):
         return _Remaining(**_call("remaining", cell=self._number, barrier=_barrier()))
@@ -800,7 +833,7 @@ def _cell(number):
 def _media(number):
     for path in _SAVED.glob(f"media-{number}.*"):
         return path
-    raise BartError(f"media[{number}] does not exist in this session")
+    raise _Missing(f"media[{number}] does not exist in this session")
 
 
 job = _Numbered("job", "job-", _job)

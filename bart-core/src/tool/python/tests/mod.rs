@@ -2248,6 +2248,14 @@ async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() 
     ] {
         refused(&context, missing).await;
     }
+    text(
+        &context,
+        &format!(
+            "assert {number} in cell and 999 not in cell and 0 not in cell and 'x' not in cell and True not in cell\nassert cell.get(True) is None and cell.get({number}).output == cell[{number}].output\nassert ({number}, cell[{number}]) in cell.items() and (999, None) not in cell.items()\ncell[{number}].output.with_name('job-999.json').touch()\nassert 999 not in job and job.get(999) is None\nassert 1 not in paste and paste.get(1) is None\nassert 1 not in media and media.get(1, 'none') == 'none'\nassert 2 in cell[{number}].run and 9 not in cell[{number}].run\nassert cell[{number}].run.get(9) is None and cell[{number}].run.get(2) == cell[{number}].run[2]\nprint('mapping ok')"
+        ),
+        "mapping ok",
+    )
+    .await;
     cell(&context, "cell = 5").await;
     text(&context, "print(cell)", "5").await;
 }

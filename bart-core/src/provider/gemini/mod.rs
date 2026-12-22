@@ -87,6 +87,15 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
 
 const GENERATED_ID: &str = "bart-gemini-";
 
+fn media_resolution_level(mime: &str) -> Option<&'static str> {
+    match super::Capability::input(mime) {
+        super::Capability::Image => Some("MEDIA_RESOLUTION_HIGH"),
+        super::Capability::Pdf | super::Capability::Document => Some("MEDIA_RESOLUTION_MEDIUM"),
+        super::Capability::Video => Some("MEDIA_RESOLUTION_LOW"),
+        _ => None,
+    }
+}
+
 pub(super) fn turn_start(history: &[Message]) -> usize {
     history
         .iter()
@@ -94,7 +103,10 @@ pub(super) fn turn_start(history: &[Message]) -> usize {
         .map_or(0, |last| last + 1)
 }
 
-pub(super) fn body(request: &Request) -> std::io::Result<Value> {
+pub(super) fn body(
+    request: &Request,
+    resolution: super::negotiate::MediaResolution,
+) -> std::io::Result<(Value, Option<super::negotiate::MediaResolution>)> {
     let names: HashMap<&str, &str> = request
         .history
         .iter()
@@ -120,6 +132,8 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         functions = response;
     };
     let turn = turn_start(&request.history);
+    let mut emitted_per_part = false;
+    let mut global_level: Option<&'static str> = None;
     for (at, message) in request.history.iter().enumerate() {
         match message {
             Message::User(_)
@@ -140,7 +154,22 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 if !image.label.is_empty() {
                     push("user", json!({ "text": image.label }));
                 }
-                push("user", super::media::Input::saved(image)?.content());
+                let mut part = super::media::Input::saved(image)?.content();
+                if let Some(level) = media_resolution_level(&image.media_type) {
+                    match resolution {
+                        super::negotiate::MediaResolution::PerPart => {
+                            part["mediaResolution"] = json!({ "level": level });
+                            emitted_per_part = true;
+                        }
+                        super::negotiate::MediaResolution::Global => match (global_level, level) {
+                            (None | Some("MEDIA_RESOLUTION_LOW"), _)
+                            | (_, "MEDIA_RESOLUTION_HIGH") => global_level = Some(level),
+                            _ => {}
+                        },
+                        super::negotiate::MediaResolution::Omit => {}
+                    }
+                }
+                push("user", part);
             }
             Message::ToolResult(result) => {
                 let mut response = json!({
@@ -226,10 +255,18 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
             json!([output])
         };
     }
+    let mut sent_resolution =
+        emitted_per_part.then_some(super::negotiate::MediaResolution::PerPart);
+    if let Some(level) = global_level
+        && resolution == super::negotiate::MediaResolution::Global
+    {
+        body["generationConfig"]["mediaResolution"] = level.into();
+        sent_resolution = Some(super::negotiate::MediaResolution::Global);
+    }
     if let Some(tokens) = request.max_output_tokens {
         body["generationConfig"]["maxOutputTokens"] = tokens.into();
     }
-    Ok(body)
+    Ok((body, sent_resolution))
 }
 
 fn tools(tools: super::Tools) -> Option<Value> {

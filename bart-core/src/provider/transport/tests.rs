@@ -104,6 +104,7 @@ fn request<'a>(provider: &'a Provider, history: &'a [Message]) -> Request<'a> {
         reasoning_effort: None,
         summaries: false,
         verbosity: None,
+        image_detail: crate::provider::ImageDetail::High,
         max_output_tokens: None,
         cache: None,
         modalities: Default::default(),

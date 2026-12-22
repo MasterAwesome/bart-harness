@@ -364,7 +364,7 @@ impl GenerationRequest {
                     part["data"] = reference.data.into();
                     part
                 }
-                Method::Hosted => reference.responses(),
+                Method::Hosted => reference.responses(super::ImageDetail::Omit),
                 Method::Images | Method::Videos
                     if Capability::input(reference.mime) != Capability::Image =>
                 {
@@ -372,7 +372,12 @@ impl GenerationRequest {
                         "this generator only accepts reference images".into(),
                     ));
                 }
-                _ => reference.chat().map_err(Error::media_file)?,
+                Method::Images | Method::Videos => reference
+                    .chat(super::ImageDetail::Omit)
+                    .map_err(Error::media_file)?,
+                _ => reference
+                    .chat(super::ImageDetail::High)
+                    .map_err(Error::media_file)?,
             });
         }
 

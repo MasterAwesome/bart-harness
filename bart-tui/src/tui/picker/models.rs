@@ -682,7 +682,8 @@ mod tests {
             efforts: None,
             default_effort: None,
             summaries: None,
-            verbosity: None,
+            verbosity: crate::provider::Verbosity::Unknown,
+            image_detail: None,
             visibility: Visibility::Listed,
         }
     }

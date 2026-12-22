@@ -229,6 +229,7 @@ struct Prepared {
     text: String,
     options: responses::Options,
     history: Vec<Item>,
+    sent: super::negotiate::Sent,
 }
 
 enum Outcome {
@@ -239,6 +240,7 @@ enum Outcome {
 enum Read {
     Done(Assistant, String),
     Lost(String),
+    Downgrade(super::negotiate::Profile),
 }
 
 impl Route {
@@ -363,11 +365,14 @@ async fn receive(
         }),
         None => None,
     };
+    let protocol = endpoint.protocol();
+    let endpoint_key = endpoint.url("").to_string();
+    let mut floor = super::negotiate::Profile::default();
     let mut retried = false;
     loop {
-        let mut connection = if let Some(connection) = connection.take() {
-            connection
-        } else if let Some(connection) = connect(
+        let mut conn = if let Some(conn) = connection.take() {
+            conn
+        } else if let Some(conn) = connect(
             endpoint,
             request,
             tokens,
@@ -376,38 +381,44 @@ async fn receive(
         )
         .await?
         {
-            connection
+            conn
         } else {
             state.http = true;
             return Ok(Outcome::Http(state.current_turn()));
         };
+        let profile =
+            super::negotiate::profile(protocol, &endpoint_key, request.model).merge(floor);
+        let effective = Request {
+            verbosity: profile.verbosity(request.verbosity),
+            image_detail: profile.image_detail(request.image_detail),
+            ..*request
+        };
         let metadata = client_metadata(
-            request,
+            &effective,
             tokens,
             kind,
             slot.state().get().map(String::as_str),
             turn_metadata.as_deref(),
         );
-        let last = connection.last.take();
-        let prepared = prepare::encode(request, move |snapshot| {
+        let last = conn.last.take();
+        let prepared = prepare::encode(&effective, move |snapshot| {
             frame(snapshot, last, metadata, generate)
         })
         .await?;
         if let Some(trace) = &mut trace {
             trace.body(prepared.text.len());
         }
-        let sent = time::timeout(
-            IDLE_TIMEOUT,
-            connection.stream.send(Message::text(prepared.text)),
-        )
-        .await
-        .map_err(|_| Error::Interrupted("websocket send timed out".into()))?;
+        let sent = time::timeout(IDLE_TIMEOUT, conn.stream.send(Message::text(prepared.text)))
+            .await
+            .map_err(|_| Error::Interrupted("websocket send timed out".into()))?;
         let outcome = match sent {
             Ok(()) => {
                 read(
-                    &mut connection,
+                    &mut conn,
                     slot.state(),
-                    request,
+                    &effective,
+                    prepared.sent,
+                    floor,
                     on_delta,
                     trace.as_deref_mut(),
                 )
@@ -417,6 +428,7 @@ async fn receive(
         };
         match outcome {
             Read::Done(assistant, response_id) => {
+                super::negotiate::confirm(protocol, &endpoint_key, request.model, floor);
                 let mut prefix = prepared.history;
                 match slot {
                     Slot::Turn { .. } => prefix.push(Item::Assistant(assistant.clone())),
@@ -426,13 +438,20 @@ async fn receive(
                     } => state.prewarm = Some(prewarm),
                     Slot::Prewarm { save: false, .. } => {}
                 }
-                connection.last = Some(Last {
+                conn.last = Some(Last {
                     response_id,
                     options: prepared.options,
                     prefix,
                 });
-                state.connection = Some(ParkedConnection::park(connection));
+                state.connection = Some(ParkedConnection::park(conn));
                 return Ok(Outcome::Done(assistant));
+            }
+            Read::Downgrade(next) => {
+                floor = next;
+                connection = Some(conn);
+                if let Some(trace) = &mut trace {
+                    trace.retry_headers();
+                }
             }
             Read::Lost(_) if !retried => retried = true,
             Read::Lost(reason) => {
@@ -455,6 +474,13 @@ fn frame(
     let previous =
         last.filter(|last| last.options == options && request.history.starts_with(&last.prefix));
     let start = previous.as_ref().map_or(0, |last| last.prefix.len());
+    let sent = super::negotiate::Sent {
+        verbosity: request.verbosity.is_some(),
+        image_detail: (request.image_detail != super::ImageDetail::Omit
+            && super::http::has_image(&request.history[start..]))
+        .then_some(request.image_detail),
+        media_resolution: None,
+    };
     let payload = Create {
         kind: "response.create",
         previous_response_id: previous.as_ref().map(|last| last.response_id.as_str()),
@@ -476,6 +502,7 @@ fn frame(
         text,
         options,
         history,
+        sent,
     })
 }
 
@@ -692,12 +719,15 @@ async fn read(
     connection: &mut Connection,
     turn_state: &OnceLock<String>,
     request: &Request<'_>,
+    sent: super::negotiate::Sent,
+    floor: super::negotiate::Profile,
     on_delta: &mut impl Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<Read, Error> {
     let mut stream = Stream::new(request);
     let mut bytes = 0usize;
     let mut first = true;
+    let mut emitted = false;
     loop {
         let received = observe(
             time::timeout(IDLE_TIMEOUT, next_incoming(&mut connection.stream)),
@@ -779,6 +809,19 @@ async fn read(
                     .and_then(|status| u16::try_from(status).ok())
                     .and_then(|status| StatusCode::from_u16(status).ok())
                     .filter(|status| !status.is_success());
+                if !failed
+                    && !emitted
+                    && let Some(next) = super::negotiate::downgrade(
+                        status.unwrap_or(StatusCode::BAD_REQUEST),
+                        Some(text.as_bytes()),
+                        sent,
+                    )
+                {
+                    let merged = floor.merge(next);
+                    if merged != floor {
+                        return Ok(Read::Downgrade(merged));
+                    }
+                }
                 let failure = match status {
                     Some(status) if !failed => Rejection::new(status, &headers).event(fields),
                     _ => responses::failure(error),
@@ -834,6 +877,7 @@ async fn read(
             _ => {}
         }
         let done = stream.receive(event, &mut |delta| {
+            emitted = true;
             deliver(trace.as_deref_mut(), on_delta, delta);
         })?;
         on_delta.flush().await;

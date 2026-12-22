@@ -38,6 +38,40 @@ pub struct ServiceTier {
 
 pub const DEFAULT_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImageDetail {
+    Omit,
+    #[default]
+    High,
+    Original,
+}
+
+impl ImageDetail {
+    pub(crate) const fn wire(self) -> Option<&'static str> {
+        match self {
+            Self::Omit => None,
+            Self::High => Some("high"),
+            Self::Original => Some("original"),
+        }
+    }
+
+    pub(super) const fn downgrade(self) -> Option<Self> {
+        match self {
+            Self::Original => Some(Self::High),
+            Self::High => Some(Self::Omit),
+            Self::Omit => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Verbosity {
+    #[default]
+    Unknown,
+    Unsupported,
+    Default(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
@@ -46,7 +80,8 @@ pub struct Model {
     pub efforts: Option<Vec<String>>,
     pub default_effort: Option<String>,
     pub summaries: Option<bool>,
-    pub verbosity: Option<String>,
+    pub verbosity: Verbosity,
+    pub image_detail: Option<ImageDetail>,
     pub media: super::Modalities,
     pub voices: Vec<String>,
     pub context_window: Option<u64>,
@@ -64,7 +99,8 @@ impl Model {
             efforts: None,
             default_effort: None,
             summaries: None,
-            verbosity: None,
+            verbosity: Verbosity::Unknown,
+            image_detail: None,
             media: super::Modalities::from_catalog(row),
             voices: row["supported_voices"]
                 .as_array()
@@ -89,7 +125,8 @@ impl Model {
             efforts: None,
             default_effort: None,
             summaries: None,
-            verbosity: None,
+            verbosity: Verbosity::Unknown,
+            image_detail: None,
             media: super::Modalities::default(),
             voices: Vec::new(),
             context_window: None,
@@ -426,6 +463,15 @@ pub(super) fn data_models(list: &Value) -> Result<impl Iterator<Item = (&Value, 
                     .collect()
             });
         model.default_effort = reasoning["default_effort"].as_str().map(str::to_owned);
+        if let Some(params) = row["supported_parameters"].as_array()
+            && params.iter().all(Value::is_string)
+        {
+            model.verbosity = if params.iter().any(|param| param == "verbosity") {
+                Verbosity::Default("low".into())
+            } else {
+                Verbosity::Unsupported
+            };
+        }
         model.context_window = row["context_length"]
             .as_u64()
             .or(model.context_window)
@@ -741,14 +787,55 @@ mod tests {
 
         let codex = chatgpt::catalog::models(&serde_json::json!({
             "models": [
-                { "slug": "c-text", "input_modalities": ["text"] },
-                { "slug": "c-vision", "input_modalities": ["text", "image", "audio"] },
+                { "slug": "c-text", "input_modalities": ["text"], "supports_image_detail_original": false },
+                { "slug": "c-vision", "input_modalities": ["text", "image", "audio"], "supports_image_detail_original": true },
+                { "slug": "c-lite", "input_modalities": ["text", "image"], "supports_image_detail_original": true, "use_responses_lite": true },
                 { "slug": "c-mixed", "input_modalities": ["text", "video", {"type":"audio"}],
                   "output_modalities": ["image", "video"], "priority": "absent" },
                 { "slug": "c-unknown" }
             ]
         }))
         .unwrap();
+        let detail = |slug: &str| codex.iter().find(|m| m.id == slug).unwrap().image_detail;
+        assert_eq!(detail("c-unknown"), None);
+        assert_eq!(detail("c-text"), Some(ImageDetail::High));
+        assert_eq!(detail("c-vision"), Some(ImageDetail::Original));
+        assert_eq!(detail("c-lite"), Some(ImageDetail::Omit));
+
+        let openai = Provider::custom(
+            "openai",
+            &Custom {
+                protocol: HttpProtocol::Responses,
+                url: "https://api.openai.com/v1".into(),
+                key: true,
+            },
+        )
+        .unwrap();
+        let openrouter = data_models(&serde_json::json!({
+            "data": [
+                { "id": "verb", "supported_parameters": ["reasoning", "verbosity"] },
+                { "id": "plain", "supported_parameters": ["reasoning"] },
+                { "id": "empty", "supported_parameters": [] },
+                { "id": "unlisted" }
+            ]
+        }))
+        .unwrap()
+        .map(|(_, model)| model)
+        .collect::<Vec<_>>();
+        assert_eq!(openrouter[0].verbosity, Verbosity::Default("low".into()));
+        assert_eq!(openrouter[1].verbosity, Verbosity::Unsupported);
+        assert_eq!(openrouter[2].verbosity, Verbosity::Unsupported);
+        assert_eq!(openrouter[3].verbosity, Verbosity::Unknown);
+        assert_eq!(openai.default_verbosity(Some(&openrouter[0])), Some("low"));
+        assert_eq!(openai.default_verbosity(Some(&openrouter[1])), None);
+        assert_eq!(openai.default_verbosity(Some(&openrouter[2])), None);
+        assert_eq!(openai.default_verbosity(Some(&openrouter[3])), Some("low"));
+        assert_eq!(openai.default_verbosity(None), Some("low"));
+        assert_eq!(openai.default_image_detail(None), ImageDetail::Original);
+        assert_eq!(
+            openai.default_image_detail(codex.iter().find(|m| m.id == "c-lite")),
+            ImageDetail::Omit
+        );
         assert_eq!(images(&codex, "c-text"), Some(false));
         assert_eq!(images(&codex, "c-vision"), Some(true));
         assert_eq!(images(&codex, "c-unknown"), None);

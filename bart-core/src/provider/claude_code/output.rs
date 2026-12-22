@@ -215,6 +215,7 @@ mod tests {
             reasoning_effort: None,
             summaries: false,
             verbosity: None,
+            image_detail: crate::provider::ImageDetail::High,
             max_output_tokens: None,
             cache: None,
         };
