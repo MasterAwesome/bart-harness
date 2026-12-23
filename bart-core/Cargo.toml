@@ -42,9 +42,9 @@ oauth2 = { version = "5.0", default-features = false }
 percent-encoding = "2.3.2"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "form", "json", "cookies"] }
-rmcp = { version = "3.16.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "auth"] }
 rusqlite = { version = "0.44", default-features = false, features = ["backup", "blob", "bundled"] }
-rustix = { version = "1.1.6", features = ["event", "fs", "process", "net", "stdio"] }
+rustix = { version = "1.1.7", features = ["event", "fs", "process", "net", "stdio"] }
 rustls = { version = "0.23.49", default-features = false }
 rustls-platform-verifier = "0.7.1"
 scopeguard = { version = "1.2.0", default-features = false }
@@ -56,7 +56,7 @@ signal-hook = { version = "0.4.6", default-features = false }
 similar = "3.3"
 tar = { version = "0.4", default-features = false }
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
+tokio = { version = "1.55.0", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio-util = "0.7.20"
@@ -64,4 +64,4 @@ uuid = "1.29.3"
 file-format = { version = "0.29", features = ["reader-id3v2", "reader-zip", "reader-ebml", "reader-mp4"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }
