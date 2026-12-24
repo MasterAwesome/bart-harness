@@ -155,6 +155,10 @@ impl Load {
     }
 }
 
+fn divider_height(height: u16) -> u16 {
+    u16::from(height >= 4)
+}
+
 fn pane_width(width: u16) -> u16 {
     if width < 64 { width } else { width - 26 }
 }
@@ -381,7 +385,7 @@ impl AgentsPane {
                     topic: topic.clone(),
                     cursor: self.board.cursor,
                     query: self.board.query.clone(),
-                    height: self.height.saturating_sub(2),
+                    height: self.height.saturating_sub(2 + divider_height(self.height)),
                     width,
                 })
             }
@@ -553,8 +557,21 @@ impl AgentsPane {
         loading: bool,
         feedback: Option<(&str, ratatui::style::Color)>,
     ) -> Rect {
-        let [body, footer] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+        let [body, divider, footer] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(divider_height(area.height)),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        if !divider.is_empty() {
+            frame.render_widget(
+                Line::styled(
+                    "─".repeat(usize::from(divider.width)),
+                    theme().style(Ink::Decoration),
+                ),
+                divider,
+            );
+        }
         let [tree, right] = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(pane_width(area.width)),

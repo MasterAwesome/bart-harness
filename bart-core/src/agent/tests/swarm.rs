@@ -52,7 +52,7 @@ assert swarm.read(limit=1)[0]['text'] == 'private context for board'
 assert not hasattr(swarm,'topic') and not hasattr(swarm,'tasks')
 note = swarm.post('@main no echo', topic='notes')
 assert type(note) is int and swarm.owners('notes') == []
-swarm.submit('new finding',to='main')
+swarm.submit('new finding\\n\\n**details**',to='main')
 swarm.submit('verify this finding',topic='release',to=['build','build'])";
     let (provider, requests) = serve(
         dir.path(),
@@ -90,7 +90,11 @@ assert swarm.me == 'main'",
     idle(&root).await;
     let notes = root.jobs().take_notifications();
     assert_eq!(notes.len(), 2);
-    assert!(notes[0].text.contains("new finding"));
+    assert!(
+        notes[0]
+            .text
+            .ends_with("from design\n\nnew finding\n\n**details**")
+    );
     assert!(matches!(
         notes[1].kind,
         NotificationKind::Swarm { sender: None, .. }
@@ -138,7 +142,7 @@ assert type(swarm.submit('release it', topic='release',to='design')) is int",
     let post = receiver["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()
         .unwrap();
-    assert!(post.contains("design") && post.contains("release"));
+    assert!(post.ends_with("from design · release\n\nverify this finding"));
     assert!(receiver["tools"].to_string().contains("swarm: Swarm"));
     assert!(!receiver["tools"].to_string().contains("class subagents"));
 }
@@ -848,15 +852,16 @@ assert swarm.tasks(message=urgent)[0]['state']=='completed'",
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
     for (request, expected) in requests[1..].iter().zip([
-        "first request",
-        "correction",
-        "second request",
-        "third request",
+        "Swarm #1 from main · checkout\n\nfirst request",
+        "Urgent · Swarm #4 from main · checkout\n\ncorrection",
+        "Swarm #2 from main · checkout\n\nsecond request",
+        "Swarm #3 from main · checkout\n\nthird request",
     ]) {
         assert!(
             request["messages"].as_array().unwrap().last().unwrap()["content"]
-                .to_string()
-                .contains(expected)
+                .as_str()
+                .unwrap()
+                .ends_with(expected)
         );
     }
 }

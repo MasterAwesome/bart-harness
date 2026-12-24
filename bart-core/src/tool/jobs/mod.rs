@@ -98,20 +98,22 @@ impl Pending {
     fn render(self, grant: usize) -> Notification {
         match self {
             Self::Plain(note) => note,
-            Self::Tagged { sender, post, body } => Notification {
-                text: if body.len() <= grant {
-                    body.as_str().into()
-                } else {
-                    format!("{sender} addressed you in swarm post {post}. Read it with swarm.read(after={}, limit=1).", post - 1).into()
-                },
-                kind: NotificationKind::Swarm {
-                    sender: Some(sender),
-                    woke: false,
-                    usage: None,
-                },
-            },
+            Self::Tagged { sender, post, body } => {
+                Notification {
+                    text: if body.len() <= grant {
+                        body.as_str().into()
+                    } else {
+                        format!("Swarm #{post} from {sender}\n\nRead with swarm.read(after={}, limit=1).", post - 1).into()
+                    },
+                    kind: NotificationKind::Swarm {
+                        sender: Some(sender),
+                        woke: false,
+                        usage: None,
+                    },
+                }
+            }
             Self::SwarmFinished(SwarmCompletion(usage)) => Notification {
-                text: "All swarm assignments finished. Check swarm.tasks() for results.".into(),
+                text: "All swarm assignments finished. See swarm.tasks().".into(),
                 kind: NotificationKind::Swarm {
                     sender: None,
                     woke: false,

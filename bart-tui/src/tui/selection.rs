@@ -220,7 +220,6 @@ impl Row {
         self.detail = detail;
         self
     }
-    #[cfg(test)]
     pub(super) fn into_line(self) -> Line<'static> {
         self.line
     }

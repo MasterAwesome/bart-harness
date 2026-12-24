@@ -939,7 +939,7 @@ fn content<'a>(selected: Selection, details: &'a [Detail], live: &Live) -> Optio
                 ui_notice_truncated: detail.ui_notice_truncated() == Some(true),
                 highlights,
                 state: detail.compaction_running().then_some(LiveState::Running),
-                markdown: detail.is_compaction(),
+                markdown: detail.markdown_output(),
             })
         }
         Selection::Job(id) => live.snapshot(id).map(from_snapshot),

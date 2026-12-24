@@ -189,7 +189,7 @@ swarm.add(a,b)
 swarm.add(b,topic='updates')
 swarm.add(a,topic='routes')
 swarm.post('release notes',topic='updates')
-swarm.submit('inspect the routes',topic='routes',to='api')";
+swarm.submit('inspect **the routes**',topic='routes',to='api')";
     let (provider, requests) = crate::provider::mock::serve(
         dir.path(),
         vec![
@@ -495,7 +495,11 @@ async fn agents_board_keeps_the_selected_transcript_across_new_assignments_and_s
     finish_turn(&mut app, &mut runtime).await;
     key(&mut app, &mut runtime, KeyCode::Down);
     let first = screen(&mut app, &mut runtime).await;
-    assert!(first.contains("initial result"), "{first}");
+    let (body, footer) = first.split_once(&"─".repeat(80)).unwrap();
+    assert!(
+        body.contains("initial result") && footer.contains("Esc back"),
+        "{first}"
+    );
     post(&mut app, &mut runtime).await;
     finish_turn(&mut app, &mut runtime).await;
     let effects = app.update(Msg::AgentsChanged);
@@ -619,7 +623,7 @@ async fn only_oneoffs_show_success_rows_and_all_results_remain_in_details() {
     screen(&mut app, &mut runtime).await;
     let mut events = Vec::from(["alpha", "beta", "solo"].map(|name| {
         UiEvent::Notification(Notification {
-            text: format!("<agent>\n{name} result\n</agent>").into(),
+            text: format!("<agent>\n{name} **result**\n</agent>").into(),
             kind: NotificationKind::AgentEvent {
                 woke: name != "solo",
                 oneoff: name == "solo",
@@ -642,6 +646,17 @@ async fn only_oneoffs_show_success_rows_and_all_results_remain_in_details() {
             },
         }),
     );
+    events.insert(
+        1,
+        UiEvent::Notification(Notification {
+            text: "Swarm #1 from api\n\nReview **the schema**".into(),
+            kind: NotificationKind::Swarm {
+                sender: Some("api".into()),
+                woke: true,
+                usage: None,
+            },
+        }),
+    );
     app.update(Msg::Events(events));
     let chat = screen(&mut app, &mut runtime).await;
     assert!(
@@ -659,7 +674,7 @@ async fn only_oneoffs_show_success_rows_and_all_results_remain_in_details() {
     run_runtime_effects(&mut app, &mut runtime, effects);
     let details = screen(&mut app, &mut runtime).await;
     assert!(details.contains("solo result"), "{details}");
-    for name in ["beta result", "alpha result"] {
+    for name in ["beta result", "alpha result", "Review the schema"] {
         key(&mut app, &mut runtime, KeyCode::Left);
         let details = screen(&mut app, &mut runtime).await;
         assert!(details.contains(name), "{details}");

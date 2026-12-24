@@ -105,6 +105,7 @@ enum DetailKind {
         call_id: String,
     },
     Reasoning,
+    AgentMessage,
     Notification {
         terminal_job_id: Option<u32>,
     },
@@ -160,6 +161,7 @@ impl Detail {
             DetailKind::Notification { terminal_job_id } => terminal_job_id,
             DetailKind::Call { .. }
             | DetailKind::Reasoning
+            | DetailKind::AgentMessage
             | DetailKind::Note
             | DetailKind::UiNotice { .. }
             | DetailKind::Compaction { .. } => None,
@@ -173,7 +175,14 @@ impl Detail {
         }
     }
 
-    pub(super) fn is_compaction(&self) -> bool {
+    pub(super) fn markdown_output(&self) -> bool {
+        matches!(
+            self.kind,
+            DetailKind::Compaction { .. } | DetailKind::AgentMessage
+        )
+    }
+
+    fn is_compaction(&self) -> bool {
         matches!(self.kind, DetailKind::Compaction { .. })
     }
 
@@ -826,8 +835,13 @@ impl Transcript {
             .find_map(|detail| detail.order_hint.or(detail.live_run_id));
         self.details.push(Detail {
             sequence,
-            kind: DetailKind::Notification {
-                terminal_job_id: job,
+            kind: match kind {
+                NotificationKind::Swarm { .. } | NotificationKind::AgentEvent { .. } => {
+                    DetailKind::AgentMessage
+                }
+                _ => DetailKind::Notification {
+                    terminal_job_id: job,
+                },
             },
             live_run_id: None,
             order_hint: order,

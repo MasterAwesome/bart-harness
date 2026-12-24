@@ -1,5 +1,6 @@
 use super::{AgentAction, BoardCursor, BoardPage};
 use crate::tui::{
+    markdown,
     palette::Ink,
     search::Search,
     text::{self, Clean},
@@ -90,7 +91,7 @@ impl Content {
 
     fn wrap(&self, post: usize) -> Vec<Row> {
         let item = &self.page.posts[post];
-        let width = usize::from(self.width.saturating_sub(2)).max(1);
+        let width = self.width.saturating_sub(2).max(1);
         let t = theme();
         let mut header = vec![Span::styled(
             Clean::new(&item.sender),
@@ -118,7 +119,7 @@ impl Content {
         let (state, ink) = status(&item.tasks);
         let number = format!("  · {}", item.id);
         let used: usize = header.iter().map(|s| text::width(&s.content)).sum();
-        let gap = width
+        let gap = usize::from(width)
             .saturating_sub(used + text::width(&state) + number.len() + 1)
             .max(2);
         header.push(Span::raw(" ".repeat(gap)));
@@ -129,11 +130,10 @@ impl Content {
             header: true,
             line: Line::from(header),
         }];
-        let spans = [Span::raw(Clean::new(&item.text))];
-        let (lines, _) = text::wrap(&spans, [width; 2], usize::MAX, text::Wrap::Plain);
-        rows.extend(lines.into_iter().map(|l| Row {
+        let lines = markdown::render_detail(&Clean::new(&item.text), width);
+        rows.extend(lines.into_iter().map(|line| Row {
             post,
-            line: l.line,
+            line: line.into_line(),
             header: false,
         }));
         if post + 1 < self.page.posts.len() {

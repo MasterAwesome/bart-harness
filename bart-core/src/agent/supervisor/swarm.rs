@@ -509,8 +509,12 @@ fn board_prompt(
     text: &str,
     urgent: bool,
 ) -> Arc<String> {
-    let body = json!({"id":id,"sender":sender,"topic":topic,"text":text,"urgent":urgent});
-    Arc::new(format!("Swarm post: {body}"))
+    let priority = if urgent { "Urgent · " } else { "" };
+    let separator = if topic.is_some() { " · " } else { "" };
+    let topic = topic.unwrap_or_default();
+    Arc::new(format!(
+        "{priority}Swarm #{id} from {sender}{separator}{topic}\n\n{text}"
+    ))
 }
 
 impl Roster {
