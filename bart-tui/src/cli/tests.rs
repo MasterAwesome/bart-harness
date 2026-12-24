@@ -212,7 +212,6 @@ fn the_command_line_refuses_ambiguity_and_keeps_prompts_verbatim() {
 #[test]
 fn keeping_background_jobs_requires_a_persistent_unsandboxed_prompt() {
     for args in [
-        vec!["--keep-background-jobs"],
         vec!["--json", "--keep-background-jobs"],
         vec!["-p", "test", "--keep-background-jobs", "--temporary"],
         vec!["-p", "test", "--keep-background-jobs", "--jail"],

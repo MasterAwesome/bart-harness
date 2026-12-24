@@ -15,7 +15,9 @@ pub(crate) enum Mode {
         prompt: agent::Input,
         jobs: crate::tool::BackgroundJobs,
     },
-    Stdin,
+    Stdin {
+        jobs: crate::tool::BackgroundJobs,
+    },
     Json {
         id: String,
     },
@@ -64,12 +66,12 @@ pub(crate) async fn run_with<O: io::Write + Send, E: io::Write + Send>(
                 Mode::Prompt { prompt, jobs } => {
                     one_turn(&mut session, prompt, jobs, &mut terminations, streams).await
                 }
-                Mode::Stdin => match stdin_prompt(&mut terminations).await? {
+                Mode::Stdin { jobs } => match stdin_prompt(&mut terminations).await? {
                     Some(prompt) => {
                         one_turn(
                             &mut session,
                             prompt.into(),
-                            crate::tool::BackgroundJobs::Stop,
+                            jobs,
                             &mut terminations,
                             streams,
                         )

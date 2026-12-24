@@ -61,7 +61,7 @@ struct ChatArgs {
         help = "Attach a media file to the prompt (repeatable)"
     )]
     attach: Vec<std::path::PathBuf>,
-    #[arg(long, requires = "prompt", conflicts_with_all = ["temporary", "jail", "json"], help = "Keep background jobs after successful -p completion; caller must clean them up")]
+    #[arg(long, conflicts_with_all = ["temporary", "jail", "json"], help = "Keep background jobs after a successful prompt (-p or stdin); caller must clean them up")]
     keep_background_jobs: bool,
     #[arg(
         long,

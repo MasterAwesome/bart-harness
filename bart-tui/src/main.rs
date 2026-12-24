@@ -340,6 +340,9 @@ async fn chat(store: Store, options: Chat, temporary_root: Option<&Path>) -> Res
     }
     let interactive =
         prompt.is_none() && !json && io::stdin().is_terminal() && io::stdout().is_terminal();
+    if interactive && keep_background_jobs {
+        return Err("--keep-background-jobs requires -p or a prompt on stdin".into());
+    }
     if !interactive && preferences.effective.permissions.approval.mode() == Mode::Manual {
         return Err(
             "manual approval needs the terminal interface to ask you; use --approval auto or none"
@@ -413,17 +416,18 @@ async fn chat(store: Store, options: Chat, temporary_root: Option<&Path>) -> Res
     };
     let source = resumed.map_or(SessionSource::New, SessionSource::Resume);
     let (session, id) = opener.open(settings, preferences, source).await?;
+    let jobs = if keep_background_jobs {
+        tool::BackgroundJobs::Keep
+    } else {
+        tool::BackgroundJobs::Stop
+    };
     let mode = match prompt {
         Some(prompt) => headless::Mode::Prompt {
             prompt: agent::Input::with_files(prompt, attach)?,
-            jobs: if keep_background_jobs {
-                tool::BackgroundJobs::Keep
-            } else {
-                tool::BackgroundJobs::Stop
-            },
+            jobs,
         },
         None if json => headless::Mode::Json { id },
-        None => headless::Mode::Stdin,
+        None => headless::Mode::Stdin { jobs },
     };
     Box::pin(headless::run(session, mode, terminations)).await
 }
