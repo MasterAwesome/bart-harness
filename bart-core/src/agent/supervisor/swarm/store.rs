@@ -244,6 +244,8 @@ fn connect(path: &Path) -> Result<Connection> {
         PRAGMA synchronous=FULL;
         BEGIN;
         CREATE TABLE IF NOT EXISTS members(name TEXT PRIMARY KEY,generation TEXT NOT NULL UNIQUE);
+        CREATE TABLE IF NOT EXISTS mission(id INTEGER PRIMARY KEY CHECK(id=1), objective TEXT);
+        INSERT OR IGNORE INTO mission(id) VALUES(1);
         CREATE TABLE IF NOT EXISTS topics(name TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS owners(
             topic TEXT NOT NULL REFERENCES topics(name), name TEXT NOT NULL REFERENCES members(name) ON DELETE CASCADE,
@@ -661,24 +663,34 @@ pub(super) fn tasks(
     Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
 }
 
-pub(super) fn start(db: &Connection, id: u64) -> Result<(Option<String>, Vec<String>)> {
-    let (message, topic, sender): (i64, Option<String>, String) = db.query_row(
-        "UPDATE tasks SET state='running' WHERE id=? RETURNING message,
-        (SELECT topic FROM messages WHERE id=tasks.message),
-        (SELECT sender FROM messages WHERE id=tasks.message)",
-        [i64::try_from(id)?],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    let mut related = vec![sender];
-    let mut peers = db.prepare(
-        "SELECT agent FROM tasks WHERE message=?1 AND agent IS NOT NULL UNION ALL
-         SELECT name FROM owners WHERE topic=?2 LIMIT ?3",
-    )?;
-    let mut rows = peers.query((message, &topic, i64::try_from(super::team::PREVIEW)?))?;
-    while let Some(row) = rows.next()? {
-        related.push(row.get(0)?);
+pub(super) fn objective(db: &Connection) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT objective FROM mission", [], |row| row.get(0))?)
+}
+
+pub(super) fn set_objective(db: &Connection, text: Option<&str>) -> Result<()> {
+    if let Some(text) = text
+        && (text.trim().is_empty() || text.len() > 4096)
+    {
+        return Err("expected a nonempty objective up to 4096 bytes".into());
     }
-    Ok((topic, related))
+    db.execute("UPDATE mission SET objective=?", [text])?;
+    Ok(())
+}
+
+pub(super) fn start(db: &Connection, id: u64) -> Result<(Option<String>, super::team::Brief)> {
+    let mut brief = super::team::Brief::new(objective(db)?);
+    let mut topics = db.prepare("SELECT DISTINCT topic FROM owners ORDER BY topic")?;
+    let mut rows = topics.query([])?;
+    while let Some(row) = rows.next()? {
+        brief.add_topic(row.get_ref(0)?.as_str()?);
+    }
+    let topic = db.query_row(
+        "UPDATE tasks SET state='running' WHERE id=? RETURNING
+        (SELECT topic FROM messages WHERE id=tasks.message)",
+        [i64::try_from(id)?],
+        |row| row.get(0),
+    )?;
+    Ok((topic, brief))
 }
 
 pub(in crate::agent::supervisor) fn finish(

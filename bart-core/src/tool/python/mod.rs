@@ -307,10 +307,11 @@ const BOARD: &str = r#"
 class Swarm:
     """Shared message board (preloaded built-in, not an import). Use after/limit for pagination."""
     me: str
-    def post(self, text: str, *, to: str | list[str] | None = None, topic: str | None = None) -> int:
-        """Return the post ID. Silent without to=. First post creates the topic. Address peers by name or use to="main" for the coordinator."""
-    def submit(self, topic: str, text: str) -> int:
-        """Queue work for the next free topic owner other than yourself. Returns the post ID."""
+    objective: str | None
+    def post(self, text: str, *, topic: str | None = None) -> int:
+        """Share a silent note and return its ID. First post creates the topic."""
+    def submit(self, text: str, *, to: str | list[str] | None = None, topic: str | None = None) -> int:
+        """Assign each named recipient (including 'main' for the coordinator), or omit to= to queue for the next free topic owner other than yourself. Returns the message ID."""
     def read(self, *, after: int = 0, limit: int = 50, topic: str | None = None) -> list[dict]:
         """Posts after id (optional topic filter): [{'id', 'sender', 'text', 'topic', 'to', 'tasks'}]."""
     def find(self, query: str = "", *, after: str = "", limit: int = 50) -> dict[str, str | None]:

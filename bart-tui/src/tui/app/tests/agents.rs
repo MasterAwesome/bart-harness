@@ -180,7 +180,7 @@ async fn agents_board_shortcut_preserves_drafts_and_hint_stays_local() {
 }
 
 #[tokio::test]
-async fn agents_board_filters_and_opens_a_mention_without_launching_more_work() {
+async fn agents_board_filters_and_opens_a_recipient_without_launching_more_work() {
     let dir = tempfile::tempdir().unwrap();
     let code = "a = subagents.create('api')
 b = subagents.create('db')
@@ -189,7 +189,7 @@ swarm.add(a,b)
 swarm.add(b,topic='updates')
 swarm.add(a,topic='routes')
 swarm.post('release notes',topic='updates')
-swarm.post('inspect the routes',topic='routes',to='api')";
+swarm.submit('inspect the routes',topic='routes',to='api')";
     let (provider, requests) = crate::provider::mock::serve(
         dir.path(),
         vec![
@@ -203,18 +203,7 @@ swarm.post('inspect the routes',topic='routes',to='api')";
     let (mut app, mut runtime) = Box::pin(open_board(dir.path(), provider)).await;
     finish_turn(&mut app, &mut runtime).await;
     let board = screen(&mut app, &mut runtime).await;
-    assert!(
-        board.contains("Message board") && board.contains("All messages") && board.contains("solo"),
-        "{board}"
-    );
-    assert!(
-        board.contains("main → @api") && board.contains("#updates"),
-        "{board}"
-    );
-    assert!(
-        board.contains("Members") && board.contains("db") && board.contains("completed"),
-        "{board}"
-    );
+    assert_board_overview(&board);
     key(&mut app, &mut runtime, KeyCode::Down);
     let routes = screen(&mut app, &mut runtime).await;
     assert!(
@@ -273,18 +262,7 @@ swarm.post('inspect the routes',topic='routes',to='api')";
     key(&mut app, &mut runtime, KeyCode::Up);
     key(&mut app, &mut runtime, KeyCode::Left);
     let board = screen(&mut app, &mut runtime).await;
-    let (row, line) = board
-        .lines()
-        .enumerate()
-        .find(|(_, line)| line.contains("→ @api"))
-        .unwrap();
-    let column = line.chars().position(|c| c == '@').unwrap();
-    let mouse = termina::event::MouseEvent {
-        kind: termina::event::MouseEventKind::Down(termina::event::MouseButton::Left),
-        column: column.try_into().unwrap(),
-        row: row.try_into().unwrap(),
-        modifiers: Modifiers::NONE,
-    };
+    let mouse = click_recipient(&board, "api");
     let effects = app.update(Msg::Input(ReadEvent::Terminal(Event::Mouse(mouse))));
     run_runtime_effects(&mut app, &mut runtime, effects);
     assert!(screen(&mut app, &mut runtime).await.contains("checked"));
@@ -293,6 +271,39 @@ swarm.post('inspect the routes',topic='routes',to='api')";
     let failures = runtime.tasks.finish(app.sessions()).await;
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+fn assert_board_overview(board: &str) {
+    for expected in [
+        "Message board",
+        "All messages",
+        "solo",
+        "main → api",
+        "#updates",
+        "Members",
+        "db",
+        "completed",
+    ] {
+        assert!(board.contains(expected), "missing {expected}: {board}");
+    }
+}
+
+fn click_recipient(board: &str, name: &str) -> termina::event::MouseEvent {
+    let target = format!("→ {name}");
+    let (row, column) = board
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let (prefix, _) = line.split_once(&target)?;
+            Some((row, prefix.chars().count() + 2))
+        })
+        .unwrap();
+    termina::event::MouseEvent {
+        kind: termina::event::MouseEventKind::Down(termina::event::MouseButton::Left),
+        column: column.try_into().unwrap(),
+        row: row.try_into().unwrap(),
+        modifiers: Modifiers::NONE,
+    }
 }
 
 async fn finish_turn(app: &mut App, runtime: &mut Runtime) {
@@ -412,7 +423,7 @@ async fn agents_stop_visibly_rejects_an_assignment_that_finished_between_frames(
         vec![
             script("create", "swarm.add(subagents.create('api'))"),
             Reply::text("ready"),
-            script("assign", "swarm.post('check',to='api')"),
+            script("assign", "swarm.submit('check',to='api')"),
             Reply::text("done"),
             Reply::text("done"),
             Reply::text("summary"),
@@ -468,12 +479,12 @@ async fn agents_board_keeps_the_selected_transcript_across_new_assignments_and_s
         vec![
             script(
                 "start",
-                "swarm.add(subagents.create('api'))\nswarm.post('first task',to='api')",
+                "swarm.add(subagents.create('api'))\nswarm.submit('first task',to='api')",
             ),
             Reply::text("initial result"),
             Reply::text("initial result"),
             Reply::text("first summary"),
-            script("next", "swarm.post('second task',to='api')"),
+            script("next", "swarm.submit('second task',to='api')"),
             Reply::text("final result"),
             Reply::text("final result"),
             Reply::text("second summary"),
@@ -509,7 +520,7 @@ async fn agents_board_keeps_the_selected_transcript_across_new_assignments_and_s
 async fn agents_pane_guards_board_scroll_ctrl_c_ctrl_o_and_delegated_configure() {
     let dir = tempfile::tempdir().unwrap();
     let posts = (0..12)
-        .map(|i| format!("swarm.post('entry {i:02}',to='api')"))
+        .map(|i| format!("swarm.submit('entry {i:02}',to='api')"))
         .collect::<Vec<_>>()
         .join("\n");
     let script = |id: &str, code: &str| Reply::python(id, &serde_json::json!({"code":code}));

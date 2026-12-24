@@ -2231,6 +2231,10 @@ if _CONFIG["delegating_session"] or _CONFIG["subagent"]:
         def me(self):
             return self._request("identity")
 
+        @property
+        def objective(self):
+            return self._request("objective")
+
         def topics(self, *, after="", limit=50):
             return self._request("topics", **_swarm_page(after, limit, str))
 
@@ -2247,29 +2251,35 @@ if _CONFIG["delegating_session"] or _CONFIG["subagent"]:
                 _swarm_label(topic)
             return self._request("read", topic=topic, **_swarm_page(after, limit, int))
 
-        def _post(self, text, to, topic, urgent):
-            _swarm_label(text)
+        def post(self, text, *, topic=None):
+            if topic is not None:
+                _swarm_label(topic)
+            return self._request("post", text=_swarm_label(text), to=[], topic=topic, queue=False, urgent=False)
+
+        def _submit(self, text, to, topic, urgent):
             if type(urgent) is not bool:
                 raise BartError("urgent must be a bool")
             if topic is not None:
                 _swarm_label(topic)
             if to is None:
-                to = []
+                if topic is None:
+                    raise BartError("submit requires to= or topic=")
+                if urgent:
+                    raise BartError("urgent requires to=")
+                recipients = []
             elif isinstance(to, str):
-                to = [to]
-            elif not isinstance(to, (list, tuple)):
-                raise BartError("to must be a name or sequence of names")
-            return self._request("post", text=text, to=[_swarm_label(n) for n in to], topic=topic, queue=False, urgent=urgent)
+                recipients = [_swarm_label(to)]
+            elif isinstance(to, (list, tuple)) and to:
+                recipients = [_swarm_label(n) for n in to]
+            else:
+                raise BartError("to must be a name or nonempty sequence of names")
+            return self._request("post", text=_swarm_label(text), to=recipients, topic=topic, queue=to is None, urgent=urgent)
 
-        def submit(self, topic, text):
-            return self._request("post", text=_swarm_label(text), to=[], topic=_swarm_label(topic), queue=True, urgent=False)
+        def submit(self, text, *, to=None, topic=None):
+            return self._submit(text, to, topic, False)
 
 if _CONFIG["subagent"]:
-    class _PeerBoard(_Board):
-        def post(self, text, *, to=None, topic=None):
-            return self._post(text, to, topic, False)
-
-    _optional_helpers["swarm"] = _PeerBoard()
+    _optional_helpers["swarm"] = _Board()
 
 if _CONFIG["delegating_session"]:
     class Subagent:
@@ -2325,8 +2335,12 @@ if _CONFIG["delegating_session"]:
         return [(a.name, a._generation) for a in agents]
 
     class _MainBoard(_Board):
-        def post(self, text, *, to=None, topic=None, urgent=False):
-            return self._post(text, to, topic, urgent)
+        @_Board.objective.setter
+        def objective(self, text):
+            self._request("set_objective", text=None if text is None else _swarm_label(text))
+
+        def submit(self, text, *, to=None, topic=None, urgent=False):
+            return self._submit(text, to, topic, urgent)
 
         def tasks(self, *, after=0, limit=50, pending=False, message=None):
             if type(pending) is not bool:

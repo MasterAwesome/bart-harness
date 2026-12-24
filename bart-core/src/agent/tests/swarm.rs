@@ -44,7 +44,7 @@ async fn idle(root: &Session) {
 
 #[tokio::test]
 async fn swarm_only_delivers_addressed_posts_and_peers_cannot_delegate() {
-    let dir = TempDir::new("swarm-mentions");
+    let dir = TempDir::new("swarm-recipients");
     let peer = "assert swarm.me == 'design' and swarm.topics() == ['release']
 assert 'subagents' not in globals() and not hasattr(swarm, 'add')
 assert list(swarm.find()) == ['build', 'design', 'spare']
@@ -52,8 +52,8 @@ assert swarm.read(limit=1)[0]['text'] == 'private context for board'
 assert not hasattr(swarm,'topic') and not hasattr(swarm,'tasks')
 note = swarm.post('@main no echo', topic='notes')
 assert type(note) is int and swarm.owners('notes') == []
-swarm.post('new finding',to='main')
-swarm.post('@build @build: verify this finding',topic='release',to=['build','build'])";
+swarm.submit('new finding',to='main')
+swarm.submit('verify this finding',topic='release',to=['build','build'])";
     let (provider, requests) = serve(
         dir.path(),
         vec![
@@ -84,7 +84,7 @@ assert swarm.me == 'main'",
     assert_eq!(root.context.agents().unwrap().active(), 0);
     run(
         &root,
-        "assert type(swarm.post('@design; start',to='design')) is int",
+        "assert type(swarm.submit('start',to='design')) is int",
     )
     .await;
     idle(&root).await;
@@ -108,14 +108,14 @@ assert swarm.me == 'main'",
             .unwrap();
         assert_eq!(page.posts.last().unwrap().id, posts[2].id);
     }
-    assert_eq!(posts[2].text, "@build @build: verify this finding");
+    assert_eq!(posts[2].text, "verify this finding");
     run(
         &root,
         "notes = swarm.read()
 assert [n['sender'] for n in notes] == ['main', 'main', 'main', 'design', 'design', 'design']
 assert notes[-1]['to'] == ['build']
 assert swarm.read(after=notes[2]['id']) == notes[3:]
-assert type(swarm.post('release it', topic='release',to='design')) is int",
+assert type(swarm.submit('release it', topic='release',to='design')) is int",
     )
     .await;
     idle(&root).await;
@@ -180,7 +180,7 @@ swarm.add(a)
 swarm.add(a,topic='x')
 for invalid in (
     lambda: swarm.post('界' * 22000),
-    lambda: swarm.post('invalid', to=['a','missing']),
+    lambda: swarm.submit('invalid', to=['a','missing']),
     lambda: swarm._request('post', text='invalid', topic='x', queue=True, to=['a'], urgent=False),
 ):
     try: invalid()
@@ -228,7 +228,7 @@ async fn swarm_failed_completion_stops_the_queue_and_allows_reassignment() {
     db.execute_batch("CREATE TRIGGER reject_result BEFORE UPDATE ON tasks WHEN new.state='completed' BEGIN SELECT RAISE(ABORT, 'cannot write'); END;").unwrap();
     run(
         &root,
-        "swarm.post('@worker work',to='worker')\nswarm.post('@worker queued',to='worker')",
+        "swarm.submit('work',to='worker')\nswarm.submit('queued',to='worker')",
     )
     .await;
     release.notify_one();
@@ -241,7 +241,7 @@ assert swarm.tasks()[1]['state'] == 'stopped'",
     )
     .await;
     db.execute_batch("CREATE TRIGGER reject_failure BEFORE UPDATE ON tasks WHEN new.state='failed' BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
-    run(&root, "swarm.post('@worker retry',to='worker')").await;
+    run(&root, "swarm.submit('retry',to='worker')").await;
     idle(&root).await;
     let page = || {
         root.context
@@ -253,7 +253,7 @@ assert swarm.tasks()[1]['state'] == 'stopped'",
     db.execute_batch("DROP TRIGGER reject_result; DROP TRIGGER reject_failure;")
         .unwrap();
     assert_eq!(page().unwrap().posts.len(), 3);
-    run(&root, "swarm.post('@worker try again',to='worker')").await;
+    run(&root, "swarm.submit('try again',to='worker')").await;
     idle(&root).await;
     run(
         &root,
@@ -371,7 +371,7 @@ async fn swarm_restores_owners_rotates_work_and_isolates_reused_names() {
 swarm.add(a,b)
 swarm.add(a,b,topic='work')
 assert swarm.owners('work')==['a','b']
-swarm.submit('work','first')",
+swarm.submit('first',topic='work')",
     )
     .await;
     idle(&root).await;
@@ -405,14 +405,14 @@ assert subagents.get('b').role == 'Analyze sample b'
 assert swarm.tasks()[0]['result']=='done'
 assert list(swarm.find()) == ['a','b'] and len(swarm.read()) == 1
 swarm.add(subagents.get('a'), subagents.get('b'),topic='work')
-assert type(swarm.submit('work','second')) is int",
+assert type(swarm.submit('second',topic='work')) is int",
     )
     .await;
     idle(&root).await;
     run(
         &root,
         "assert type(swarm.post('silent',topic='work')) is int
-assert type(swarm.post('fan out',to=['a','b'],topic='work')) is int",
+assert type(swarm.submit('fan out',to=['a','b'],topic='work')) is int",
     )
     .await;
     idle(&root).await;
@@ -424,7 +424,7 @@ b = subagents.get('b')
 a.close()
 fresh = subagents.create('a')
 assert list(swarm.find()) == ['b']
-for invalid in (lambda: swarm.post('leaked',to=['b','other']), lambda: swarm.post('stale',to='a'),lambda: swarm.add(a)):
+for invalid in (lambda: swarm.submit('leaked',to=['b','other']), lambda: swarm.submit('stale',to='a'),lambda: swarm.add(a)):
     try: invalid()
     except BartError: pass
     else: raise AssertionError('accepted invalid target')
@@ -432,7 +432,7 @@ swarm.add(fresh)
 assert swarm.find('analyze') == {'b':'Analyze sample b'}
 assert swarm.find('a') == {'a': None}
 assert swarm.owners('work') == ['b']
-assert type(swarm.submit('work','only b')) is int",
+assert type(swarm.submit('only b',topic='work')) is int",
     )
     .await;
     idle(&root).await;
@@ -443,7 +443,7 @@ assert not swarm.find('analyze')
 assert list(swarm.find()) == ['a']
 assert type(swarm.post('quiet',topic='work')) is int
 assert len(swarm.read(topic='work')) == 6
-try: swarm.submit('work','not assigned')
+try: swarm.submit('not assigned',topic='work')
 except BartError: pass
 else: raise AssertionError('no subscriber')
 assert len(swarm.read()) == 6",
@@ -485,9 +485,9 @@ slow = bg_run(['sh','-c','while [ ! -e release ]; do sleep .01; done; echo finis
         &root,
         "a = subagents.create('builder')
 swarm.add(a)
-swarm.post('build',to='builder')
-swarm.post('next',to='builder')
-swarm.post('urgent',to='builder',urgent=True)",
+swarm.submit('build',to='builder')
+swarm.submit('next',to='builder')
+swarm.submit('urgent',to='builder',urgent=True)",
     )
     .await;
     tokio::time::timeout(Duration::from_secs(10), replied.notified())
@@ -546,7 +546,7 @@ async fn swarm_requires_direct_worker_jobs_to_be_resolved_before_joining() {
 }
 
 #[tokio::test]
-async fn swarm_stop_cancels_queued_mentions_and_removal_revokes_live_access() {
+async fn swarm_stop_cancels_queued_assignments_and_removal_revokes_live_access() {
     let dir = TempDir::new("swarm-cancel");
     let release = Arc::new(tokio::sync::Notify::new());
     let gate = release.clone();
@@ -582,8 +582,8 @@ async fn swarm_stop_cancels_queued_mentions_and_removal_revokes_live_access() {
         &root,
         "a = subagents.create('worker')
 swarm.add(a)
-swarm.post('wait for tests', to='worker')
-swarm.post('status?', to='worker')",
+swarm.submit('wait for tests', to='worker')
+swarm.submit('status?', to='worker')",
     )
     .await;
     tokio::time::timeout(Duration::from_secs(10), started.notified())
@@ -592,7 +592,7 @@ swarm.post('status?', to='worker')",
     working_on_job(root.context.agents().unwrap(), "worker").await;
     run(
         &root,
-        "swarm.post('@worker follow up',to='worker')
+        "swarm.submit('follow up',to='worker')
 assert a.queued == 2
 a.stop()",
     )
@@ -639,7 +639,7 @@ async fn swarm_topic_work_waits_for_the_first_free_owner() {
             Reply::text("slow"),
             Reply::text("first"),
             Reply::text("second"),
-            Reply::python("notify", &json!({"code":"swarm.post('drained', to='main')"})),
+            Reply::python("notify", &json!({"code":"swarm.submit('drained', to='main')"})),
             Reply::text("third"),
         ],
         move |post| {
@@ -662,18 +662,18 @@ b = subagents.create('beta')
 swarm.add(a,b)
 swarm.add(a, b,topic='work')
 swarm.add(a, b,topic='other')
-swarm.post('hold', to='alpha')",
+swarm.submit('hold', to='alpha')",
     )
     .await;
     working_on_job(root.context.agents().unwrap(), "alpha").await;
-    run(&root, "swarm.submit('work','first')").await;
+    run(&root, "swarm.submit('first',topic='work')").await;
     tokio::time::timeout(Duration::from_secs(10), started.notified())
         .await
         .unwrap();
     run(
         &root,
-        "second = swarm.submit('work','second')
-swarm.submit('other','third')
+        "second = swarm.submit('second',topic='work')
+swarm.submit('third',topic='other')
 assert a.queued == b.queued == 0
 assert [t['agent'] for t in swarm.tasks(pending=True)] == ['alpha','beta',None,None]
 assert swarm.read()[-1]['to'] == []",
@@ -715,7 +715,7 @@ async fn swarm_reassigns_waiting_submissions_when_owners_change() {
             Reply::text("working"),
             Reply::python(
                 "notify",
-                &json!({"code":"swarm.post('accepted', to='main')"}),
+                &json!({"code":"swarm.submit('accepted', to='main')"}),
             ),
             Reply::text("done"),
         ],
@@ -731,15 +731,15 @@ swarm.add(a,b)
 swarm.add(a,topic='work')
 swarm.add(a,topic='obsolete')
 swarm.add(a,topic='only')
-swarm.post('hold', to='alpha')",
+swarm.submit('hold', to='alpha')",
     )
     .await;
     working_on_job(root.context.agents().unwrap(), "alpha").await;
     run(
         &root,
-        "swarm.submit('work','transfer')
-swarm.submit('obsolete','drop')
-swarm.submit('only','cancel')
+        "swarm.submit('transfer',topic='work')
+swarm.submit('drop',topic='obsolete')
+swarm.submit('cancel',topic='only')
 swarm.remove(a, topic='obsolete')
 swarm.add(b, topic='work')
 swarm.remove(a, topic='work')
@@ -795,7 +795,7 @@ async fn swarm_prioritizes_corrections_and_tracks_queued_work() {
 swarm.add(a)
 swarm.add(a,topic='checkout')
 swarm.add(a,topic='unrelated')
-swarm.submit('checkout','first request')",
+swarm.submit('first request',topic='checkout')",
     )
     .await;
     tokio::time::timeout(Duration::from_secs(10), started.notified())
@@ -803,9 +803,9 @@ swarm.submit('checkout','first request')",
         .unwrap();
     run(
         &root,
-        "swarm.post('second request',topic='checkout',to='api')
-swarm.submit('checkout','third request')
-urgent=swarm.post('correction',topic='checkout',to='api',urgent=True)
+        "swarm.submit('second request',topic='checkout',to='api')
+swarm.submit('third request',topic='checkout')
+urgent=swarm.submit('correction',topic='checkout',to='api',urgent=True)
 assert a.queued==2
 pending=swarm.tasks(pending=True)
 assert pending[2]['agent'] is None
@@ -876,7 +876,7 @@ async fn swarm_inspection_follows_recent_turns_and_expands_to_earlier_assignment
     .await;
     let mut root = open(&dir, provider).await;
     activate(&mut root).await;
-    run(&root, "swarm.add(subagents.create('worker'))\nswarm.post('first assignment',to='worker')\nswarm.post('second assignment',to='worker')").await;
+    run(&root, "swarm.add(subagents.create('worker'))\nswarm.submit('first assignment',to='worker')\nswarm.submit('second assignment',to='worker')").await;
     idle(&root).await;
     let agents = root.context.agents().unwrap();
     let worker = agents.get("worker").unwrap();
@@ -898,7 +898,7 @@ async fn swarm_inspection_follows_recent_turns_and_expands_to_earlier_assignment
             .unwrap()
             .contains("second assignment")
     );
-    run(&root, "swarm.post('third assignment',to='worker')").await;
+    run(&root, "swarm.submit('third assignment',to='worker')").await;
     idle(&root).await;
     let (updated, _) = agents
         .inspect(&worker, Some(recent), supervisor::InspectionScope::Recent)
@@ -1019,6 +1019,10 @@ async fn swarm_attaches_the_skill_on_each_command_without_changing_the_cached_pr
 async fn swarm_introduces_roles_only_on_assignment_and_refreshes_the_team() {
     let dir = TempDir::new("swarm-introductions");
     let check = "assert swarm.me == 'api'
+assert swarm.objective == 'Deliver the protocol'
+try: swarm._request('set_objective', text='replacement')
+except BartError: pass
+else: raise AssertionError('peer changed objective')
 assert swarm.find('verify') == {'qa': 'Verify protocol', 'qa-2': 'Verify storage'}
 assert swarm.find('PROTOCOL verify') == {'qa': 'Verify protocol'}
 assert swarm.find('verify', after='qa', limit=1) == {'qa-2': 'Verify storage'}
@@ -1045,24 +1049,31 @@ b = subagents.create('qa', role='Verify protocol')
 c = subagents.create('qa-2', role='Verify storage')
 d = subagents.create('independent', role='Unrelated work')
 swarm.add(a, b, c)
-swarm.post('silent context')
+assert swarm.objective is None
+swarm.objective = 'Deliver the protocol'
+swarm.add(b, c, topic='checks')
+swarm.post('silent context', topic='notes')
 assert a.role == 'Build protocol' and a.status == 'idle'
 assert len(swarm.read()) == 1",
     )
     .await;
     assert_eq!(requests.lock().unwrap().len(), 1);
-    run(&root, "swarm.post('@api first',to='api')").await;
+    run(&root, "swarm.submit('first',to='api')").await;
     idle(&root).await;
     run(
         &root,
         "assert swarm.read()[-1]['text'] == 'directory verified'
-swarm.post('@api next',to='api')",
+swarm.submit('next',to='api')",
     )
     .await;
     idle(&root).await;
-    run(&root, "swarm.remove(c)\nswarm.add(d)").await;
+    run(
+        &root,
+        "swarm.remove(c)\nswarm.add(d)\nswarm.add(d, topic='界'*2800)\nswarm.objective = 'Verify the rollout'",
+    )
+    .await;
     assert_eq!(requests.lock().unwrap().len(), 4);
-    run(&root, "swarm.post('@api last',to='api')").await;
+    run(&root, "swarm.submit('last',to='api')").await;
     idle(&root).await;
     assert_eq!(root.finish().await, Finish::default());
     let captured = requests.lock().unwrap();
@@ -1077,17 +1088,26 @@ swarm.post('@api next',to='api')",
     for expected in [
         "api",
         "Build protocol",
+        "Deliver the protocol",
+        "Topics: checks",
         "qa",
         "Verify protocol",
         "Verify storage",
-        "@api first",
+        "first",
     ] {
         assert!(first.contains(expected), "{first}");
     }
-    assert!(!first.contains("Unrelated work") && !first.contains("silent context"));
+    assert!(
+        !first.contains("Unrelated work")
+            && !first.contains("silent context")
+            && !first.contains("notes")
+    );
     assert!(!delivery(3).contains("Verify protocol"));
+    assert!(delivery(4).contains("Verify the rollout"));
+    assert!(delivery(4).contains("2 owned") && delivery(4).contains("swarm.topics()"));
+    assert!(!delivery(4).contains('界'));
     assert!(delivery(4).contains("Unrelated work") && !delivery(4).contains("Verify storage"));
-    assert!(first.find("Build protocol").unwrap() < first.find("@api first").unwrap());
+    assert!(first.find("Build protocol").unwrap() < first.find("first").unwrap());
     assert!(
         !messages(1)[0]["content"]
             .to_string()
@@ -1100,7 +1120,7 @@ swarm.post('@api next',to='api')",
 }
 
 #[tokio::test]
-async fn swarm_large_teams_only_introduce_related_peers() {
+async fn swarm_introduces_the_full_team_or_directory_after_resume() {
     let dir = TempDir::new("large-swarm");
     let opener = delegation_opener(&dir);
     let (provider, requests) = serve(dir.path(), vec![
@@ -1108,6 +1128,7 @@ async fn swarm_large_teams_only_introduce_related_peers() {
         Reply::python("find", &json!({"code":"assert swarm.find('Lunar') == {'orbit': 'Lunar dynamics'}\nswarm.post('checked')"})),
         Reply::text("verified"),
         Reply::text("reviewed"),
+        Reply::text("updated"),
     ]).await;
     let settings = settings(provider);
     let (mut root, id) = opener
@@ -1118,9 +1139,10 @@ async fn swarm_large_teams_only_introduce_related_peers() {
     activate(&mut root).await;
     run(
         &root,
-        "orbit = subagents.create('orbit', role='Lunar dynamics')
+        "swarm.objective = 'Check the lunar dataset'
+orbit = subagents.create('orbit', role='Lunar dynamics')
 qa = subagents.create('qa', role='Verify data')
-others = [subagents.create(f'other-{i}', role='Unrelated math') for i in range(32)]
+others = [subagents.create(f'other-{i}', role='Unrelated math ' + 'x'*140) for i in range(32)]
 swarm.add(orbit, qa, *others)
 swarm.add(orbit, qa,topic='review')
 assert swarm.tasks() == []
@@ -1139,27 +1161,47 @@ assert type(swarm.post('for reference',topic='review')) is int",
         )
         .await
         .unwrap();
-    run(&root,"assert swarm.find('math',after='other-8') == {'other-9':'Unrelated math'}\nassert type(swarm.submit('review','check samples')) is int").await;
+    run(&root,"assert swarm.find('math',after='other-8') == {'other-9':'Unrelated math ' + 'x'*140}\nassert type(swarm.submit('check samples',topic='review')) is int").await;
     idle(&root).await;
     run(
         &root,
-        "assert swarm.read()[-1]['text']=='checked'\nswarm.post('@qa follow up',to='qa', topic='review')",
+        "assert swarm.read()[-1]['text']=='checked'\nswarm.submit('follow up',to='qa', topic='review')",
     )
     .await;
     idle(&root).await;
+    run(
+        &root,
+        "swarm.objective = 'Updated goal: ' + 'y'*3200
+swarm.submit('check again',to='qa')",
+    )
+    .await;
+    idle(&root).await;
+    run(
+        &root,
+        "swarm.objective = None\nassert swarm.objective is None",
+    )
+    .await;
     assert_eq!(root.finish().await, Finish::default());
     let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 4);
-    for i in [1, 3] {
-        let message = captured[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+    assert_eq!(captured.len(), 5);
+    let delivery = |i: usize| {
+        captured[i]["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
-            .unwrap();
+            .unwrap()
+    };
+    for i in [1, 3] {
+        let message = delivery(i);
         assert!(
             message.contains("Lunar dynamics") && message.contains("Verify data"),
             "{message}"
         );
-        assert!(!message.contains("Unrelated math"));
+        assert!(message.contains("Unrelated math") && message.contains("Check the lunar dataset"));
     }
+    let fallback = delivery(4);
+    assert!(fallback.contains("Updated goal") && fallback.contains("Verify data"));
+    assert!(fallback.contains("Topics: review"));
+    assert!(fallback.contains("34 workers") && fallback.contains("swarm.find()"));
+    assert!(!fallback.contains("Unrelated math") && !fallback.contains("Lunar dynamics"));
 }
 
 #[tokio::test]
@@ -1229,7 +1271,7 @@ async fn swarm_auto_enables_subagents_for_session_without_saving_or_busting_cach
         &root,
         "qa = subagents.create('qa', role='Verify results')
 swarm.add(qa)
-swarm.post('check result',to='qa')
+swarm.submit('check result',to='qa')
 assert swarm.me == 'main' and qa.role == 'Verify results'",
     )
     .await;
@@ -1299,8 +1341,8 @@ for bad in (
     lambda: subagents.create('bad', 'work'),
     lambda: subagents.create('bad', ephemeral=True),
     lambda: swarm.add(qa,topic='review'),
-    lambda: swarm.submit('missing','work'),
-    lambda: swarm.post('work',topic='missing',to='missing'),
+    lambda: swarm.submit('work',topic='missing'),
+    lambda: swarm.submit('work',topic='missing',to='missing'),
     lambda: swarm.post('work',topic='#invalid'),
 ):
     try: bad()
@@ -1317,7 +1359,7 @@ swarm.add(fixer, topic='patch')
 assert swarm.owners('review') == ['fixer','qa']
 swarm.remove(fixer, topic='review')
 assert swarm.owners('review') == ['qa'] and 'fixer' in swarm.find()
-work = swarm.submit('review','check build')
+work = swarm.submit('check build',topic='review')
 assert type(work) is int and swarm.tasks(message=work)[0]['agent'] == 'qa'",
     )
     .await;
@@ -1328,7 +1370,7 @@ assert type(work) is int and swarm.tasks(message=work)[0]['agent'] == 'qa'",
 swarm.remove(qa)
 assert swarm.owners('review') == [] and swarm.owners('patch') == ['fixer']
 assert swarm.find() == {'fixer':'Patch'}
-swarm.post('fix now', to='fixer', topic='review', urgent=True)
+swarm.submit('fix now', to='fixer', topic='review', urgent=True)
 assert fixer.name == 'fixer'",
     )
     .await;
@@ -1367,8 +1409,17 @@ async fn swarm_malformed_args_preserve_python_and_subagent_handles_stay_live() {
         "sentinel = 42
 w = subagents.create('w')
 swarm.add(w)
+for obsolete in (lambda: swarm.post('hi', to='w'), lambda: swarm.submit('review', 'hi')):
+    try: obsolete()
+    except TypeError: pass
+    else: raise AssertionError('expected TypeError')
 for bad in (
-    lambda: swarm.post('hi', to='w', urgent=1),
+    lambda: setattr(swarm, 'objective', ' '),
+    lambda: setattr(swarm, 'objective', 'x'*8192),
+    lambda: swarm.submit('hi'),
+    lambda: swarm.submit('hi', to=[], topic='review'),
+    lambda: swarm.submit('hi', topic='review', urgent=True),
+    lambda: swarm.submit('hi', to='w', urgent=1),
     lambda: swarm.tasks(pending=1),
     lambda: swarm.tasks(message='1'),
     lambda: swarm.tasks(message=True),
@@ -1448,7 +1499,7 @@ async fn swarm_usage_rolls_up_and_fork_clones_agents_and_board_independently() {
         &root,
         "api = subagents.create('api', role='API work')
 swarm.add(api)
-first_post = swarm.post('build endpoint', to='api')",
+first_post = swarm.submit('build endpoint', to='api')",
     )
     .await;
     idle(&root).await;
@@ -1471,7 +1522,7 @@ first_post = swarm.post('build endpoint', to='api')",
         "assert 'api' in swarm.find()
 posts = swarm.read()
 assert len(posts) == 1 and posts[0]['text'] == 'build endpoint'
-second_post = swarm.post('fork follow-up', to='api')
+second_post = swarm.submit('fork follow-up', to='api')
 assert second_post > posts[0]['id']",
     )
     .await;
@@ -1516,7 +1567,7 @@ async fn forked_worker_has_a_distinct_provider_session_that_survives_resume() {
         "a = subagents.create('api')
 swarm.add(a)
 swarm.add(a, topic='work')
-swarm.post('start', to='api')",
+swarm.submit('start', to='api')",
     )
     .await;
     idle(&root).await;
@@ -1557,7 +1608,7 @@ swarm.post('start', to='api')",
             &branch,
             &format!(
                 "assert swarm.owners('work') == ['api']
-swarm.post('{post}', to='api')"
+swarm.submit('{post}', to='api')"
             ),
         )
         .await;
@@ -1614,7 +1665,7 @@ async fn fork_waits_for_agent_work_and_accepts_idle_members() {
     let prepare = || delegation_opener(&dir).prepare(root.settings().clone(), Current::default());
     let blocked = prepare().await.unwrap();
     let allowed = prepare().await.unwrap();
-    run(&root, "swarm.post('first', to='api')").await;
+    run(&root, "swarm.submit('first', to='api')").await;
     let result = blocked
         .fork(root.cache_key.clone(), root.context.clone())
         .await;
@@ -1650,12 +1701,12 @@ async fn check_batch_usage(queued: bool) {
         vec![Reply::text("ready"), first, second, Reply::text("root")],
     )
     .await;
-    run(&root, "swarm.post('first', to='api')").await;
+    run(&root, "swarm.submit('first', to='api')").await;
     if !queued {
         release.notify_one();
         idle(&root).await;
     }
-    run(&root, "swarm.post('second', to='api')").await;
+    run(&root, "swarm.submit('second', to='api')").await;
     if queued {
         release.notify_one();
     }
@@ -1801,14 +1852,14 @@ async fn ownership_removal_reassigns_stranded_work() {
 b = subagents.create('beta')
 swarm.add(a, b)
 swarm.add(a, b, topic='work')
-swarm.post('one', to='alpha')",
+swarm.submit('one', to='alpha')",
     )
     .await;
     let agents = root.context.agents().unwrap();
     working_on_job(agents, "alpha").await;
-    run(&root, "swarm.post('two',to='beta')").await;
+    run(&root, "swarm.submit('two',to='beta')").await;
     working_on_job(agents, "beta").await;
-    run(&root, "swarm.submit('work','third')\na.stop()").await;
+    run(&root, "swarm.submit('third',topic='work')\na.stop()").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while agents.active() != 1 {
             agents.changed().await;
@@ -1854,7 +1905,7 @@ async fn failed_result_recovery_reassigns_waiting_work() {
     db.execute_batch("CREATE TRIGGER reject_result BEFORE UPDATE ON tasks WHEN new.state IN ('completed','failed') BEGIN SELECT RAISE(ABORT, 'cannot write'); END;").unwrap();
     run(
         &root,
-        "swarm.post('first',to='api')\nswarm.submit('work','second')",
+        "swarm.submit('first',to='api')\nswarm.submit('second',topic='work')",
     )
     .await;
     release.notify_one();
@@ -1885,7 +1936,7 @@ async fn cancelled_followup_preserves_completion_wake() {
     .await;
     run(
         &root,
-        "swarm.post('first', to='api')\nswarm.post('second', to='api')",
+        "swarm.submit('first', to='api')\nswarm.submit('second', to='api')",
     )
     .await;
     release.notify_one();

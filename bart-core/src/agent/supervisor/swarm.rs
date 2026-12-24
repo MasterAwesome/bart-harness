@@ -104,6 +104,10 @@ pub(crate) enum Request {
         topic: Option<String>,
     },
     Identity,
+    Objective,
+    SetObjective {
+        text: Option<String>,
+    },
     Find {
         query: String,
         after: String,
@@ -214,11 +218,11 @@ impl AgentSupervisor {
         id: u64,
         name: &str,
     ) -> std::result::Result<Option<Arc<str>>, String> {
-        let (topic, related) = self.boards.run(move |db| store::start(db, id)).await?;
+        let (topic, brief) = self.boards.run(move |db| store::start(db, id)).await?;
         let mut roster = self.roster();
         roster.directory.update(topic.as_deref(), 0);
         self.changed.notify_one();
-        let intro = roster.directory.team.introduction(name, &related);
+        let intro = roster.directory.team.introduction(name, &brief);
         let previous = roster
             .workers
             .get(name)
@@ -256,6 +260,11 @@ impl AgentSupervisor {
             }
             Request::Remove { members, topic } if sender.is_none() => {
                 self.membership(db, &members, topic.as_deref(), true)
+            }
+            Request::Objective => Ok(json!(store::objective(db)?)),
+            Request::SetObjective { text } if sender.is_none() => {
+                store::set_objective(db, text.as_deref())?;
+                Ok(Value::Null)
             }
             Request::Topics { after, limit } => store::names(db, List::Topics, &after, limit),
             Request::Owners {

@@ -5,7 +5,45 @@ use std::{
     sync::Arc,
 };
 
-pub(super) const PREVIEW: usize = 12;
+const INTRO_BYTES: usize = 8 * 1024;
+
+pub(super) struct Brief {
+    objective: Option<String>,
+    topics: Option<String>,
+    count: usize,
+}
+
+impl Brief {
+    pub(super) fn new(objective: Option<String>) -> Self {
+        Self {
+            objective,
+            topics: Some(String::new()),
+            count: 0,
+        }
+    }
+
+    pub(super) fn add_topic(&mut self, topic: &str) {
+        self.count += 1;
+        if let Some(names) = &mut self.topics {
+            if !names.is_empty() {
+                names.push_str(", ");
+            }
+            if names.len() + topic.len() > INTRO_BYTES {
+                self.topics = None;
+            } else {
+                names.push_str(topic);
+            }
+        }
+    }
+}
+
+fn append_profile(text: &mut String, name: &str, role: Option<&str>) {
+    text.push_str(name);
+    if let Some(role) = role {
+        text.push_str(": ");
+        text.push_str(role);
+    }
+}
 
 #[derive(Default)]
 pub(in crate::agent::supervisor) struct Team {
@@ -80,36 +118,50 @@ impl Team {
         }
     }
 
-    pub(super) fn introduction(&self, name: &str, related: &[String]) -> String {
-        let mut intro = json!({"you": name, "role": self.profiles.get(name)});
-        let small = self.profiles.len() <= PREVIEW;
-        let mut peers = serde_json::Map::new();
-        let mut room = 1536;
-        let mut full = small;
-        let mut add = |peer: &str, role: &Option<Arc<str>>| {
-            if name == peer || peers.contains_key(peer) {
-                return;
-            }
-            let size = peer.len() + role.as_ref().map_or(0, |s| s.len());
-            if size > room {
-                full = false;
-                return;
-            }
-            room -= size;
-            peers.insert(peer.to_owned(), json!(role));
-        };
-        if small {
-            for (peer, role) in &self.profiles {
-                add(peer, role);
-            }
+    pub(super) fn introduction(&self, name: &str, brief: &Brief) -> String {
+        let mut intro = String::from("Swarm");
+        if let Some(goal) = &brief.objective {
+            intro.push_str("\nObjective: ");
+            intro.push_str(goal);
+        }
+        let role = self.profiles.get(name).and_then(Option::as_deref);
+        let team_hint = format!("\nTeam: {} workers (swarm.find())", self.profiles.len());
+        let topic_hint = format!("\nTopics: {} owned (swarm.topics())", brief.count);
+        intro.push_str("\nYou: ");
+        let reserved = role.map_or(0, |r| r.len() + 2) + team_hint.len() + topic_hint.len();
+        let identity = if intro.len() + name.len() + reserved <= INTRO_BYTES {
+            name
         } else {
-            for peer in related {
-                if let Some(role) = self.profiles.get(peer.as_str()) {
-                    add(peer, role);
-                }
+            "swarm.me"
+        };
+        append_profile(&mut intro, identity, role);
+        if brief.count > 0 {
+            if let Some(topics) = &brief.topics
+                && intro.len() + "\nTopics: ".len() + topics.len() + team_hint.len() <= INTRO_BYTES
+            {
+                intro.push_str("\nTopics: ");
+                intro.push_str(topics);
+            } else {
+                intro.push_str(&topic_hint);
             }
         }
-        intro[if full { "teammates" } else { "related" }] = Value::Object(peers);
-        format!("Swarm team: {intro}")
+        if self.profiles.len() <= 1 {
+            return intro;
+        }
+        let start = intro.len();
+        intro.push_str("\nTeam:");
+        for (peer, role) in &self.profiles {
+            if peer.as_ref() == name {
+                continue;
+            }
+            intro.push_str("\n  ");
+            append_profile(&mut intro, peer, role.as_deref());
+            if intro.len() > INTRO_BYTES {
+                intro.truncate(start);
+                intro.push_str(&team_hint);
+                break;
+            }
+        }
+        intro
     }
 }

@@ -104,7 +104,7 @@ impl Content {
                 .take(shown_recipients(self.width, item.to.len()))
             {
                 header.push(Span::styled(
-                    format!(" @{}", Clean::new(name)),
+                    format!(" {}", Clean::new(name)),
                     t.style(Ink::BrandAlt),
                 ));
             }
@@ -434,7 +434,7 @@ impl Board {
         if reading {
             let person = self.participant().map_or_else(String::new, |name| {
                 format!(
-                    " @{}",
+                    " {}",
                     text::clip_end(&Clean::new(name), usize::from(width / 4))
                 )
             });
