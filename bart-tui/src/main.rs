@@ -138,6 +138,9 @@ async fn run(invocation: Invocation, temporary_root: Option<&Path>) -> Result<()
             }
             let mut failures = Vec::new();
             for provider in provider::all(&config)? {
+                if provider.auth() == Auth::External && !provider::claude_code_available().await {
+                    continue;
+                }
                 if let Err(error) = list_models(&client, &store, &provider, false).await {
                     failures.push(format!("{}: {error}", provider.name()));
                 }
