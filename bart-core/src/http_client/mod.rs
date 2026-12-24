@@ -1,4 +1,4 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{error::Error, sync::LazyLock, time::Duration};
 
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::{Client, ClientBuilder, Url, redirect::Policy};
@@ -12,11 +12,11 @@ pub(crate) use chatgpt_cookies::{
 pub const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn new() -> Result<Client, String> {
-    build(Client::builder())
+    build(Client::builder)
 }
 
 pub(crate) fn oauth() -> Result<Client, String> {
-    build(Client::builder().timeout(TOKEN_REQUEST_TIMEOUT))
+    build(|| Client::builder().timeout(TOKEN_REQUEST_TIMEOUT))
 }
 
 // Read once, like reqwest, so both see the same proxy settings.
@@ -28,9 +28,26 @@ pub fn proxied(url: &Url) -> bool {
         .is_ok_and(|uri| PROXY.intercept(&uri).is_some())
 }
 
-fn build(builder: ClientBuilder) -> Result<Client, String> {
+fn build(builder: impl Fn() -> ClientBuilder) -> Result<Client, String> {
     LazyLock::force(&PROXY);
-    let redirects = Policy::custom(|attempt| {
+    let client = || builder().redirect(redirects());
+    client()
+        .build()
+        .or_else(|error| {
+            if error.source().is_some_and(<dyn Error>::is::<rustls::Error>) {
+                client().tls_certs_only([]).build()
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|error| match error.source() {
+            Some(cause) => format!("cannot create HTTP client: {error}: {cause}"),
+            None => format!("cannot create HTTP client: {error}"),
+        })
+}
+
+fn redirects() -> Policy {
+    Policy::custom(|attempt| {
         let target = attempt.url();
         let same_origin = attempt.previous().first().is_some_and(|origin| {
             target.scheme() == origin.scheme()
@@ -44,11 +61,7 @@ fn build(builder: ClientBuilder) -> Result<Client, String> {
         } else {
             attempt.follow()
         }
-    });
-    builder
-        .redirect(redirects)
-        .build()
-        .map_err(|error| format!("cannot create HTTP client: {error}"))
+    })
 }
 
 #[cfg(test)]
