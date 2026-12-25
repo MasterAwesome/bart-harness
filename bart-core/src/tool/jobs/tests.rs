@@ -38,7 +38,7 @@ async fn finished_jobs_keep_their_result_when_background_jobs_are_released() {
     assert_eq!(context.jobs.settled().await, Cleanup::Settled);
     context.jobs.keep_background().await.unwrap();
     assert_eq!(
-        context.jobs.snapshot(started.id, &context).await.unwrap()["return_code"],
+        context.jobs.snapshot(started.id, &context).await.unwrap()["returncode"],
         7
     );
     let notices = context.jobs.take_notifications();
@@ -414,7 +414,7 @@ async fn a_failed_raw_stream_preserves_program_diagnostics_and_the_saved_log() {
     assert!(!note.text.contains("log unavailable"));
     assert!(!note.text.contains("cannot save stream"));
     let snapshot = context.jobs.snapshot(id, &context).await.unwrap();
-    assert_eq!(snapshot["return_code"], 4);
+    assert_eq!(snapshot["returncode"], 4);
     assert!(snapshot["stderr_file"]["incomplete"].is_string());
     assert_eq!(snapshot["output_file"]["completeness"], "complete");
 }

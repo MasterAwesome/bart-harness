@@ -242,7 +242,7 @@ fn types(autonomous: bool) -> String {
     format!(
         r#""""For r = run(...), r.stdout and r.stderr are text; r.output combines both. Incomplete or invalid UTF-8 raises BartError.
 For raw bytes use r.output_file.path.read_bytes(). stdout_file, stderr_file and output_file each have .path and .incomplete (reason or None).
-r.return_code is negative for signals. r.outcome is {{"exit": n}}, {{"signal": n}}, "killed" or "unknown". Both are None while running. bool(r) tests exit 0 and raises while running.
+r.returncode is negative for signals. r.outcome is {{"exit": n}}, {{"signal": n}}, "killed" or "unknown". Both are None while running. bool(r) tests exit 0 and raises while running.
 Also: r.timed_out (bool), r.retained_job (id or None), r.cleanup_error (str or None)."""
 
 class Job(Result):

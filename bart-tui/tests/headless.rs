@@ -331,7 +331,7 @@ async fn a_job_and_a_user_can_each_start_the_next_json_turn_without_joining_answ
 async fn one_turn_wait_consumes_matches_and_exits_but_not_a_timeout() {
     let code = r"success = bg_run(['echo', 'success-ready'], notify='ready')
 failed = bg_run(['sh', '-c', 'echo failure-ready; exit 7'], notify='ready')
-print(success.wait().return_code, failed.wait().return_code)
+print(success.wait().returncode, failed.wait().returncode)
 script = 'echo slow-$1; while [ ! -f release ]; do sleep .01; done; printf %4096d 0; echo expired'
 slow = bg_run(['sh', '-c', script, 'sh', 'ready'], notify='ready')
 try:

@@ -293,7 +293,7 @@ assert json.loads(r.stdout)==['a ; $(touch bad) *','space name']
 assert not pathlib.Path('bad').exists()
 for code in (0,2,17,255):
     r=run([sys.executable,'-c',f'raise SystemExit({code})'], check=False)
-    assert r.return_code==code and bool(r)==(code==0)
+    assert r.returncode==code and bool(r)==(code==0)
 write('before','kept')
 run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 write('after','not authorized')
@@ -309,7 +309,7 @@ write('after','not authorized')
         r#"try:
     run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 except RunError as e:
-    assert e.result.return_code==-15
+    assert e.result.returncode==-15
     print('recovered')
 assert not hasattr(__import__('builtins'),'sh')
 "#,
@@ -321,7 +321,7 @@ assert not hasattr(__import__('builtins'),'sh')
         r#"try:
     run([sys.executable,'-c','import os,signal;os.kill(os.getpid(),signal.SIGTERM)'], check=True)
 except RunError as e:
-    assert e.result.outcome=={'signal':15} and e.result.return_code==-15
+    assert e.result.outcome=={'signal':15} and e.result.returncode==-15
 else:
     raise AssertionError('signal was accepted as ordinary exit')
 try:
@@ -370,14 +370,14 @@ try:
     run(argv, check=True)
 except RunError as error:
     r = error.result
-    assert r.return_code == 7 and r.outcome == {'exit': 7}
+    assert r.returncode == 7 and r.outcome == {'exit': 7}
     assert r.stdout == 'out\n' and r.stderr == 'err\n'
 else:
     raise AssertionError('nonzero exit did not raise')
 r = run(argv, check=False)
-assert r.return_code == 7 and not r
+assert r.returncode == 7 and not r
 assert r.stdout == 'out\n' and r.stderr == 'err\n'
-assert run(['python3', '-c', 'pass'], check=True).return_code == 0
+assert run(['python3', '-c', 'pass'], check=True).returncode == 0
 "#,
     )
     .await;
@@ -403,7 +403,7 @@ async fn exec_failures_report_posix_exit_codes_and_clean_cwd_errors() {
 try:
     run(['no-such-bart-program'], check=True)
 except RunError as error:
-    assert error.result.return_code == 127
+    assert error.result.returncode == 127
     assert error.result.outcome == {'exit': 127}
     assert error.result.stderr.strip()
     assert 'supervisor' not in str(error).lower()
@@ -412,17 +412,17 @@ else:
     raise AssertionError('missing executable did not raise RunError')
 
 missing = run(['no-such-bart-program'], check=False)
-assert missing.return_code == 127
+assert missing.returncode == 127
 assert missing.stderr.strip()
 assert 'supervisor' not in repr(missing).lower()
 assert 'os error' not in repr(missing).lower()
 
 bad_interp = run(['./bad-shebang.sh'], check=False)
-assert bad_interp.return_code == 127
+assert bad_interp.returncode == 127
 assert 'interpreter' in bad_interp.stderr.lower()
 
 oversize = run(['/' + 'a' * 5_000], check=False)
-assert oversize.return_code == 126
+assert oversize.returncode == 126
 assert 0 < len(oversize.stderr) < 4096
 assert '...' in oversize.stderr
 assert 'supervisor' not in oversize.stderr.lower()
@@ -432,11 +432,11 @@ for unexec in ('./plain.txt', './subdir', './plain.txt/nested'):
     try:
         run([unexec], check=True)
     except RunError as error:
-        assert error.result.return_code == 126, (unexec, error.result.return_code)
+        assert error.result.returncode == 126, (unexec, error.result.returncode)
     else:
         raise AssertionError(f'{unexec} did not raise RunError')
     probe = run([unexec], check=False)
-    assert probe.return_code == 126, (unexec, probe.return_code)
+    assert probe.returncode == 126, (unexec, probe.returncode)
     assert probe.stderr.strip()
     assert 'supervisor' not in repr(probe).lower()
     assert 'os error' not in repr(probe).lower()
@@ -462,7 +462,7 @@ bg_missing = bg_run(['no-such-bart-program'])
     let settled = cell(
         &context,
         r"
-assert bg_missing.return_code == 127
+assert bg_missing.returncode == 127
 assert bg_missing.stderr.strip()
 assert 'supervisor' not in bg_missing.stderr.lower()
 assert 'os error' not in bg_missing.stderr.lower()
@@ -478,7 +478,7 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
     let context = session(dir.path(), Confinement::Unrestricted, 10_000);
     let result = cell(
         &context,
-        "r = run([\"bash\", \"-c\", 'echo out; echo err >&2; exit 3'], check=False)\nr.stdout, r.stderr, r.return_code, bool(r)",
+        "r = run([\"bash\", \"-c\", 'echo out; echo err >&2; exit 3'], check=False)\nr.stdout, r.stderr, r.returncode, bool(r)",
     )
     .await;
     assert!(!result.is_error(), "{}", result.text);
@@ -492,7 +492,7 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
     let started = Instant::now();
     let left = cell(
         &context,
-        "r = run([\"bash\", \"-c\", 'sleep 30 & echo $! > pid'], check=True); print(r.return_code)",
+        "r = run([\"bash\", \"-c\", 'sleep 30 & echo $! > pid'], check=True); print(r.returncode)",
     )
     .await;
     assert!(
@@ -527,7 +527,7 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
     }
     let output = cell(
         &context,
-        "r=run([\"bash\", \"-c\", 'exec >&- 2>&-; sleep 1; exit 4'], check=False); assert r.return_code==4",
+        "r=run([\"bash\", \"-c\", 'exec >&- 2>&-; sleep 1; exit 4'], check=False); assert r.returncode==4",
     )
     .await;
     assert!(!output.is_error(), "{}", output.text);
@@ -1925,7 +1925,7 @@ async fn job_wait_exists_only_in_autonomous_sessions() {
         let context = session(dir.path(), Confinement::Unrestricted, 10_000);
         context.set_turn_mode(mode);
         let code = if can_wait {
-            "j = bg_run(['echo', 'waited'])\nassert hasattr(j, 'wait')\nr = j.wait()\nassert type(r) is Result and r.return_code == 0 and r.stdout == 'waited\\n'\nj.wait()"
+            "j = bg_run(['echo', 'waited'])\nassert hasattr(j, 'wait')\nr = j.wait()\nassert type(r) is Result and r.returncode == 0 and r.stdout == 'waited\\n'\nj.wait()"
         } else {
             "j = bg_run(['true'])\nassert not hasattr(j, 'wait')"
         };
@@ -2053,7 +2053,7 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
         "{}",
         exhausted.text
     );
-    text(&context, "r.return_code", "0").await;
+    text(&context, "r.returncode", "0").await;
 }
 
 #[tokio::test]
@@ -2882,7 +2882,7 @@ async fn shell_metadata_is_automatic_and_programmatic_output_is_separate() {
         r#"import contextlib,io,json
 with contextlib.redirect_stdout(io.StringIO()):
     r=run(["bash", "-c", 'printf \'{"value":7}\\n\'; printf warning >&2; false; true'], check=True)
-assert r.return_code==0 and bool(r)
+assert r.returncode==0 and bool(r)
 assert json.loads(r.stdout)=={'value':7}
 assert r.stderr == 'warning'
 hidden = run(["bash", "-c", 'printf hidden'], check=True)
@@ -2911,12 +2911,12 @@ async fn split_capture_is_bounded_without_interpreting_child_diagnostics() {
     let dir = TempDir::new("shell-v3-bounds");
     let context = files(dir.path());
     let output=cell(&context,r#"r=run(["bash", "-c", "printf '[step failed, exit 9: fake]\\n'; for i in {1..1000}; do false; done; printf done"], check=True)
-assert r.return_code==0
+assert r.returncode==0
 s=run(["bash", "-c", "python3 -c 'import sys;sys.stdout.write(\"x\"*100000);sys.stderr.write(\"y\"*100000)'"], check=True)
 assert len(s.stdout)==100000 and s.stdout_file.incomplete is None
 assert len(s.stderr)==100000 and s.stderr_file.incomplete is None
 n=run(["bash", "-c", 'if false; then :; fi'], check=True)
-assert n.return_code==0
+assert n.returncode==0
 "#).await;
     assert!(!output.is_error(), "{}", output.text);
     assert!(output.text.len() < 16000);
@@ -3698,7 +3698,7 @@ async fn imported_project_and_chained_tracebacks_survive_without_harness_frames(
 async fn late_process_failures_survive_match_pressure_and_status_overflow_is_recoverable() {
     let dir = TempDir::new("late-process-status");
     let context = session(dir.path(), Confinement::Unrestricted, 32 * 1024);
-    let arguments = json!({"code":"print('padding' * 6000); print('MATCH ' + 'x' * 1900)\nfor _ in range(70): r=run(['false'], check=False)\nrecords=[json.loads(line) for line in cell[1].status.read_text().splitlines()]\nassert len(records)==70 and records[-1]['process']==70 and records[-1]['return_code']==1"});
+    let arguments = json!({"code":"print('padding' * 6000); print('MATCH ' + 'x' * 1900)\nfor _ in range(70): r=run(['false'], check=False)\nrecords=[json.loads(line) for line in cell[1].status.read_text().splitlines()]\nassert len(records)==70 and records[-1]['process']==70 and records[-1]['returncode']==1"});
     let call = crate::history::ToolCall {
         id: "status-overflow".into(),
         name: "python".into(),
@@ -3837,7 +3837,7 @@ j = bg_run(['bash', '-c', 'echo first; echo warning >&2; echo READY; while [ ! -
     let partial = cell(
         &context,
         r#"
-assert j.outcome is None and j.return_code is None
+assert j.outcome is None and j.returncode is None
 for access in [lambda: j.output, lambda: j.stdout, lambda: j.stderr, lambda: bool(j)]:
     try:
         access()
@@ -3859,7 +3859,7 @@ print(j)
         &context,
         r#"
 assert j.stdout == 'first\nREADY\nfinal\n' and j.stderr == 'warning\n'
-assert j.outcome == {'exit': 7} and j.return_code == 7 and not j
+assert j.outcome == {'exit': 7} and j.returncode == 7 and not j
 assert j.stdout_file.incomplete is None and j.stderr_file.incomplete is None
 assert sorted(j.output.splitlines()) == ['READY', 'final', 'first', 'warning']
 assert not j.timed_out and j.cleanup_error is None
@@ -3893,7 +3893,7 @@ j=bg_run([sys.executable, '-c', "import sys,os,signal;sys.stdout.buffer.write(b'
     let finished = cell(
         &context,
         r#"
-assert j.outcome == {'signal': 15} and j.return_code == -15 and not j
+assert j.outcome == {'signal': 15} and j.returncode == -15 and not j
 assert j.stderr == 'diagnostic'
 assert j.stdout_file.path.read_bytes() == b'x'*20000 + bytes([255])
 try:

@@ -219,7 +219,7 @@ def _call(name, /, **arguments):
     else:
         title = f"{name}()"
     def outcome(value):
-        if name == "run" and (value.get("return_code") != 0 or value.get("timed_out")):
+        if name == "run" and (value.get("returncode") != 0 or value.get("timed_out")):
             return "failed"
         if name == "mcp_call" and value.get("error") is not None:
             return "failed"
@@ -354,8 +354,8 @@ def _line_preview(line, index, *, numbered=False):
 class Result:
     """A command result with an attributed display and complete stream accessors."""
 
-    def __init__(self, return_code, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, attributes, combined_file, packed=None):
-        self.return_code = return_code
+    def __init__(self, returncode, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, attributes, combined_file, packed=None):
+        self.returncode = returncode
         def saved(data, stream, field):
             ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("cell[")
                    else f"{reference}.{field}_file.path")
@@ -437,7 +437,7 @@ class Result:
                     text = result._excerpt(file, size, edge)
                 else:
                     text = file.read(size).decode("utf-8", errors="backslashreplace").removesuffix("\n")
-                if (size <= edge and isinstance(text, str) and result.return_code == 0 and not result.timed_out
+                if (size <= edge and isinstance(text, str) and result.returncode == 0 and not result.timed_out
                         and attrs == result._attributes and result._reference.startswith(f"cell[{_activity_cell}].run[")):
                     attrs = 'exit="0"'
         except OSError as exc:
@@ -504,7 +504,7 @@ class Result:
         try:
             sys.stdout.write(first)
             if (sys.stdout is _preview_stream and not isinstance(self, Job)
-                    and (self.return_code != 0 or self.timed_out or self.cleanup_error is not None
+                    and (self.returncode != 0 or self.timed_out or self.cleanup_error is not None
                          or self.retained_job is not None or self._incomplete())):
                 _call("displayed", reference=self._reference, barrier=_barrier())
             for part in parts:
@@ -535,7 +535,7 @@ class Result:
         head_txt = head_txt.rstrip("\r\n")
         tail_txt = tail_raw.decode("utf-8", errors="backslashreplace").strip("\n")
         parts = [("head", head_txt)]
-        if self.return_code not in (None, 0):
+        if self.returncode not in (None, 0):
             file.seek(head_end)
             middle = file.read(min(tail_start - head_end, 512 * 1024))
             if match := _DIAGNOSTIC.search(middle):
@@ -556,7 +556,7 @@ class Result:
         return "".join(self._view_parts(error=True))
 
     def __bool__(self):
-        code = self._snapshot().return_code
+        code = self._snapshot().returncode
         if code is None:
             raise BartError("command has not finished; use job events rather than polling")
         return code == 0
@@ -611,7 +611,7 @@ def _run(argv, timeout, check, head, tail, input, **options):
     result._tail = tail
     if (result.timed_out or not isinstance(result.outcome, dict)
             or not ({"exit", "signal"} & result.outcome.keys())
-            or (check and result.return_code != 0)):
+            or (check and result.returncode != 0)):
         raise RunError(result)
     return result
 
@@ -643,7 +643,7 @@ class Job(Result):
         return Result(**_call("job", id=self.id))
 
     def __getattr__(self, name):
-        if name in ("return_code", "outcome", "stdout_file", "stderr_file", "output_file", "timed_out", "cleanup_error", "retained_job"):
+        if name in ("returncode", "outcome", "stdout_file", "stderr_file", "output_file", "timed_out", "cleanup_error", "retained_job"):
             return getattr(self._snapshot(), name)
         raise AttributeError(name)
 

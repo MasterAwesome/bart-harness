@@ -21,7 +21,7 @@ for mode in ['keep', 'cancel']:
         code = (
             "import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('python.sock')\ns.listen()\n"
             "b = bg_run(['python3','-c'," + repr(child_code) + "])\n"
-            "f = bg_run(['bash','-c','echo finite'])\nf.wait()\nassert f.return_code == 0\n"
+            "f = bg_run(['bash','-c','echo finite'])\nf.wait()\nassert f.returncode == 0\n"
             "import pathlib,time\nwhile not pathlib.Path('pid').exists(): time.sleep(.01)"
         )
         class Handler(http.server.BaseHTTPRequestHandler):

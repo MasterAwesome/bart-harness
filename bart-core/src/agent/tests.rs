@@ -5611,7 +5611,7 @@ checks.wait()";
             Reply::python("build", &json!({"code":code})),
             Reply::python(
                 "again",
-                &json!({"code":"assert checks.return_code == 0\nchecks.wait()"}),
+                &json!({"code":"assert checks.returncode == 0\nchecks.wait()"}),
             ),
             Reply::python("failed", &json!({"code":"raise ValueError(123 * 100)"})),
             Reply::text("build failed"),

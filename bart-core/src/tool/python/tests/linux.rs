@@ -55,7 +55,7 @@ async fn a_jail_without_network_reaches_no_host_service_and_no_web_search() {
         "import socket\n\
          def reaches():\n    try:\n        socket.create_connection(('127.0.0.1', {port}), 2).close()\n        return True\n    except OSError:\n        return False\n\
          def searches():\n    try:\n        return callable(web_search)\n    except NameError:\n        return 'absent'\n\
-         child = run([\"python3\", \"-c\", \"import socket; socket.create_connection((\\\"127.0.0.1\\\", {port}), 2)\"], check=False).return_code == 0\n\
+         child = run([\"python3\", \"-c\", \"import socket; socket.create_connection((\\\"127.0.0.1\\\", {port}), 2)\"], check=False).returncode == 0\n\
          print(reaches(), child, searches() == 'absent')"
     );
     for (network, expected) in [
@@ -134,14 +134,14 @@ program = 'from pathlib import Path; import os; assert os.getcwd() == "/etc"; Pa
 run(['python3', '-c', program], cwd='/etc', check=True)
 j = bg_run(['python3', '-c', program], cwd='/etc')
 r = run(['python3', '-c', 'from pathlib import Path; Path("config").write_text("bad")'], cwd=base/'.git', check=False)
-assert r.return_code != 0
+assert r.returncode != 0
 assert (base/'.git/config').read_text() == 'protected'
 "#).await;
     assert!(!output.is_error(), "{}", output.text);
     time::timeout(Duration::from_secs(5), context.jobs.wake_ready())
         .await
         .unwrap();
-    text(&context, "assert j.return_code == 0", "").await;
+    text(&context, "assert j.returncode == 0", "").await;
     assert_eq!(
         fs::read_to_string(dir.path().join("allowed")).unwrap(),
         "ok"
@@ -160,7 +160,7 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     );
     let adopted = cell(
         &context,
-        "r = run([\"bash\", \"-c\", 'sleep 30 >/dev/null 2>&1 & exit 7'], check=False)\nassert r.return_code == 7, r.return_code\nprint(r)",
+        "r = run([\"bash\", \"-c\", 'sleep 30 >/dev/null 2>&1 & exit 7'], check=False)\nassert r.returncode == 7, r.returncode\nprint(r)",
     )
     .await;
     assert!(
@@ -178,7 +178,7 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     assert_eq!(context.jobs.running_count(), 0);
     let exit = cell(
         &context,
-        "saved=42; r=run([\"bash\", \"-c\", 'exit 3'], check=False); assert r.return_code==3",
+        "saved=42; r=run([\"bash\", \"-c\", 'exit 3'], check=False); assert r.returncode==3",
     )
     .await;
     assert!(!exit.is_error(), "{}", exit.text);

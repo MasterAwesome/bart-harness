@@ -52,7 +52,7 @@ pub(super) struct Process {
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(in crate::tool) struct ProgramResult {
-    #[serde(rename = "return_code")]
+    #[serde(rename = "returncode")]
     pub(in crate::tool) code: i32,
     pub(in crate::tool) output_file: SavedArtifact,
     pub(in crate::tool) stdout_file: SavedStream,

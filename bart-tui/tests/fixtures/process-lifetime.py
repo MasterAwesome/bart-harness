@@ -27,9 +27,9 @@ with tempfile.TemporaryDirectory(prefix="bart-owner-death-") as directory:
     command = f"python3 -c {json.dumps(daemon)} >/dev/null 2>&1 & until [ -s daemon-pid ]; do sleep .01; done; exit 5"
     code = f"""for i in range(64):
     r = run(['bash','-c',f'printf fast; exit {{i % 8}}'], check=False)
-    assert r.return_code == i % 8 and r.stdout.strip() == 'fast', (r.return_code, r.stdout)
+    assert r.returncode == i % 8 and r.stdout.strip() == 'fast', (r.returncode, r.stdout)
 r = run(['bash','-c',{command!r}], check=False)
-assert r.return_code == 5 and r.retained_job is not None, (r.return_code, r.retained_job)
+assert r.returncode == 5 and r.retained_job is not None, (r.returncode, r.retained_job)
 import subprocess, sys
 p = subprocess.Popen([sys.executable, '-c', "import os,time; open('python-pid','w').write(str(os.getpid())); time.sleep(60)"], start_new_session=sys.platform == 'linux', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 while not pathlib.Path('python-pid').exists(): time.sleep(.01)

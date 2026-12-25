@@ -376,7 +376,7 @@ impl Jobs {
         job.background = true;
         let [stdout_file, stderr_file, combined_file] = process.saved_streams(&collector);
         job.capture = Some(serde_json::json!({
-            "return_code": null, "outcome": null, "timed_out": false, "attributes": format!(r#"id="{id}" state="running""#),
+            "returncode": null, "outcome": null, "timed_out": false, "attributes": format!(r#"id="{id}" state="running""#),
             "reference": super::output::CommandName::Job(id).reference(),
             "cleanup_error": null, "retained_job": null,
             "output_file": collector.saved(), "stdout_file": stdout_file, "stderr_file": stderr_file, "combined_file": combined_file,

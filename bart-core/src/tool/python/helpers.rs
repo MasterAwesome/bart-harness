@@ -198,7 +198,7 @@ pub(super) async fn finish(
         Ok(Helped::JobWaited(id, value)) => {
             if !effects.waited_jobs.contains(&id) {
                 effects.waited_jobs.push(id);
-                if value["return_code"] != 0
+                if value["returncode"] != 0
                     && let Some(attributes) = value["attributes"].as_str()
                 {
                     effects
@@ -210,7 +210,7 @@ pub(super) async fn finish(
         }
         Ok(Helped::Program(name, result)) => {
             effects.jobs.extend(result.adopted);
-            let mut summary = json!({"process": effects.processes, "return_code": result.code});
+            let mut summary = json!({"process": effects.processes, "returncode": result.code});
             if !matches!(result.outcome, crate::history::JobOutcome::Exit(_)) {
                 summary["outcome"] = json!(result.outcome);
             }
