@@ -5066,7 +5066,6 @@ async fn subagents_python_lifecycle_and_notifications() {
     for index in [0, 3, 5] {
         let instructions = requests[index]["messages"][0]["content"].as_str().unwrap();
         assert!(!instructions.contains("## Subagents"));
-        assert!(instructions.contains("Be concise."));
         let tools = requests[index]["tools"].to_string();
         assert!(!tools.contains("class subagents"));
         assert!(tools.contains("def wait(self"));
