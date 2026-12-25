@@ -182,7 +182,7 @@ fn files(modes: crate::provider::Modalities) -> String {
     };
     format!(
         r#"def read(path, offset=1, limit=None):
-    """Preview: line|text or line:first-last|text for wide lines (1-based columns); returns the requested UTF-8 text (≤{data_mib} MiB). offset and limit count lines; negative offset from end. Missing: nearby names and None.{media}"""
+    """Preview and return UTF-8 text (≤{data_mib} MiB). offset is a 1-based line number; negative from end. limit counts lines. Missing: nearby names and None.{media}"""
 
 def edit(path, old=None, new=None, replace_all=None, within=None, *, edits=None):
     """Unique literal including whitespace, no line numbers. within=(first,last) inclusive; replace_all=True for all.

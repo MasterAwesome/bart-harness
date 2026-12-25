@@ -1063,26 +1063,24 @@ async fn read_returns_complete_raw_text_and_displays_bounded_views() {
     fs::write(dir.path().join("empty.txt"), "").unwrap();
     let context = files(dir.path());
     for (code, expected) in [
-        ("read('crlf.txt')", vec![(1, "a"), (2, "b")]),
+        (
+            "read('crlf.txt')",
+            "<read file=\"crlf.txt\">\na\nb\n</read>",
+        ),
         (
             "read('five.txt', offset=2, limit=2)",
-            vec![(2, "2"), (3, "3")],
+            "<read file=\"five.txt\" lines=\"2-3\">\n2\n3\n</read>",
         ),
-        ("read('five.txt', limit=2)", vec![(1, "1"), (2, "2")]),
-        ("read('five.txt', offset=5, limit=9)", vec![(5, "5")]),
+        (
+            "read('five.txt', limit=2)",
+            "<read file=\"five.txt\" lines=\"1-2\">\n1\n2\n</read>",
+        ),
+        (
+            "read('five.txt', offset=5, limit=9)",
+            "<read file=\"five.txt\" lines=\"5-5\">\n5\n</read>",
+        ),
     ] {
-        let output = cell(&context, code).await;
-        assert!(!output.is_error(), "{}", output.text);
-        let rows: Vec<_> = output
-            .text
-            .lines()
-            .filter_map(|row| {
-                let (number, text) = row.split_once('|')?;
-                Some((number.parse::<usize>().ok()?, text))
-            })
-            .collect();
-        assert_eq!(rows, expected, "{code}");
-        assert!(!output.text.contains('\r'));
+        text(&context, code, expected).await;
     }
     text(
         &context,
@@ -1106,13 +1104,13 @@ print('stored silently')"#,
     text(
         &context,
         "print(read('five.txt'))",
-        "<read file=\"five.txt\">\n1|1\n2|2\n3|3\n4|4\n5|5\n</read>",
+        "<read file=\"five.txt\">\n1\n2\n3\n4\n5\n</read>",
     )
     .await;
     text(
         &context,
         "for p in ['five.txt']:\n    print(read(p))",
-        "<read file=\"five.txt\">\n1|1\n2|2\n3|3\n4|4\n5|5\n</read>",
+        "<read file=\"five.txt\">\n1\n2\n3\n4\n5\n</read>",
     )
     .await;
     text(&context, "s = read('five.txt')\nprint(s)", "1\n2\n3\n4\n5").await;
@@ -1136,12 +1134,12 @@ print('stored silently')"#,
     .await;
     for (code, first) in [
         ("read('long.txt')", "1:1-768|"),
-        ("read('emoji.txt')", "1|"),
+        ("read('emoji.txt')", "🙂"),
     ] {
         let cut = cell(&context, code).await;
         assert!(!cut.is_error(), "{}", cut.text);
         assert!(
-            cut.text.contains(first) && cut.text.ends_with("2|end\n</read>"),
+            cut.text.contains(first) && cut.text.ends_with("\nend\n</read>"),
             "{}",
             cut.text
         );
@@ -1153,17 +1151,12 @@ print('stored silently')"#,
         r#"data = read('many.txt')
 assert len(data.splitlines()) == 3000
 assert data.endswith('αβγ' * 20 + '\n')
-view = repr(data)
-assert '3000|' in view
-assert view.endswith('αβγ' * 20 + '\n</read>')
-print('complete data; complete numbered representation')"#,
+assert repr(data) == '<read file="many.txt">\n' + data + '</read>'
+print('complete data; complete representation')"#,
     )
     .await;
     assert!(!output.is_error(), "{}", output.text);
-    assert_eq!(
-        output.text.trim(),
-        "complete data; complete numbered representation"
-    );
+    assert_eq!(output.text.trim(), "complete data; complete representation");
     let name = format!("control\n\u{202e}{}", "x".repeat(180));
     fs::write(dir.path().join(&name), "RIGHT").unwrap();
     let output = cell(
@@ -3033,7 +3026,7 @@ async fn previews_escape_metadata_not_source_or_program_output() {
     let name = crate::xml::attr(&file.replace('\n', "\\n"));
     assert_eq!(
         preview.text,
-        format!("<read file=\"{name}\">\n1|{raw}\n</read>\n<run exit=\"0\">\n{raw}\n</run>")
+        format!("<read file=\"{name}\">\n{raw}\n</read>\n<run exit=\"0\">\n{raw}\n</run>")
     );
 }
 
@@ -3060,7 +3053,7 @@ async fn read_and_command_previews_round_trip_and_close_before_paging() {
     assert!(preview.ends_with("\n</read>"), "{preview}");
     let kept = preview.strip_suffix("</read>").unwrap();
     let saved = fs::read_to_string(&clipped.saved.unwrap().path).unwrap();
-    assert!(saved.starts_with(kept) && saved.ends_with(&format!("200|{xml}\n</read>\n")));
+    assert!(saved.starts_with(kept) && saved.ends_with(&format!("\n{xml}\n</read>\n")));
     assert!(mixed.text.ends_with(r#"<run exit="0"/>"#));
     assert_eq!(mixed.text.matches(xml).count(), 2);
     let verified = cell(
@@ -3576,7 +3569,7 @@ async fn function_inventory_points_to_defining_cells_through_aliases_and_redefin
 }
 
 #[tokio::test]
-async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_view() {
+async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_view() {
     let dir = TempDir::new("read-prefix-artifact");
     let content = format!("{}LAST_SENTINEL\n", "αβγ\n".repeat(5000));
     fs::write(dir.path().join("many.txt"), &content).unwrap();
@@ -3584,7 +3577,7 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     let output = cell(&context, "read('many.txt')").await;
     assert!(!output.is_error(), "{}", output.text);
     assert!(
-        output.text.starts_with("<read file=\"many.txt\">\n1|αβγ"),
+        output.text.starts_with("<read file=\"many.txt\">\nαβγ"),
         "{}",
         output.text
     );
@@ -3596,7 +3589,10 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     assert!(full.starts_with(prefix) && prefix.ends_with('\n'));
     assert!(prefix.len() <= 32768 && notice.starts_with("<output "));
     assert!(output.notes.contains("bart.cells[1].remaining()"));
-    assert!(full.ends_with("5001|LAST_SENTINEL\n</read>\n"));
+    assert_eq!(
+        full,
+        format!("<read file=\"many.txt\">\n{content}</read>\n")
+    );
     text(&context, "data = read('many.txt')\nassert data.endswith('LAST_SENTINEL\\n')\nassert len(data.splitlines()) == 5001\nprint('raw intact')", "raw intact").await;
 }
 
@@ -4066,7 +4062,11 @@ print("checked full values")
     ))
     .await;
     assert!(!result.is_error(), "{}", result.text);
-    assert!(result.text.contains("1|first"));
+    assert!(
+        result.text.starts_with("<read file=\"data\">\nfirst\n"),
+        "{}",
+        result.text
+    );
     for end in ["2:1-768|left界", "2:39248-40015|", "right", "last"] {
         assert_eq!(result.text.matches(end).count(), 2, "{}", result.text);
     }
@@ -4276,13 +4276,9 @@ async fn run_slicing_combined_output_negative_read_offset_and_path_argv() {
 
     let tail_read = cell(&context, "read('lines.txt', offset=-2)").await;
     assert!(!tail_read.is_error(), "{}", tail_read.text);
-    assert!(
-        tail_read.text.contains("<read file=\"lines.txt\">")
-            && tail_read.text.contains("4|four")
-            && tail_read.text.contains("5|five")
-            && !tail_read.text.contains("three"),
-        "{}",
-        tail_read.text
+    assert_eq!(
+        tail_read.text,
+        "<read file=\"lines.txt\" lines=\"4-5\">\nfour\nfive\n</read>"
     );
 
     let clamped = cell(

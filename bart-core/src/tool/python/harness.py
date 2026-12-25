@@ -341,9 +341,9 @@ def _frame(kind):
         os.write(2, b"\0" + MARKER + b":" + kind + b"\0")
 
 
-def _line_preview(line, index, *, numbered=False):
+def _line_preview(line, index):
     if len(line) <= 8192:
-        return f"{index}|{line}" if numbered and index is not None else line
+        return line
     edge = 768
     row = index if index is not None else "?"
     return (f"{row}:1-{edge}|{line[:edge]}\n"
@@ -1003,9 +1003,12 @@ class _ReadText(Text):
                 tag += ' limit="0"'
             yield tag + "/>"
             return
-        if first is None:
+        if first != 1 or not counted_all:
             count = self.count("\n") + (not self.endswith("\n"))
-            tag += f' tail="{count}"'
+            if first is None:
+                tag += f' tail="{count}"'
+            else:
+                tag += f' lines="{first}-{first + count - 1}"'
         yield tag + ">"
         start = 0
         index = first
@@ -1015,9 +1018,7 @@ class _ReadText(Text):
                 end = len(self)
             row = self[start:end].removesuffix("\r")
             if preview:
-                row = _line_preview(row, index, numbered=True)
-            elif index is not None:
-                row = f"{index}|{row}"
+                row = _line_preview(row, index)
             yield f"\n{row}"
             if index is not None:
                 index += 1
@@ -1075,7 +1076,7 @@ def _read_tail_stream(file, path, offset, limit):
         if len(data) + len(row) > MAX_FILE_BYTES:
             raise _range_limit_error()
         data.extend(row)
-    return data, first, total, True
+    return data, first, total, len(rows) == len(ring)
 
 
 def _read_tail_seek(file, path, size, offset, limit):
@@ -1127,7 +1128,7 @@ def _read_tail_seek(file, path, size, offset, limit):
             if part.endswith(b"\n"):
                 taken += 1
     if start_byte == 0:
-        return data, 1, 0, True
+        return data, 1, 0, remaining == 0
     if start_byte <= MAX_SCAN_BYTES - scanned:
         file.seek(0)
         prior, left = 0, start_byte
@@ -1177,7 +1178,7 @@ def _read_forward(file, path, size, offset, limit):
 
 
 def read(path, offset=1, limit=None):
-    """Return complete requested UTF-8 text; bare views stream numbered lines."""
+    """Return complete requested UTF-8 text; bare views stream a bounded preview."""
     if isinstance(path, Job):
         path = path._saved_path()
     name = getattr(path, "reference", None)
