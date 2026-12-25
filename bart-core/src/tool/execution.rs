@@ -53,7 +53,12 @@ impl Request {
         let command = Argv::parse(wire.argv)?
             .with_env(wire.env)?
             .with_cwd(wire.cwd)?;
-        let timeout = parse_timeout(wire.timeout)?;
+        let timeout = parse_timeout(wire.timeout).map_err(|mut error| {
+            if wire.timeout > MAX_SECONDS && wire.stdin_b64.is_none() {
+                error.push_str("; use bg_run() for longer commands");
+            }
+            error
+        })?;
         if outside.is_some() && wire.stdin_b64.is_some() {
             return Err("input requires the session sandbox".into());
         }

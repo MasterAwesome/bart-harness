@@ -2013,6 +2013,12 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
     let accepted = call(&json!({ "code": "print(1)", "timeout": 0 }), &context).await;
     assert_eq!(accepted.status, Status::Succeeded, "{}", accepted.text);
     assert_eq!(accepted.text, "1");
+    let invalid = cell(&context, "run(['true'], check=True, timeout=900)").await;
+    assert!(invalid.is_error());
+    assert_eq!(
+        invalid.text.trim(),
+        r#"<error ref="bart.cells[2].code:1">BartError: timeout must be a finite number from 1 to 600 seconds; use bg_run() for longer commands</error>"#
+    );
 
     let output = call(&json!({
         "code": "r1 = run(['bash', '-c', 'sleep 0.8; echo first'], timeout=5, check=True)\nr2 = run(['bash', '-c', 'sleep 0.8; echo second'], timeout=5, check=True)\nprint(r1.stdout.strip(), r2.stdout.strip())"
@@ -2040,7 +2046,7 @@ async fn fixed_cell_timeout_ignores_timeout_argument_and_pauses_during_bounded_r
     );
 
     let job_waited = call(&json!({
-        "code": "try:\n    j0 = bg_run(['true'])\n    j0.wait(timeout=0)\n    raise AssertionError('expected BartError')\nexcept BartError as e:\n    j0.wait()\nj = bg_run(['bash', '-c', 'sleep 1.4; echo done'])\nr = j.wait(timeout=5)\nprint(r.stdout.strip())"
+        "code": "try:\n    j0 = bg_run(['true'])\n    j0.wait(timeout=0)\n    raise AssertionError('expected BartError')\nexcept BartError as e:\n    assert 'bg_run' not in str(e)\n    j0.wait()\nj = bg_run(['bash', '-c', 'sleep 1.4; echo done'])\nr = j.wait(timeout=5)\nprint(r.stdout.strip())"
     }), &context)
     .await;
     assert_eq!(job_waited.status, Status::Succeeded, "{}", job_waited.text);
@@ -3253,7 +3259,7 @@ r.stdout_file.incomplete = 'capture still open'
 try:
     r.stdout
 except BartError as error:
-    assert 'incomplete' in str(error) and 'stdout_file.path' in str(error)
+    assert 'incomplete' in str(error) and 'bart.cells[1].stdout[1]' in str(error)
 else:
     raise AssertionError('incomplete capture was returned')
 r.stdout_file.incomplete = None
@@ -3872,7 +3878,7 @@ j = bg_run(['bash', '-c', 'echo first; echo warning >&2; echo READY; while [ ! -
         &context,
         r#"
 assert j.outcome is None and j.returncode is None
-for access in [lambda: j.output, lambda: j.stdout, lambda: j.stderr, lambda: bool(j)]:
+for access in [lambda: j.output, lambda: j.stderr, lambda: bool(j)]:
     try:
         access()
     except BartError:
@@ -3880,6 +3886,12 @@ for access in [lambda: j.output, lambda: j.stdout, lambda: j.stderr, lambda: boo
     else:
         raise AssertionError('unfinished result was accepted')
 assert j.stdout_file.incomplete is not None
+try:
+    j.stdout
+except BartError as error:
+    assert f'bart.jobs[{j.id}].stdout_file.path' in str(error)
+else:
+    raise AssertionError('incomplete stdout was accepted')
 assert b'first' in j.stdout_file.path.read_bytes()
 print(j)
 "#,

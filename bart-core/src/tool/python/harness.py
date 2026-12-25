@@ -80,10 +80,6 @@ def _diagnostic(text=""):
 class BartError(Exception):
     """A helper Bart refused or could not carry out."""
 
-    def __init__(self, *args, concise=False):
-        super().__init__(*args)
-        self.concise = concise
-
 
 _channel = threading.Lock()
 _in_cell = False
@@ -331,9 +327,12 @@ _DIAGNOSTIC = re.compile(rb"(?im)\berror(?:\[[A-Z]\d+\])?:|^FAILED |^Traceback \
 _invalid_xml = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
+def _xml_text(text):
+    return _invalid_xml.sub("�", text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _attr(text):
-    text = _invalid_xml.sub("�", text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return text.replace('"', "&quot;").replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;")
+    return _xml_text(text).replace('"', "&quot;").replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;")
 
 
 def _frame(kind):
@@ -384,12 +383,12 @@ class Result:
     @staticmethod
     def _complete_text(stream, name):
         if stream.incomplete is not None:
-            raise BartError(f"{name} capture is incomplete: {stream.incomplete}; inspect {name}_file.path for partial bytes")
+            raise BartError(f"{name} capture is incomplete: {stream.incomplete}; inspect {stream._reference} for partial bytes")
         try:
             with stream._open() as file:
                 data = file.read(64 * 1024 * 1024 + 1)
             if len(data) > 64 * 1024 * 1024:
-                raise BartError(f"{name} capture exceeds 64 MiB; inspect {name}_file.path")
+                raise BartError(f"{name} capture exceeds 64 MiB; inspect {stream._reference}")
             return data.decode("utf-8")
         except UnicodeDecodeError:
             raise BartError(f"{name} is not UTF-8; use {stream._reference}.read_bytes() for exact bytes") from None
@@ -1602,7 +1601,7 @@ def _edit_mismatch(items, index, path, reason):
     batch = f" #{index + 1}" if len(items) > 1 else ""
     within = items[index][3]
     scope = f" lines {within[0]}–{within[1]}" if within else ""
-    return BartError(f"edit{batch} {path}{scope} unchanged. {reason}", concise=True)
+    return BartError(f"edit{batch} {path}{scope} unchanged. {reason}")
 
 
 def _ambiguous(text, old, found, begin, end, within):
@@ -2190,10 +2189,16 @@ def execute_cell(code, diffs, cell_number):
                            or getattr(current, "filename", None) == filename)
             pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
             pending.extend(getattr(current, "exceptions", None) or [])
-        if (type(failure) is BartError and getattr(failure, "concise", False) and len(report.stack) == 1
-                and report.stack[0].filename == filename and report.stack[0].name == "<module>"
-                and report.__cause__ is None and report.__context__ is None):
-            text = f"{filename}:{report.stack[0].lineno} " + "".join(report.format_exception_only())
+        if isinstance(failure, BartError) and not isinstance(failure, RunError):
+            ref = ""
+            if (len(report.stack) == 1 and report.stack[0].filename == filename
+                    and report.stack[0].name == "<module>"
+                    and report.__cause__ is None and report.__context__ is None):
+                ref = f' ref="{filename}:{report.stack[0].lineno}"'
+                body = "".join(report.format_exception_only())
+            else:
+                body = "".join(report.format())
+            text = f"<error{ref}>{_xml_text(body.rstrip())}</error>"
         else:
             text = "".join(report.format())
         if (sys.version_info < (3, 12) and isinstance(failure, NameError)
