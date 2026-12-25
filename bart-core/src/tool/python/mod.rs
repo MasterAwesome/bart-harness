@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use super::{Context, Definition, Output, Run, output::CellFiles, parse_arguments};
-use capture::{Capture, Earlier, EarlierNotes, Participation, denied_prior};
+use capture::{Capture, Earlier, EarlierNotes, denied_prior};
 pub(in crate::tool) use host::Interpreter;
 use host::{End, Outcome, Slot};
 
@@ -388,12 +388,9 @@ pub(super) fn call(
     run(arguments, id, context, live, gate).unwrap_or_else(Output::error)
 }
 
-enum Refusal {
-    Unsettled(Earlier),
-    Denied {
-        earlier: Option<Earlier>,
-        reason: String,
-    },
+struct Refusal {
+    earlier: Option<Earlier>,
+    reason: String,
 }
 
 async fn run(
@@ -439,7 +436,7 @@ async fn run(
         }
     });
     let cell = capture.cell;
-    let (Outcome { capture, end }, note) =
+    let (Outcome { capture, end }, restart) =
         host::start_cell(slot, capture, &arguments, live, &mut review)
             .await
             .map_err(|error| {
@@ -448,15 +445,7 @@ async fn run(
                     crate::xml::text(error)
                 )
             })?;
-    Ok(capture
-        .finish(
-            end,
-            cell_timeout,
-            Participation::Started,
-            note.map(str::to_owned),
-            prior,
-        )
-        .await)
+    Ok(capture.finish(end, cell_timeout, restart, prior).await)
 }
 
 async fn prepared_slot(
@@ -473,31 +462,35 @@ async fn prepared_slot(
         .is_some_and(|gate| gate.mode() != crate::approval::Mode::None);
     let (mut slot, earlier) = host::collect(slot, arguments.restart && !reviewed, live, review)
         .await
-        .map_err(|reason| Refusal::Denied {
+        .map_err(|reason| Refusal {
             earlier: None,
             reason: crate::xml::line("not-run", reason),
         })?;
     if let Some(Outcome { capture, end }) = earlier {
-        let settled = matches!(end, End::Done { .. } | End::Cancelled);
+        let blocked = match end {
+            End::Done { .. } | End::Cancelled => None,
+            _ if arguments.restart => None,
+            End::TimedOut => Some(format!(r#"<not-run waiting_for_cell="{}"/>"#, capture.cell)),
+            _ => Some(r#"<not-run reason="interpreter lost"/>"#.to_owned()),
+        };
         let earlier = Earlier {
             cell: capture.cell,
             continued: capture.continued,
-            output: Box::new(
-                capture
-                    .finish(end, context.cell_timeout, Participation::Waited, None, None)
-                    .await,
-            ),
+            output: Box::new(capture.finish(end, context.cell_timeout, None, None).await),
         };
-        if !settled && !arguments.restart {
+        if let Some(reason) = blocked {
             if let Some(gate) = review.gate.as_mut() {
                 gate.stopped = true;
             }
-            return Err(Refusal::Unsettled(earlier));
+            return Err(Refusal {
+                earlier: Some(earlier),
+                reason,
+            });
         }
         prior = Some(earlier);
     }
     if context.interpreter.is_stopped() {
-        return Err(Refusal::Denied {
+        return Err(Refusal {
             earlier: prior,
             reason: "<not-run>session stopped</not-run>".into(),
         });
@@ -523,11 +516,11 @@ async fn prepared_slot(
             "active_jobs": context.live.jobs().iter().filter(|job| job.state == super::LiveState::Running).map(|job| json!({"id": job.job, "command": job.title})).collect::<Vec<_>>(),
             "untrusted_earlier_cell_result": prior.as_ref().map_or("", |earlier| earlier.output.text.as_str()),
         }), &prompt).await {
-            return Err(Refusal::Denied { earlier: prior, reason });
+            return Err(Refusal { earlier: prior, reason });
         }
         slot = context.interpreter.acquire().await;
         if context.interpreter.is_stopped() {
-            return Err(Refusal::Denied {
+            return Err(Refusal {
                 earlier: prior,
                 reason: "<not-run>session stopped</not-run>".into(),
             });

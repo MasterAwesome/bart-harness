@@ -47,15 +47,12 @@ pub(super) struct Slot {
 enum State {
     #[default]
     Empty,
-    Stopped(&'static str),
+    Stopped,
     Ready(Box<Running>),
     Waiting(Box<Running>, Busy),
     Interrupting(Box<Running>, Box<Capture>),
     Settled(Option<Box<Running>>, Outcome),
 }
-
-const LOST: &str = "interpreter had stopped; earlier Python state is gone";
-const REWOUND: &str = "interpreter reset; earlier Python state is gone";
 
 impl Interpreter {
     pub(in crate::tool) fn unused(&self) -> bool {
@@ -132,7 +129,7 @@ impl Interpreter {
             State::Waiting(..) | State::Interrupting(..) => {
                 return "Python inventory unavailable: a cell is still running.".into();
             }
-            State::Stopped(_) => {
+            State::Stopped => {
                 return "Python inventory unavailable: interpreter reset; previous bindings lost."
                     .into();
             }
@@ -169,7 +166,7 @@ impl Interpreter {
 
     fn apply_reset(&self, slot: &mut Slot) {
         if self.reset.swap(false, Ordering::AcqRel) && !matches!(slot.state, State::Empty) {
-            slot.state = State::Stopped(REWOUND);
+            slot.state = State::Stopped;
         }
     }
 
@@ -293,14 +290,11 @@ pub(super) async fn start_cell(
     live: &Run,
     review: &mut CellReview<'_, '_>,
 ) -> Result<(Outcome, Option<&'static str>), String> {
-    let (running, note) = match std::mem::take(&mut slot.state) {
+    let (running, restart) = match std::mem::take(&mut slot.state) {
         State::Ready(running) if !arguments.restart => (Some(running), None),
         State::Empty => (None, None),
-        State::Stopped(note) => (None, Some(note)),
-        State::Ready(_) | State::Waiting(..) if arguments.restart => (
-            None,
-            Some("interpreter restarted as asked; earlier Python state is gone"),
-        ),
+        State::Stopped => (None, Some("stopped")),
+        State::Ready(_) | State::Waiting(..) if arguments.restart => (None, Some("requested")),
         pending => {
             slot.state = pending;
             capture.collector.discard();
@@ -326,7 +320,7 @@ pub(super) async fn start_cell(
     }
     .drive(Some(&arguments.code), review)
     .await;
-    Ok((outcome, note))
+    Ok((outcome, restart))
 }
 
 pub(super) async fn collect(
@@ -337,7 +331,7 @@ pub(super) async fn collect(
 ) -> Result<(OwnedMutexGuard<Slot>, Option<Outcome>), String> {
     let (running, capture) = match std::mem::take(&mut slot.state) {
         State::Settled(running, mut outcome) => {
-            slot.state = running.map_or(State::Stopped(LOST), State::Ready);
+            slot.state = running.map_or(State::Stopped, State::Ready);
             if !discard {
                 outcome.capture.stream.redirect(live.progress());
             }

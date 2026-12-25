@@ -547,11 +547,14 @@ async fn timeout_gracefully_interrupts_and_preserves_state() {
         10_000,
         Duration::from_secs(1),
     );
-    cell(&context, "x = 42").await;
+    cell(&context, "x = 41").await;
     let started = Instant::now();
-    let timed_out = cell(&context, "import time; time.sleep(30)").await;
+    let timed_out = cell(&context, "x += 1; time.sleep(30)").await;
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(timed_out.status, Status::Failed);
+    assert!(timed_out.notes.contains(r#"interrupt="requested""#));
+    assert!(timed_out.notes.contains(r#"python="retained""#));
+    assert!(timed_out.text.contains("KeyboardInterrupt"));
     text(&context, "x", "42").await;
 }
 
@@ -786,7 +789,11 @@ else:
         "the timeout covers helpers"
     );
     assert!(hung.is_error(), "{}", hung.text);
-    assert!(!hung.text.contains("is still running"), "{}", hung.text);
+    assert!(
+        !hung.notes.contains(r#"at_timeout="running""#),
+        "{}",
+        hung.text
+    );
     text(&context, "6*7", "42").await;
     let failed = cell(&context, "r = mcp(\"com.example staging'$/fail\", {})").await;
     assert!(
@@ -1681,15 +1688,13 @@ async fn edit_batches_match_the_original_and_report_where_they_fail() {
         "three\n"
     );
     assert!(!partial.text.contains("Created ") && !partial.text.contains("Edited "));
-    let effects = partial
-        .text
-        .split_once(&format!(
-            r#"<cell id="{}" state="failed">changes not rolled back: "#,
-            partial.cell.unwrap()
-        ))
-        .unwrap()
-        .1;
-    assert_eq!(effects.matches("edited ").count(), 1, "{effects}");
+    assert!(partial.notes.contains(r#"state="failed""#));
+    assert_eq!(
+        partial.notes.matches("edited ").count(),
+        1,
+        "{}",
+        partial.notes
+    );
     fs::write(dir.path().join("batch"), "one\ntwo\n").unwrap();
     let positional = cell(
         &context,
@@ -2296,12 +2301,19 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
         &context,
     )
     .await;
-    assert!(busy.text.contains("is still running"), "{}", busy.text);
-    let waited = call(&json!({"code": "print('never')"}), &context).await;
-    assert_eq!(
-        waited.text,
-        "<cell id=\"1\" part=\"continuation\"/>\n<not-run id=\"1\">is still running after 1s more; call again to keep waiting, or restart the interpreter to discard it</not-run>"
+    assert!(
+        busy.notes.contains(r#"at_timeout="running""#),
+        "{}",
+        busy.text
     );
+    let waited = call(&json!({"code": "print('never')"}), &context).await;
+    assert!(waited.is_error());
+    assert!(
+        waited
+            .notes
+            .contains(&format!(r#"waiting_for_cell="{}""#, busy.cell.unwrap()))
+    );
+    assert!(!waited.text.contains("never"));
     assert_eq!(
         waited.cell, None,
         "its code never ran, so nothing may point at it"
@@ -2309,6 +2321,7 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
     let after = call(&json!({"code": "print('ran')", "restart": true}), &context).await;
     let ran = after.cell.unwrap();
     assert!(ran > busy.cell.unwrap());
+    assert!(!after.is_error() && !after.notes.contains("<not-run"));
     text(
         &context,
         &format!("code = read(bart.cells[{ran}].code)\nprint(code)"),
@@ -2457,7 +2470,11 @@ async fn a_busy_cell_keeps_its_number_and_shell_order_while_the_next_call_waits(
     )
     .await;
     let first = busy.cell.unwrap();
-    assert!(busy.text.contains("is still running"), "{}", busy.text);
+    assert!(
+        busy.notes.contains(r#"at_timeout="running""#),
+        "{}",
+        busy.text
+    );
     let (next, ()) = tokio::join!(cell(&context, "print('next')"), async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         fs::write(&release, "").unwrap();

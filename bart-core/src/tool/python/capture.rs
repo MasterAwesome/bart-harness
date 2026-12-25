@@ -24,12 +24,6 @@ pub(super) struct EarlierNotes {
     pub(super) notes: String,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Participation {
-    Started,
-    Waited,
-}
-
 pub(super) struct Capture {
     pub(super) cell: u64,
     pub(super) continued: bool,
@@ -56,7 +50,7 @@ impl Capture {
         capture.continued = true;
         capture.effects.processes = processes;
         capture.collector.line(&format!(
-            r#"<cell id="{}" part="continuation"/>"#,
+            r#"<cell id="{}" part="continuation" from="earlier call"/>"#,
             capture.cell
         ));
         capture
@@ -66,22 +60,12 @@ impl Capture {
         mut self: Box<Self>,
         end: End,
         timeout: Duration,
-        participation: Participation,
-        note: Option<String>,
+        restart: Option<&'static str>,
         prior: Option<EarlierNotes>,
     ) -> Output {
         let cell = self.cell;
         tokio::task::spawn_blocking(move || {
             self.stream.finish(|line| self.collector.line(line));
-            let failed = matches!(end, End::Done { failed: true, .. });
-            let (lifecycle, status) = result_notes(
-                end,
-                timeout,
-                &self.effects.changed,
-                note.as_deref(),
-                cell,
-                participation,
-            );
             let (mut text, delivery, saved) = self.collector.finish();
             let (notice, summaries) = self.effects.process_summaries.finish(text.len());
             // Trim trailing newlines only when all output fits. Otherwise the
@@ -89,11 +73,14 @@ impl Capture {
             if delivery.is_empty() {
                 text.truncate(text.trim_end_matches('\n').len());
             }
-            let mut notes = lifecycle;
-            if failed && !delivery.is_empty() && self.effects.changed.is_empty() {
-                separate(&mut notes);
-                let _ = write!(notes, r#"<cell id="{cell}" state="failed"/>"#);
-            }
+            let (mut notes, status) = result_notes(
+                end,
+                timeout,
+                &self.effects.changed,
+                restart,
+                cell,
+                !delivery.is_empty(),
+            );
             for job in self.effects.launched {
                 if !self.effects.waited_jobs.contains(&job) {
                     separate(&mut notes);
@@ -171,21 +158,80 @@ fn result_notes(
     end: End,
     timeout: Duration,
     changed: &[String],
-    note: Option<&str>,
+    restart: Option<&str>,
     cell: u64,
-    participation: Participation,
+    clipped: bool,
 ) -> (String, Status) {
-    let mut notes = note.map_or_else(String::new, |note| {
-        format!(r#"<cell id="{cell}">{}</cell>"#, crate::xml::text(note))
+    let mut notes = restart.map_or_else(String::new, |reason| {
+        format!(
+            r#"<cell id="{cell}" python="restarted" reason="{}"/>"#,
+            crate::xml::attr(reason)
+        )
     });
-    let status = conclude(&mut notes, end, timeout, participation, cell);
-    if status == Status::Failed && !changed.is_empty() {
-        separate(&mut notes);
-        let _ = write!(
-            notes,
-            r#"<cell id="{cell}" state="failed">changes not rolled back: {}</cell>"#,
-            crate::xml::text(changed.join("; "))
-        );
+    let seconds = timeout.as_secs();
+    let status = match end {
+        End::Done { failed: false, .. } => Status::Succeeded,
+        _ => Status::Failed,
+    };
+    let (attributes, hint) = match end {
+        End::Done {
+            interrupted: false, ..
+        } => {
+            if status == Status::Succeeded || (!clipped && changed.is_empty()) {
+                return (notes, status);
+            }
+            (r#"state="failed""#.to_owned(), "")
+        }
+        End::Done { failed, .. } => {
+            let (state, hint) = if failed {
+                ("failed", "The next cell has a fresh timer.")
+            } else {
+                ("completed", "")
+            };
+            (
+                format!(
+                    r#"state="{state}" timeout_s="{seconds}" interrupt="requested" python="retained""#
+                ),
+                hint,
+            )
+        }
+        End::Cancelled => (r#"state="cancelled" python="retained""#.to_owned(), ""),
+        End::Discarded => (r#"state="discarded" reason="restart""#.to_owned(), ""),
+        End::TimedOut => (
+            format!(r#"at_timeout="running" timeout_s="{seconds}""#),
+            "New code waits for this cell unless you restart and discard Python state.",
+        ),
+        End::Broken(error) => (
+            format!(
+                r#"python="lost" error="{}""#,
+                crate::xml::attr(&error.to_string())
+            ),
+            "The next cell starts a fresh interpreter.",
+        ),
+        End::Exited => (
+            r#"python="lost" reason="exit""#.to_owned(),
+            "The next cell starts a fresh interpreter.",
+        ),
+    };
+    separate(&mut notes);
+    let _ = write!(notes, r#"<cell id="{cell}" {attributes}"#);
+    let report_effects = status == Status::Failed && !changed.is_empty();
+    if report_effects || !hint.is_empty() {
+        notes.push('>');
+        notes.push_str(hint);
+        if report_effects {
+            if !hint.is_empty() {
+                notes.push(' ');
+            }
+            let _ = write!(
+                notes,
+                "Changes not rolled back: {}",
+                crate::xml::text(changed.join("; "))
+            );
+        }
+        notes.push_str("</cell>");
+    } else {
+        notes.push_str("/>");
     }
     (notes, status)
 }
@@ -206,81 +252,18 @@ impl Earlier {
 }
 
 pub(super) fn denied_prior(refusal: Refusal) -> Output {
-    let (earlier, reason) = match refusal {
-        Refusal::Unsettled(earlier) => (earlier, None),
-        Refusal::Denied {
-            earlier: Some(earlier),
-            reason,
-        } => (earlier, Some(reason)),
-        Refusal::Denied {
-            earlier: None,
-            reason,
-        } => return Output::error(reason),
+    let Some(earlier) = refusal.earlier else {
+        return Output::error(refusal.reason);
     };
     let prefix = earlier.prefix();
     let mut prior = *earlier.output;
     prior.cell = None;
-    if let Some(reason) = reason {
-        separate(&mut prior.notes);
-        prior.notes.push_str(&reason);
-    }
+    separate(&mut prior.notes);
+    prior.notes.push_str(&refusal.reason);
     prior.prefix_len = Some(prefix.len());
     prior.text = crate::tool::output::render(&prefix, &prior.notes);
     prior.status = Status::Failed;
     prior
-}
-
-fn conclude(
-    text: &mut String,
-    end: End,
-    timeout: Duration,
-    participation: Participation,
-    cell: u64,
-) -> Status {
-    let seconds = timeout.as_secs();
-    let mut tag = "cell";
-    let mut status = Status::Failed;
-    let effect = match end {
-        End::Done {
-            failed,
-            interrupted,
-        } => {
-            if !failed {
-                status = Status::Succeeded;
-            }
-            if !interrupted {
-                return status;
-            }
-            format!("timed out after {seconds}s and was interrupted; Python state kept")
-        }
-        End::Cancelled => "cancelled; Python state kept, effects so far remain".into(),
-        End::Discarded => "discarded by restart while still running".into(),
-        End::TimedOut => match participation {
-            Participation::Started => format!(
-                "timed out after {seconds}s and is still running; the next call waits for it, or restart the interpreter to discard it"
-            ),
-            Participation::Waited => {
-                tag = "not-run";
-                format!(
-                    "is still running after {seconds}s more; call again to keep waiting, or restart the interpreter to discard it"
-                )
-            }
-        },
-        lost => {
-            let cause = match lost {
-                End::Broken(error) => format!("interpreter failed: {error}"),
-                _ => "interpreter exited".into(),
-            };
-            format!("{cause}; it restarts on the next call without its state")
-        }
-    };
-    separate(text);
-    let _ = write!(
-        text,
-        r#"<{tag} id="{cell}">{}</{tag}>"#,
-        crate::xml::text(effect)
-    );
-    status
 }
 
 pub(super) struct ProcessSummaries {
