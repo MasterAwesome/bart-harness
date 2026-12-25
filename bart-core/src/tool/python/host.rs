@@ -153,6 +153,10 @@ impl Interpreter {
         }
     }
 
+    pub(in crate::tool) async fn clear(&self) {
+        self.acquire().await.state = State::Empty;
+    }
+
     pub(super) async fn acquire(&self) -> OwnedMutexGuard<Slot> {
         let mut slot = Arc::clone(&self.slot).lock_owned().await;
         self.apply_reset(&mut slot);

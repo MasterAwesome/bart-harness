@@ -360,6 +360,10 @@ impl Context {
         self.interpreter.reset();
     }
 
+    pub(crate) async fn rewind_python(&self) {
+        self.interpreter.clear().await;
+    }
+
     pub fn set_modalities(&self, modes: crate::provider::Modalities) {
         *self
             .modalities
@@ -616,10 +620,6 @@ impl Artifacts {
                 file.label
             },
         })
-    }
-
-    pub fn save_history(&self, bytes: &[u8]) -> std::io::Result<u64> {
-        self.reserve_history()?.save(bytes)
     }
 
     pub(crate) fn reserve_history(&self) -> std::io::Result<HistoryArchive<'_>> {

@@ -675,10 +675,8 @@ impl Jobs {
         }
     }
 
-    pub(crate) fn dismiss_swarm(&self) {
-        self.state()
-            .notifications
-            .retain(|item| !matches!(item, Pending::SwarmFinished(_) | Pending::Tagged { .. }));
+    pub(crate) fn dismiss_notifications(&self) {
+        self.state().notifications.clear();
     }
 
     pub(crate) fn agent_event(

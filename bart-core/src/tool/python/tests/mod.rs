@@ -258,7 +258,7 @@ async fn a_rewind_after_an_interrupted_cell_restarts_python_and_shows_nothing_fr
             .await
             .is_err()
     );
-    context.reset_python();
+    context.rewind_python().await;
     let after = cell(&context, "'x' in globals()").await;
     assert_eq!(after.status, Status::Succeeded, "{}", after.text);
     assert!(
@@ -267,6 +267,7 @@ async fn a_rewind_after_an_interrupted_cell_restarts_python_and_shows_nothing_fr
         after.text
     );
     assert!(!after.text.contains("STALE"), "{}", after.text);
+    assert!(!after.text.contains("restarted"), "{}", after.text);
 }
 
 #[tokio::test]

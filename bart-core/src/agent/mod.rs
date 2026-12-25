@@ -502,32 +502,22 @@ impl Session {
             return Err("that message is no longer in the conversation".into());
         }
         self.settle_recording_with(&mut on_event).await;
-        let evidence = match self.archive_context(&self.journal.history()[at..]).await {
-            Ok(number) => {
-                format!("removed messages: history[{number}]")
-            }
-            Err(error) => format!("removed messages were not saved: {error}"),
-        };
         if let Some(agents) = self.context.agents() {
             agents.reset().await?;
         }
-        let text = self.journal.rewind(at).await?;
-        self.sync_history();
-        if !self.context.swarm_active() {
-            self.context.jobs.dismiss_swarm();
+        self.context.jobs.stop_all();
+        let cleanup = self.context.jobs.settled().await;
+        if cleanup == tool::Cleanup::Unconfirmed {
+            self.wakes_paused = true;
+            return Err(format!("cannot rewind: {}", cleanup.notice()));
         }
+        self.context.rewind_python().await;
+        let text = self.journal.rewind(at).await?;
+        self.context.jobs.dismiss_notifications();
+        self.sync_history();
         self.compaction = CompactionGate::default();
         self.rebase_context();
         on_event.event(Event::Accounting(self.accounting()));
-        self.context.jobs.stop_all();
-        let cleanup = self.context.jobs.settled().await;
-        self.wakes_paused |= cleanup == tool::Cleanup::Unconfirmed;
-        self.report_jobs(&mut on_event).await;
-        self.context.reset_python();
-        self.push(Message::Notification(Notification {
-            text: format!("conversation rewound; Python state is gone, files and earlier effects remain; {}; {evidence}", cleanup.notice()).into(),
-            kind: NotificationKind::Recovery,
-        }), &mut on_event).await;
         self.settle_recording_with(&mut on_event).await;
         Ok(text.to_string())
     }
@@ -903,18 +893,6 @@ impl Session {
                 .unwrap_or_default(),
         });
         Ok(())
-    }
-
-    async fn archive_context(&self, messages: &[Message]) -> Result<u64, Error> {
-        let history = messages.to_vec();
-        let artifacts = self.context.artifacts();
-        tokio::task::spawn_blocking(move || {
-            let bytes = serde_json::to_vec(&history)?;
-            artifacts.save_history(&bytes)
-        })
-        .await
-        .map_err(|e| Error::Context(format!("archive worker failed: {e}")))?
-        .map_err(|e| Error::Context(format!("cannot preserve original history: {e}")))
     }
 
     fn check_history_size(bytes: usize) -> Result<(), Error> {

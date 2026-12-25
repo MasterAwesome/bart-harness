@@ -698,8 +698,8 @@ async fn a_rewind_drops_a_message_and_what_followed() {
     );
     assert_eq!(
         session.journal().history().len(),
-        3,
-        "the image went with its message; a host rewind notice follows"
+        2,
+        "the image went with its message"
     );
     assert!(
         session.rewind(1, |_: Event<'_>| {}).await.is_err(),
@@ -1911,7 +1911,7 @@ async fn a_failed_record_stops_recording_once_and_the_session_carries_on() {
     session.rename("named", |_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.journal().name(), Some("named"));
     session.rewind(2, |_: Event<'_>| {}).await.unwrap();
-    assert_eq!(session.journal().history().len(), 3);
+    assert_eq!(session.journal().history().len(), 2);
     assert!(session.journal().recording_warning().is_some());
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -4108,10 +4108,20 @@ async fn summary_overflow_retries_with_a_shorter_transcript_and_installs_one_che
 }
 
 #[tokio::test]
-async fn rewind_warns_the_first_request_and_preserves_removed_effect_evidence() {
+async fn rewind_silently_resets_python_and_discards_job_events_but_keeps_files() {
     use crate::provider::mock::{Reply, serve};
     let dir = TempDir::new("rewind-before-decision");
-    let (provider, requests) = serve(dir.path(), vec![Reply::text("Done.")]).await;
+    let (provider, requests) = serve(
+        dir.path(),
+        vec![
+            Reply::python(
+                "fresh",
+                &json!({"code": "print('binding:', 'old_binding' in globals())"}),
+            ),
+            Reply::text("Done."),
+        ],
+    )
+    .await;
     let mut session = session_on(provider, dir.path());
     session
         .journal
@@ -4126,33 +4136,38 @@ async fn rewind_warns_the_first_request_and_preserves_removed_effect_evidence() 
             ),
         ])
         .await;
-    assert!(!python(&session, "write('effect', 'kept')").await.is_error());
+    let output = python(
+        &session,
+        "old_binding = 1\nwrite('effect', 'kept')\nbg_run(['sleep', '30'])",
+    )
+    .await;
+    assert!(!output.is_error(), "{}", output.text);
     session.rewind(0, |_: Event<'_>| {}).await.unwrap();
+    assert_eq!(session.journal().history(), []);
+    assert!(!session.context.jobs.any());
     turn(&mut session, "Audit only.").await;
     let bodies = requests.lock().unwrap();
-    let events: Vec<&str> = bodies[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|m| m["content"].as_str())
-        .filter(|t| t.starts_with("<session>conversation rewound"))
-        .collect();
-    assert_eq!(events.len(), 1);
-    assert!(events[0].contains("earlier effects remain"));
+    let messages = [&bodies[0]["messages"], &bodies[1]["messages"]];
+    let messages = serde_json::to_string(&messages).unwrap();
+    assert!(messages.contains("binding: False"), "{messages}");
+    for removed in [
+        "Wrote effect.",
+        "Write a file",
+        "rewound",
+        "restarted",
+        "<session>",
+    ] {
+        assert!(!messages.contains(removed), "{messages}");
+    }
     assert_eq!(
         std::fs::read_to_string(dir.path().join("effect")).unwrap(),
         "kept\n"
     );
-    let snapshots: Vec<_> = std::fs::read_dir(session.context.artifacts().dir())
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("history-"))
-        .collect();
-    assert_eq!(snapshots.len(), 1);
     assert!(
-        std::fs::read_to_string(snapshots[0].path())
+        !std::fs::read_dir(session.context.artifacts().dir())
             .unwrap()
-            .contains("Wrote effect.")
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("history-"))
     );
 }
 
