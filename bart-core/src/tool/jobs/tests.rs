@@ -178,7 +178,7 @@ async fn log_save_failure_stays_independent_from_process_exit_status() {
     assert_eq!(note.text.matches("session storage limit").count(), 1);
     assert!(note.text.contains("log unavailable"));
     assert!(note.text.contains("saved result unavailable"));
-    assert!(!note.text.contains("read(job["));
+    assert!(!note.text.contains("read(bart.jobs["));
 }
 
 #[test]
@@ -293,7 +293,7 @@ async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
                     assert_eq!(outcome, JobOutcome::Exit(0));
                     assert!(!capture.is_complete());
                     assert!(body.contains("ANSWER"));
-                    assert!(!body.contains("read(job["));
+                    assert!(!body.contains("read(bart.jobs["));
                     bytes += zeros + "ANSWER".len();
                 } else {
                     assert_eq!(outcome, JobOutcome::Exit(3));

@@ -333,7 +333,7 @@ impl<'a, O: io::Write, E: io::Write> HeadlessDisplay<'a, O, E> {
             }
             Event::Media(image) => {
                 self.stderr_line(format_args!(
-                    "  media[{}] · {} · {}",
+                    "  bart.media[{}] · {} · {}",
                     image.number,
                     image.media_type,
                     image.path.display()

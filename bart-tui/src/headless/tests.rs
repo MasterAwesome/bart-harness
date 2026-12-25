@@ -151,7 +151,7 @@ async fn check_prompt_lifetime(helper: Helper, jobs_policy: BackgroundJobs, repl
     assert_eq!(requests.len(), 2);
     let shown = serde_json::to_string(&*requests).unwrap();
     assert!(
-        helper != Helper::Run || shown.contains("left processes running as job["),
+        helper != Helper::Run || shown.contains("left processes running as bart.jobs["),
         "{shown}"
     );
 }

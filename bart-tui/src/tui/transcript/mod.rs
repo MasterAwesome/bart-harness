@@ -786,7 +786,7 @@ impl Transcript {
         let sequence = self.next_detail.take_next();
         let completed = match &kind {
             NotificationKind::JobFinished { id, outcome, .. } => Some((
-                format!("job[{id}]"),
+                format!("bart.jobs[{id}]"),
                 Outcome::Command(*outcome),
                 Clean::new(&code),
             )),

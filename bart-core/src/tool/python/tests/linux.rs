@@ -21,7 +21,7 @@ async fn a_jail_can_read_saved_cells_outside_the_project_but_not_other_files() {
     cell(&context, "print('retained evidence')").await;
     let read = cell(
         &context,
-        "print(read(cell[1].output) == run([\"bash\", \"-c\", f'cat {cell[1].output}'], check=True).stdout)",
+        "print(read(bart.cells[1].output) == run([\"bash\", \"-c\", f'cat {bart.cells[1].output}'], check=True).stdout)",
     )
     .await;
     assert_eq!(read.text.lines().next(), Some("True"), "{}", read.text);
@@ -164,12 +164,15 @@ async fn jailed_commands_adopt_and_python_interrupts_in_its_own_namespace() {
     )
     .await;
     assert!(
-        !adopted.is_error() && adopted.text.contains("left processes running as job["),
+        !adopted.is_error()
+            && adopted
+                .text
+                .contains("left processes running as bart.jobs["),
         "{}",
         adopted.text
     );
     let id = context.live.jobs()[0].job.unwrap();
-    let killed = cell(&context, &format!("assert job[{id}].kill() is None")).await;
+    let killed = cell(&context, &format!("assert bart.jobs[{id}].kill() is None")).await;
     assert!(
         !killed.is_error() && killed.text.contains("cancel-requested"),
         "{}",

@@ -117,7 +117,7 @@ impl Capture {
                 separate(&mut notes);
                 let _ = write!(
                     notes,
-                    r#"<media ref="media[{}]" type="{}"/>"#,
+                    r#"<media ref="bart.media[{}]" type="{}"/>"#,
                     file.number,
                     crate::xml::attr(&file.media_type)
                 );

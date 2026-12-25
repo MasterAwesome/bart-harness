@@ -96,7 +96,7 @@ impl Session {
             attachment.route = Some(route);
             attachment.call_id = Some(call.id.clone());
             attachment.label = format!(
-                "<media call=\"{}\" ref=\"media[{}]\">{}</media>",
+                "<media call=\"{}\" ref=\"bart.media[{}]\">{}</media>",
                 crate::xml::attr(&call.id),
                 attachment.number,
                 attachment.label

@@ -40,8 +40,8 @@ What decision or action remains? If finished, say so. Do not repeat completed
 work. Check later messages before acting.
 
 ## Evidence
-Keep at most 15 useful paths, key symbols, exact errors and existing cell[N], job[N],
-history[N] or media[N] references. Name reusable helpers when their purpose
+Keep at most 15 useful paths, key symbols, exact errors and existing bart.cells[N], bart.jobs[N],
+bart.history[N] or bart.media[N] references. Name reusable helpers when their purpose
 matters. Never invent identifiers. Prefer references to logs or pasted code.
 
 Bart supplies recent context and runtime state. Do not copy either section,
@@ -312,7 +312,7 @@ impl Plan {
 
     fn reduced(&mut self, target: u64) -> Result<Input, Error> {
         let overhead = self.base.saturating_add(compact::estimate(&prompt()));
-        let header = format!("<transcript history=\"history[{}]\">", self.archive);
+        let header = format!("<transcript history=\"bart.history[{}]\">", self.archive);
         let envelope = Message::Instruction(format!("{header}\n</transcript>").into());
         let room = target
             .saturating_sub(overhead)

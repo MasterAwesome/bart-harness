@@ -735,7 +735,7 @@ async fn user_images_follow_their_text_in_history_and_model_requests() {
         let last_two = &messages[messages.len() - 2..];
         assert_eq!(
             last_two[1]["content"][0],
-            json!({ "type": "text", "text": r#"<media ref="media[1]"/>"# })
+            json!({ "type": "text", "text": r#"<media ref="bart.media[1]"/>"# })
         );
         assert_eq!(
             last_two[1]["content"][1]["image_url"]["url"],
@@ -797,7 +797,7 @@ async fn a_model_switch_does_not_resend_old_attachments_even_when_both_models_ac
     let png = crate::history::test_support::PNG_BASE64;
     assert!(sent[0].to_string().contains(png));
     assert!(!sent[1].to_string().contains(png));
-    assert!(sent[1].to_string().contains("media[1]"));
+    assert!(sent[1].to_string().contains("bart.media[1]"));
 }
 
 #[tokio::test]
@@ -2312,7 +2312,7 @@ async fn model_switch_keeps_the_prefix_and_python_state_but_identity_is_live() {
     .await;
     let mut session = session_on(provider, dir.path());
     let prefix = session.instructions.as_str().to_owned();
-    let first = python(&session, "retained = 73; old = whoami(); assert old['model'] == 'm' and old['reasoning_effort'] is None").await;
+    let first = python(&session, "retained = 73; old = bart.whoami(); assert old['model'] == 'm' and old['reasoning_effort'] is None").await;
     assert!(!first.is_error(), "{}", first.text);
     let mut settings = session.settings().clone();
     settings.model = "another-model".into();
@@ -2328,7 +2328,7 @@ async fn model_switch_keeps_the_prefix_and_python_state_but_identity_is_live() {
     settings.reasoning_effort = Some("medium".into());
     session.switch(settings, |_: Event<'_>| {}).await.unwrap();
     assert_eq!(session.instructions.as_str(), prefix);
-    let next = python(&session, "current = whoami(); assert retained == 73; assert old['model'] == 'm'; assert current['model'] == 'another-model'; assert current['provider'] == 'another-route'; assert current['reasoning_effort'] == 'medium'; assert set(current) == {'provider','model','reasoning_effort'}").await;
+    let next = python(&session, "current = bart.whoami(); assert retained == 73; assert old['model'] == 'm'; assert current['model'] == 'another-model'; assert current['provider'] == 'another-route'; assert current['reasoning_effort'] == 'medium'; assert set(current) == {'provider','model','reasoning_effort'}").await;
     assert!(!next.is_error(), "{}", next.text);
 }
 
@@ -3296,7 +3296,7 @@ async fn shortening_one_cell_keeps_later_results_from_the_same_user_exchange() {
     assert!(excerpt.contains("old head") && excerpt.contains("old tail"));
     assert!(!excerpt.contains(&"extra evidence ".repeat(200)));
     assert!(excerpt.contains(&newer));
-    let (_, reference) = excerpt.split_once("history[").unwrap();
+    let (_, reference) = excerpt.split_once("bart.history[").unwrap();
     let number: u64 = reference.split_once(']').unwrap().0.parse().unwrap();
     let archive = session
         .context
@@ -4487,7 +4487,7 @@ async fn chat_gets_the_job_outcome_and_storage_consequences_without_internal_err
     assert_eq!(notice.matches("storage location missing").count(), 1);
     assert!(notice.contains("log unavailable"));
     assert!(notice.contains("saved result unavailable"));
-    for internal in ["os error", "_file.path", "saved prefix", "read(job["] {
+    for internal in ["os error", "_file.path", "saved prefix", "read(bart.jobs["] {
         assert!(!notice.contains(internal), "{notice}");
     }
 }

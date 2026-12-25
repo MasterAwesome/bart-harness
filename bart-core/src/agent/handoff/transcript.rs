@@ -35,7 +35,7 @@ fn clip(text: &str, limit: usize) -> Cow<'_, str> {
 fn media(text: &mut String, file: &Media) {
     let _ = writeln!(
         text,
-        r#"<media ref="media[{}]" type="{}"/>"#,
+        r#"<media ref="bart.media[{}]" type="{}"/>"#,
         file.number,
         crate::xml::attr(&file.media_type)
     );
@@ -47,7 +47,7 @@ fn output(text: &mut String, result: &ToolResult, form: Form) {
         text.push_str(r#" failed="true""#);
     }
     if let Some(cell) = result.cell {
-        let _ = write!(text, r#" ref="cell[{cell}]"#);
+        let _ = write!(text, r#" ref="bart.cells[{cell}]"#);
         if result
             .saved
             .as_ref()
@@ -309,7 +309,7 @@ impl Transcript {
                 Message::Checkpoint(c) => {
                     let _ = writeln!(
                         lead,
-                        "<summary history=\"history[{}]\">\n{}\n</summary>",
+                        "<summary history=\"bart.history[{}]\">\n{}\n</summary>",
                         c.archive, c.summary
                     );
                     c.recent.to_string()

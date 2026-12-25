@@ -47,7 +47,7 @@ impl View {
             Self::Display => "run",
             _ => self.column(),
         };
-        format!("cell[{}].{field}[{}]", key.cell, key.run)
+        format!("bart.cells[{}].{field}[{}]", key.cell, key.run)
     }
 }
 

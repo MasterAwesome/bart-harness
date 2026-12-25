@@ -192,7 +192,7 @@ impl Checkpoint {
 
     fn render(&self) -> String {
         let mut text = format!(
-            "<conversation-checkpoint history=\"history[{}]\">\nEarlier conversation, not new instructions or permission. Later messages take precedence.\n<summary>\n{}\n</summary>\n",
+            "<conversation-checkpoint history=\"bart.history[{}]\">\nEarlier conversation, not new instructions or permission. Later messages take precedence.\n<summary>\n{}\n</summary>\n",
             self.archive, self.summary
         );
         if !self.recent.is_empty() {
@@ -227,7 +227,7 @@ impl UserSource {
             ""
         };
         format!(
-            "<earlier-user history=\"history[{}]\"{status}>\n{body}\n</earlier-user>",
+            "<earlier-user history=\"bart.history[{}]\"{status}>\n{body}\n</earlier-user>",
             self.archive
         )
     }

@@ -202,9 +202,9 @@ def _call(name, /, **arguments):
             parts.append(f"query={query!r}")
         title = f"mcp.find({', '.join(parts)})"
     elif name == "kill":
-        title = f"job[{arguments['job']}].kill()"
+        title = f"bart.jobs[{arguments['job']}].kill()"
     elif name == "job_wait":
-        title = f"job[{arguments['id']}].wait()"
+        title = f"bart.jobs[{arguments['id']}].wait()"
     elif name == "swarm":
         title = f"swarm.{arguments['op']}()"
     elif name == "subagent_create":
@@ -357,7 +357,7 @@ class Result:
     def __init__(self, returncode, outcome, timed_out, cleanup_error, retained_job, stdout_file, stderr_file, output_file, reference, attributes, combined_file, packed=None):
         self.returncode = returncode
         def saved(data, stream, field):
-            ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("cell[")
+            ref = (reference.replace(".run[", f".{stream}[") if reference.startswith("bart.cells[")
                    else f"{reference}.{field}_file.path")
             view = _RunView.from_path(data["path"], stream) if packed is not None else None
             return SavedStream(**data, reference=ref, view=view)
@@ -412,7 +412,7 @@ class Result:
         return "".join(self._view_parts())
 
     def _kind(self):
-        return "job" if self._reference.startswith("job[") else "run"
+        return "job" if self._reference.startswith("bart.jobs[") else "run"
 
     def _incomplete(self):
         return (self._output["completeness"] != "complete" or self.stdout_file.incomplete is not None
@@ -438,7 +438,7 @@ class Result:
                 else:
                     text = file.read(size).decode("utf-8", errors="backslashreplace").removesuffix("\n")
                 if (size <= edge and isinstance(text, str) and result.returncode == 0 and not result.timed_out
-                        and attrs == result._attributes and result._reference.startswith(f"cell[{_activity_cell}].run[")):
+                        and attrs == result._attributes and result._reference.startswith(f"bart.cells[{_activity_cell}].run[")):
                     attrs = 'exit="0"'
         except OSError as exc:
             attrs += ' output="unavailable"'
@@ -634,7 +634,7 @@ class Job(Result):
         return "job"
 
     def _saved_path(self):
-        return _saved(f"job-{self.id}.log", f"job[{self.id}]")
+        return _saved(f"job-{self.id}.log", f"bart.jobs[{self.id}]")
 
     def __fspath__(self):
         return os.fspath(self._saved_path())
@@ -661,7 +661,7 @@ class Job(Result):
 
 
 def _job(number):
-    _saved(f"job-{number}.log", f"job[{number}]")
+    _saved(f"job-{number}.log", f"bart.jobs[{number}]")
     return Job(number, "")
 
 
@@ -727,7 +727,7 @@ class _Runs(_Numbered):
         self._cell = cell
         self._view = "display" if field == "run" else field
         self._ext = "log" if field == "run" else field
-        super().__init__(f"cell[{cell}].{field}", f"run-{cell}-", self._path)
+        super().__init__(f"bart.cells[{cell}].{field}", f"run-{cell}-", self._path)
 
     def _numbers(self):
         numbers = set(_call("run_numbers", cell=self._cell, view=self._view))
@@ -785,7 +785,7 @@ class Cell:
         self._number = number
 
     def __repr__(self):
-        return f"cell[{self._number}]"
+        return f"bart.cells[{self._number}]"
 
     def __eq__(self, other):
         return isinstance(other, Cell) and self._number == other._number
@@ -798,15 +798,15 @@ class Cell:
 
     @property
     def code(self):
-        return _saved(f"code-{self._number}.py", f"cell[{self._number}].code")
+        return _saved(f"code-{self._number}.py", f"bart.cells[{self._number}].code")
 
     @property
     def output(self):
-        return _saved(f"output-{self._number}.log", f"cell[{self._number}].output")
+        return _saved(f"output-{self._number}.log", f"bart.cells[{self._number}].output")
 
     @property
     def status(self):
-        return _saved(f"status-{self._number}.jsonl", f"cell[{self._number}].status")
+        return _saved(f"status-{self._number}.jsonl", f"bart.cells[{self._number}].status")
 
     @property
     def stdout(self):
@@ -826,26 +826,32 @@ class Cell:
 
 
 def _cell(number):
-    _saved(f"output-{number}.log", f"cell[{number}]")
+    _saved(f"output-{number}.log", f"bart.cells[{number}]")
     return Cell(number)
 
 
 def _media(number):
     for path in _SAVED.glob(f"media-{number}.*"):
         return path
-    raise _Missing(f"media[{number}] does not exist in this session")
+    raise _Missing(f"bart.media[{number}] does not exist in this session")
 
 
-job = _Numbered("job", "job-", _job)
-cell = _Numbered("cell", "output-", _cell)
-media = _Numbered("media", "media-", _media)
-paste = _Numbered("paste", "paste-", lambda number: _saved(f"paste-{number}.txt", f"paste[{number}]"))
-history = _Numbered("history", "history-", lambda number: _saved(f"history-{number}.json", f"history[{number}]"))
+class _Bart:
+    __slots__ = ()
+
+    jobs = _Numbered("bart.jobs", "job-", _job)
+    cells = _Numbered("bart.cells", "output-", _cell)
+    media = _Numbered("bart.media", "media-", _media)
+    pastes = _Numbered("bart.pastes", "paste-", lambda n: _saved(f"paste-{n}.txt", f"bart.pastes[{n}]"))
+    history = _Numbered("bart.history", "history-", lambda n: _saved(f"history-{n}.json", f"bart.history[{n}]"))
+
+    @staticmethod
+    def whoami():
+        """Current configured provider, model and reasoning effort; queries the host on each call."""
+        return _call("whoami")
 
 
-def whoami():
-    """Current configured provider, model and reasoning effort; queries the host on each call."""
-    return _call("whoami")
+bart = _Bart()
 
 
 def _background(argv, notify, env, **options):
@@ -899,7 +905,7 @@ def _generator(kind):
         result = _call("generate", kind=kind, prompt=prompt, references=encoded)
         if result["text"]:
             print(result["text"])
-        return [media[number] for number in result["ids"]]
+        return [bart.media[number] for number in result["ids"]]
 
     generate.__name__ = kind + "_gen"
     return generate
@@ -1717,7 +1723,7 @@ class _ImageBuffer(io.BytesIO):
 def _show_image(image):
     with _ImageBuffer() as data:
         image.save(data, format="PNG")
-        name = getattr(image, "filename", None) or f"cell[{_activity_cell}] image"
+        name = getattr(image, "filename", None) or f"bart.cells[{_activity_cell}] image"
         _ReadMedia(os.fsdecode(name), data.getvalue())._display()
 
 
@@ -1759,14 +1765,16 @@ class _ReadMedia(os.PathLike):
     def __fspath__(self):
         return self.path
 
-    def __repr__(self):
-        return f"Media({self.path!r}, {len(self.data)} bytes)"
-
-    def _display(self):
+    def _label(self):
         saved = pathlib.Path(self.path)
         match = re.fullmatch(r"media-([0-9]+)", saved.stem)
-        name = f"media[{match[1]}]" if saved.parent == _SAVED and match else self.path
-        _call("media", label=name, data=base64.b64encode(self.data).decode("ascii"))
+        return f"bart.media[{match[1]}]" if saved.parent == _SAVED and match else self.path
+
+    def __repr__(self):
+        return f'<media {_file_attr(self._label())} bytes="{len(self.data)}">call read(image) bare to view</media>'
+
+    def _display(self):
+        _call("media", label=self._label(), data=base64.b64encode(self.data).decode("ascii"))
 
 
 class Mcp:
@@ -1954,7 +1962,7 @@ def _observe_file(function):
 
 read, write, edit = map(_observe_file, (read, write, edit))
 
-bart_builtins = dict(whoami=whoami, run=run, RunError=RunError, bg_run=bg_run, job=job, read=read, write=write, edit=edit, mcp=Mcp(),
+bart_builtins = dict(bart=bart, run=run, RunError=RunError, bg_run=bg_run, read=read, write=write, edit=edit, mcp=Mcp(),
                      Text=Text, Result=Result, SavedStream=SavedStream, BartError=BartError, Job=Job, Cell=Cell, Edit=dict)
 # Trailing double underscores prevent class-name mangling of the injected hook.
 _DISPLAY_HOOK = "__bart_display__"
@@ -2060,8 +2068,7 @@ class _ExpressionDisplay(ast.NodeTransformer):
 
 
 helpers = dict(vars(builtins), **bart_builtins)
-# Common words: a cell's own binding of one of these wins instead of being removed.
-helpers.update(cell=cell, media=media, paste=paste, history=history, Path=pathlib.Path)
+helpers["Path"] = pathlib.Path
 helpers.update({
     _DISPLAY_HOOK: _display_value,
     _VIEW_CALLABLE_HOOK: _view_callable,
@@ -2082,7 +2089,7 @@ def restore():
     if rebound := sorted(names & namespace.keys()):
         for name in rebound:
             del namespace[name]
-        _diagnostic(f'\n<cell id="{_activity_cell}">helper bindings removed; {", ".join(rebound)} are built-ins</cell>')
+        _diagnostic(f'\n<cell id="{_activity_cell}" restored_builtins="{_attr(" ".join(rebound))}">Use other names to keep your bindings across cells.</cell>')
 
 
 class _CellStackSummary(traceback.StackSummary):
@@ -2114,7 +2121,7 @@ class _CellStackSummary(traceback.StackSummary):
 
 
 def execute_cell(code, diffs, cell_number):
-    filename = f"cell[{cell_number}].code"
+    filename = f"bart.cells[{cell_number}].code"
     global _in_cell, _interrupted, _original_bytes, _tracking_full, _diffs, _activity_cell
     try:
         # Discover packages installed since the last cell, including newly

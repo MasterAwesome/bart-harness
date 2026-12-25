@@ -30,7 +30,7 @@ async fn delivered_text_fits_the_budget_whatever_is_added_late() {
     assert!(output.text[999..].starts_with(output::HOST_METADATA_BOUNDARY));
     assert!(output.notes.contains(r#"omitted-bytes="5001""#));
     assert!(
-        output.text.contains("cell[4].remaining()"),
+        output.text.contains("bart.cells[4].remaining()"),
         "the full output stays reachable"
     );
     assert!(

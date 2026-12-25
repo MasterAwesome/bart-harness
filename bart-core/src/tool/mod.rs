@@ -523,7 +523,7 @@ pub async fn deliver(output: &mut Output, context: &Context) -> Vec<crate::histo
                         media.push(file);
                         continue;
                     }
-                    Err(reason) => format!("saved as media[{}]; {reason}", file.number),
+                    Err(reason) => format!("saved as bart.media[{}]; {reason}", file.number),
                 },
                 Err(error) => format!("not saved; {error}"),
             }
@@ -615,7 +615,7 @@ impl Artifacts {
             media_type: file.media_type().into(),
             byte_len: file.bytes().len(),
             label: if file.label.is_empty() {
-                format!(r#"<media ref="media[{number}]"/>"#)
+                format!(r#"<media ref="bart.media[{number}]"/>"#)
             } else {
                 file.label
             },

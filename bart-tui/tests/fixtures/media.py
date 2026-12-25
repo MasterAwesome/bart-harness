@@ -244,7 +244,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
                                                    server.turns[-1]["messages"][-1])
         first, last = server.turns
         assert f"{kind}_gen(" in json.dumps(first["tools"]) and "modalities" not in first
-        assert "media[1]" in last["messages"][-1]["content"] and png not in json.dumps(last)
+        assert "bart.media[1]" in last["messages"][-1]["content"] and png not in json.dumps(last)
         request, = server.generated
         assert "private message" not in json.dumps(request) and "python" not in json.dumps(request)
         if kind == "audio":
@@ -291,7 +291,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
             parts = next(row["parts"] for row in followup["contents"] if row["role"] == "model")
             assert parts[1]["thoughtSignature"] == "signature" and parts[1]["inlineData"]["data"] == png
         else:
-            assert "media[1]" in json.dumps(followup) and png not in json.dumps(followup)
+            assert "bart.media[1]" in json.dumps(followup) and png not in json.dumps(followup)
 
     server.image = image
     for params, tools in [([], True), ([None], True), (["tools"], True), (["temperature"], False)]:

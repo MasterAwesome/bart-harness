@@ -988,7 +988,7 @@ mod cell_click_and_hover {
             ("second", "failure preview\nproblem"),
             ("Context compacted", "compaction body"),
             ("agent review", "agent detail"),
-            ("job[1] · echo ok", "job detail"),
+            ("bart.jobs[1] · echo ok", "job detail"),
         ] {
             let term = paint(&mut app);
             let pos = locate(&term, token);
@@ -1028,18 +1028,18 @@ mod cell_click_and_hover {
         );
 
         let term = paint(&mut app);
-        let job_pos = locate(&term, "job[1] · echo ok");
+        let job_pos = locate(&term, "bart.jobs[1] · echo ok");
         mouse(&mut app, MouseEventKind::Moved, job_pos);
         let term = paint(&mut app);
-        assert!(is_underlined(&term, "job[1] · echo ok"));
+        assert!(is_underlined(&term, "bart.jobs[1] · echo ok"));
         let filler = "row\n".repeat(12);
         app.update(Msg::Events(vec![
             UiEvent::Text(format!("```txt\n{filler}```")),
             UiEvent::Responded,
         ]));
         let term = paint(&mut app);
-        assert!(locate(&term, "job[1] · echo ok").1 < job_pos.1);
-        assert!(!is_underlined(&term, "job[1] · echo ok"));
+        assert!(locate(&term, "bart.jobs[1] · echo ok").1 < job_pos.1);
+        assert!(!is_underlined(&term, "bart.jobs[1] · echo ok"));
 
         // Oversized compaction replay summary evicted by bound_details does not panic.
         let oversized = "x".repeat(33 * 1024 * 1024);

@@ -159,8 +159,8 @@ impl CommandName {
 
     pub(super) fn reference(self) -> String {
         match self {
-            Self::Process { cell, call } => format!("cell[{cell}].run[{call}]"),
-            Self::Job(id) => format!("job[{id}]"),
+            Self::Process { cell, call } => format!("bart.cells[{cell}].run[{call}]"),
+            Self::Job(id) => format!("bart.jobs[{id}]"),
         }
     }
 }
@@ -182,14 +182,14 @@ impl Name {
 
     pub(crate) fn reference(self) -> String {
         match self {
-            Self::Code(cell) => format!("cell[{cell}].code"),
-            Self::Output(cell) => format!("cell[{cell}].output"),
-            Self::Status(cell) => format!("cell[{cell}].status"),
+            Self::Code(cell) => format!("bart.cells[{cell}].code"),
+            Self::Output(cell) => format!("bart.cells[{cell}].output"),
+            Self::Status(cell) => format!("bart.cells[{cell}].status"),
             Self::Command(name) => name.reference(),
-            Self::JobResult(id) => format!("job[{id}]"),
-            Self::Media { number, .. } => format!("media[{number}]"),
-            Self::Paste(id) => format!("paste[{id}]"),
-            Self::History(id) => format!("history[{id}]"),
+            Self::JobResult(id) => format!("bart.jobs[{id}]"),
+            Self::Media { number, .. } => format!("bart.media[{number}]"),
+            Self::Paste(id) => format!("bart.pastes[{id}]"),
+            Self::History(id) => format!("bart.history[{id}]"),
         }
     }
 }
@@ -870,11 +870,13 @@ impl CommandOutput {
         let output = create(path, name.reference(), storage)?;
         let streams = RAW_STREAMS.map(|stream| {
             let reference = match name {
-                CommandName::Process { cell, call } => format!("cell[{cell}].{stream}[{call}]"),
-                CommandName::Job(id) if stream == "combined" => {
-                    format!("job[{id}].output_file.path")
+                CommandName::Process { cell, call } => {
+                    format!("bart.cells[{cell}].{stream}[{call}]")
                 }
-                CommandName::Job(id) => format!("job[{id}].{stream}_file.path"),
+                CommandName::Job(id) if stream == "combined" => {
+                    format!("bart.jobs[{id}].output_file.path")
+                }
+                CommandName::Job(id) => format!("bart.jobs[{id}].{stream}_file.path"),
             };
             create(output.path.with_extension(stream), reference, storage)
         });
@@ -1336,7 +1338,7 @@ pub(super) fn truncation(shown: usize, total: usize, recovery: Recovery) -> Stri
                 tag.push_str(r#" saved="partial""#);
             }
             if shown < total {
-                let _ = write!(tag, r#" next="cell[{cell}].remaining()""#);
+                let _ = write!(tag, r#" next="bart.cells[{cell}].remaining()""#);
             } else {
                 let _ = write!(tag, r#" cell="{cell}""#);
             }
@@ -1430,8 +1432,11 @@ impl Storage {
     }
 
     pub(in crate::tool) async fn remaining(&self, cell: u64, room: usize) -> Result<Page, String> {
-        let unknown =
-            || format!("cell[{cell}] has no continuation cursor; use read(cell[{cell}].output)");
+        let unknown = || {
+            format!(
+                "bart.cells[{cell}] has no continuation cursor; use read(bart.cells[{cell}].output)"
+            )
+        };
         loop {
             let (saved, shown) = {
                 let outputs = self.outputs.lock().expect(crate::NOT_POISONED);
@@ -1445,7 +1450,7 @@ impl Storage {
                     .map_err(|error| error.to_string())?
                     .map_err(|error| {
                         format!(
-                            "cannot continue cell[{cell}]: {error}; use read(cell[{cell}].output)"
+                            "cannot continue bart.cells[{cell}]: {error}; use read(bart.cells[{cell}].output)"
                         )
                     })?;
             let mut outputs = self.outputs.lock().expect(crate::NOT_POISONED);

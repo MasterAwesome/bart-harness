@@ -27,7 +27,7 @@ async fn a_huge_unicode_line_shows_an_exact_prefix_and_saves_the_whole_capture()
     assert_eq!(text, line[..16 * 1024]);
     assert_eq!(
         notes,
-        "<output omitted-bytes=\"49153\" next=\"cell[2].remaining()\"/>\n"
+        "<output omitted-bytes=\"49153\" next=\"bart.cells[2].remaining()\"/>\n"
     );
     assert!(!text.contains("<output "));
     assert_eq!(
@@ -54,7 +54,7 @@ async fn a_huge_unicode_line_shows_an_exact_prefix_and_saves_the_whole_capture()
             .await
             .err()
             .unwrap()
-            .contains("read(cell[99].output)")
+            .contains("read(bart.cells[99].output)")
     );
     let mut collector = Collector::new(4096, &storage, Name::Output(3)).unwrap();
     collector.line("heading");
@@ -92,7 +92,7 @@ fn one_file_stops_at_its_limit_and_says_so() {
         "no synthetic tail is shown"
     );
     assert!(
-        notes.contains("cell[3].output, incomplete: file limit reached (64 MiB)"),
+        notes.contains("bart.cells[3].output, incomplete: file limit reached (64 MiB)"),
         "{notes}"
     );
 
@@ -169,7 +169,10 @@ async fn reopening_an_incomplete_output_keeps_it_incomplete_and_counts_from_its_
     assert_eq!(text, "z".repeat(100));
     assert!(notes.contains(r#"omitted-bytes="4208""#));
     assert_eq!(saved.bytes, earlier.bytes + 801);
-    assert!(notes.contains("cell[1].output, incomplete"), "{notes}");
+    assert!(
+        notes.contains("bart.cells[1].output, incomplete"),
+        "{notes}"
+    );
     assert!(
         !fs::read_to_string(dir.path().join("output-1.log"))
             .unwrap()

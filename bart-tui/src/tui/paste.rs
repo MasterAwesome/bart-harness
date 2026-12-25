@@ -43,7 +43,7 @@ fn line_unit(lines: usize) -> &'static str {
 impl Reference {
     pub(super) fn text(&self) -> String {
         format!(
-            "{PREFIX}{} chars; paste[{}]]",
+            "{PREFIX}{} chars; bart.pastes[{}]]",
             thousands(self.chars),
             self.id
         )
@@ -57,7 +57,7 @@ impl Reference {
 pub(super) fn references(text: &str) -> impl Iterator<Item = (Range<usize>, Reference)> {
     text.match_indices(PREFIX).filter_map(move |(start, _)| {
         let (chars, rest) = text[start + PREFIX.len()..].split_once(' ')?;
-        let rest = rest.strip_prefix("chars; paste[")?;
+        let rest = rest.strip_prefix("chars; bart.pastes[")?;
         let (id, rest) = rest.split_at(rest.find(['[', ']'])?);
         let tail = rest.strip_prefix("]]")?;
         let end = text.len() - tail.len() + usize::from(tail.starts_with('\n'));

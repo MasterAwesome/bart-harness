@@ -300,7 +300,7 @@ pub(super) fn project(request: &super::Request) -> std::sync::Arc<Vec<Message>> 
                     || request.modalities.require_input(&file.media_type).is_err() =>
             {
                 history.to_mut()[index] = Message::Instruction(
-                    format!(r#"<media ref="media[{}]" type="{}" shown="false">unavailable on this route</media>"#,file.number, crate::xml::attr(&file.media_type))
+                    format!(r#"<media ref="bart.media[{}]" type="{}" shown="false">unavailable on this route</media>"#,file.number, crate::xml::attr(&file.media_type))
                     .into(),
                 );
             }
@@ -323,7 +323,7 @@ pub(super) fn project(request: &super::Request) -> std::sync::Arc<Vec<Message>> 
                         }
                         part.content = Content::Text(
                             format!(
-                                r#"<media ref="media[{}]" type="{}"/>"#,
+                                r#"<media ref="bart.media[{}]" type="{}"/>"#,
                                 file.number,
                                 crate::xml::attr(&file.media_type)
                             )

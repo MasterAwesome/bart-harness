@@ -504,17 +504,17 @@ impl Jobs {
             return job
                 .capture
                 .clone()
-                .ok_or_else(|| format!("job[{id}] is not ready"));
+                .ok_or_else(|| format!("bart.jobs[{id}] is not ready"));
         }
         let path = context.spill_dir.join(format!("job-{id}.json"));
         tokio::task::spawn_blocking(move || {
             let bytes = crate::persist::read(&path, 64 * 1024)
-                .map_err(|_| format!("cannot read job[{id}] result"))?
-                .ok_or_else(|| format!("job[{id}] has no retained result; it may be unknown or lost during session shutdown"))?;
+                .map_err(|_| format!("cannot read bart.jobs[{id}] result"))?
+                .ok_or_else(|| format!("bart.jobs[{id}] has no retained result; it may be unknown or lost during session shutdown"))?;
             let result: super::process::ProgramResult = serde_json::from_slice(&bytes)
-                .map_err(|_| format!("job[{id}] result is incomplete or invalid"))?;
+                .map_err(|_| format!("bart.jobs[{id}] result is incomplete or invalid"))?;
             Ok(result.payload(super::output::CommandName::Job(id)))
-        }).await.map_err(|_| format!("cannot retrieve job[{id}] result; outcome unknown"))?
+        }).await.map_err(|_| format!("cannot retrieve bart.jobs[{id}] result; outcome unknown"))?
     }
 
     pub(super) async fn wait(
@@ -531,7 +531,7 @@ impl Jobs {
             && self.state().running.contains_key(&id)
         {
             return Err(format!(
-                "job[{id}] is still running after {}s; call job[{id}].wait() again to continue waiting",
+                "bart.jobs[{id}] is still running after {}s; call bart.jobs[{id}].wait() again to continue waiting",
                 timeout.as_secs_f64()
             ));
         }
@@ -623,7 +623,7 @@ impl Jobs {
         let mut text = String::from("Running:");
         for (id, command) in active {
             use std::fmt::Write as _;
-            let _ = write!(text, " job[{id}]");
+            let _ = write!(text, " bart.jobs[{id}]");
             if let Some(label) = command
                 .args()
                 .first()
@@ -764,7 +764,7 @@ impl Jobs {
                 }
                 HandoffResult::Finished => {}
                 HandoffResult::Failed(reason) => {
-                    failure.get_or_insert_with(|| format!("cannot keep job[{id}]: {reason}"));
+                    failure.get_or_insert_with(|| format!("cannot keep bart.jobs[{id}]: {reason}"));
                 }
             }
         }

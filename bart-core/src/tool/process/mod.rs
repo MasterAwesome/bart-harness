@@ -607,7 +607,7 @@ impl ProgramResult {
         .filter_map(|(label, reason)| reason.as_ref().map(|reason| format!("{label}: {reason}")))
         .collect();
         if let Some(job) = self.adopted {
-            parts.push(format!("left processes running as job[{job}]"));
+            parts.push(format!("left processes running as bart.jobs[{job}]"));
         }
         (!parts.is_empty()).then(|| parts.join("; "))
     }

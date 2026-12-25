@@ -72,7 +72,7 @@ impl Interpreter {
 
     pub(in crate::tool) fn snapshot(&self) -> String {
         self.with_inventory(|cell, value| {
-            let mut text = format!("Python live at cell[{cell}].");
+            let mut text = format!("Python live at bart.cells[{cell}].");
             let Some(bindings) = value["bindings"].as_array() else {
                 return format!("{text} Inventory unavailable.");
             };
@@ -97,12 +97,12 @@ impl Interpreter {
                 if kind == "function"
                     && let Some(cell) = entry["source"]
                         .as_str()
-                        .and_then(|s| s.strip_prefix("cell["))
+                        .and_then(|s| s.strip_prefix("bart.cells["))
                         .and_then(|s| s.strip_suffix("].code"))
                         .and_then(|s| s.parse::<u64>().ok())
                 {
                     use std::fmt::Write as _;
-                    let _ = write!(item, "@cell[{cell}]");
+                    let _ = write!(item, "@bart.cells[{cell}]");
                 }
                 let size = item.chars().count() + 2;
                 if size > left {
@@ -369,7 +369,7 @@ pub(super) async fn collect(
                 held.1.saved.clone(),
             )
             .await
-            .map_err(|e| format!("cannot collect cell[{cell}]: {e}"))?;
+            .map_err(|e| format!("cannot collect bart.cells[{cell}]: {e}"))?;
             let (running, busy) = scopeguard::ScopeGuard::into_inner(held);
             (running, Capture::continuation(files, busy.processes, live))
         }

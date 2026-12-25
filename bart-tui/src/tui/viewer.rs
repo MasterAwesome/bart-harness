@@ -1407,7 +1407,7 @@ mod tests {
             transcript.apply(
                 crate::tui::session::UiEvent::Media {
                     path: saved.clone(),
-                    label: "media[1] · image/png".into(),
+                    label: "bart.media[1] · image/png".into(),
                 },
                 80,
             );

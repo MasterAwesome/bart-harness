@@ -174,19 +174,23 @@ async fn cells_keep_state_and_show_output_values_and_failures() {
     );
     let rebinding = cell(
         &context,
-        "globals()['edit'] = 1\nfor read in ['mine']: pass\nread",
+        "bart = globals()['edit'] = 1\nfor read in ['mine']: pass\nread",
     )
     .await;
     assert!(
         rebinding.text.starts_with("'mine'")
-            && rebinding.text.ends_with(&format!(
-                "<cell id=\"{}\">helper bindings removed; edit, read are built-ins</cell>",
-                rebinding.cell.unwrap()
-            )),
+            && rebinding
+                .text
+                .contains(r#"restored_builtins="bart edit read""#),
         "a cell's rebinding works inside it and is reported: {}",
         rebinding.text
     );
-    text(&context, "callable(read) and callable(edit)", "True").await;
+    text(
+        &context,
+        "callable(read) and callable(edit) and callable(bart.whoami)",
+        "True",
+    )
+    .await;
     assert!(
         cell(
             &context,
@@ -500,12 +504,13 @@ async fn run_preserves_failure_adopts_survivors_and_kills_on_timeout() {
         "a leftover process held sh open"
     );
     assert!(
-        left.text.contains("left processes running as job[") && left.text.contains("exit=\"0\""),
+        left.text.contains("left processes running as bart.jobs[")
+            && left.text.contains("exit=\"0\""),
         "{}",
         left.text
     );
     let id = context.live.jobs()[0].job.unwrap();
-    let killed = cell(&context, &format!("assert job[{id}].kill() is None")).await;
+    let killed = cell(&context, &format!("assert bart.jobs[{id}].kill() is None")).await;
     assert!(
         !killed.is_error() && killed.text.contains("cancel-requested"),
         "{}",
@@ -561,7 +566,7 @@ async fn json_stdout_survives_long_lines_in_tool_results_and_saved_output() {
     );
     text(
         &context,
-        "json.loads(cell[1].output.read_text()) == 'x ' * 16385",
+        "json.loads(bart.cells[1].output.read_text()) == 'x ' * 16385",
         "True",
     )
     .await;
@@ -583,7 +588,7 @@ async fn oversized_prints_keep_a_contiguous_cursor_and_honor_requested_pages() {
         assert!(!prefix.is_empty() && prefix.len() < budget / 2);
         let next = Box::pin(cell(
             &context,
-            &format!("part = cell[{number}].remaining()\npart\nprint('x' * 150000)"),
+            &format!("part = bart.cells[{number}].remaining()\npart\nprint('x' * 150000)"),
         ))
         .await;
         let page = next.text.split_once("<output ").unwrap().0;
@@ -607,13 +612,14 @@ async fn long_output_is_bounded_and_saved() {
     assert!(saved.is_complete());
     let number = long.cell.unwrap();
     assert!(
-        long.text.contains(&format!("cell[{number}].remaining()")),
+        long.text
+            .contains(&format!("bart.cells[{number}].remaining()")),
         "{}",
         long.text
     );
     text(
         &context,
-        &format!("print(len(read(cell[{number}].output).splitlines()))"),
+        &format!("print(len(read(bart.cells[{number}].output).splitlines()))"),
         "25000",
     )
     .await;
@@ -643,7 +649,7 @@ async fn long_output_is_bounded_and_saved() {
             "print(part)"
         };
         let code = format!(
-            "{prefix}part = cell[{number}].remaining()\nwith open('part', 'wb') as file: size = file.write(part.encode())\n{display}"
+            "{prefix}part = bart.cells[{number}].remaining()\nwith open('part', 'wb') as file: size = file.write(part.encode())\n{display}"
         );
         let output = cell(&context, &code).await;
         assert!(
@@ -666,12 +672,12 @@ async fn long_output_is_bounded_and_saved() {
     assert_eq!(combined, full);
     text(
         &context,
-        &format!("cell[{number}].remaining()"),
+        &format!("bart.cells[{number}].remaining()"),
         r#"<output end="true"/>"#,
     )
     .await;
-    let unknown = cell(&context, "cell[2].remaining()").await;
-    assert!(unknown.is_error() && unknown.text.contains("read(cell[2].output)"));
+    let unknown = cell(&context, "bart.cells[2].remaining()").await;
+    assert!(unknown.is_error() && unknown.text.contains("read(bart.cells[2].output)"));
 }
 
 #[tokio::test]
@@ -801,13 +807,13 @@ else:
             && assigned.text.contains("file:///report.csv")
             && assigned
                 .text
-                .contains(r#"<media ref="media[1]" shown="false"/>"#)
+                .contains(r#"<media ref="bart.media[1]" shown="false"/>"#)
             && !assigned.text.contains(r#""rows":"#),
         "{}",
         assigned.text
     );
     assert!(assigned.media.is_empty());
-    let viewed = cell(&context, "read(media[1])").await;
+    let viewed = cell(&context, "read(bart.media[1])").await;
     assert!(!viewed.is_error(), "{}", viewed.text);
     assert_eq!(viewed.media.len(), 1);
     let printed_mixed = cell(&context, "print(mcp(\"com.example staging'$/mixed\", {}))").await;
@@ -847,7 +853,7 @@ else:
                 && (bare
                     || broken
                         .text
-                        .contains(r#"<media ref="media[2]" shown="false"/>"#)),
+                        .contains(r#"<media ref="bart.media[2]" shown="false"/>"#)),
             "{}",
             broken.text
         );
@@ -869,7 +875,7 @@ rows[0]["value"]
             )
             && batch_assigned
                 .text
-                .contains(r#"<media ref="media[3]" shown="false"/>"#)
+                .contains(r#"<media ref="bart.media[3]" shown="false"/>"#)
             && batch_assigned.text.ends_with("\n'first\\nsecond'"),
         "{}",
         batch_assigned.text
@@ -1573,7 +1579,7 @@ async fn edit_failures_keep_batch_scope_prior_effects_and_nested_tracebacks() {
     .await;
     assert!(failure.is_error());
     for detail in [
-        "cell[1].code:2",
+        "bart.cells[1].code:2",
         "edit #2",
         "settings",
         "closest line 3: 'count = 3'",
@@ -1818,7 +1824,7 @@ fn description_distinguishes_readable_media_from_generation_routes() {
     surface.modalities.set(Capability::Image, false);
     let text = definition(&surface).description;
     assert!(!text.contains("media inputs: none"));
-    assert!(!text.contains("read(media["));
+    assert!(!text.contains("read(bart.media["));
     assert!(!text.contains("returned media"));
     assert!(!text.contains("video_gen("));
     let signature = |name: &str| text.lines().find(|line| line.contains(name)).unwrap();
@@ -1835,7 +1841,7 @@ fn description_distinguishes_readable_media_from_generation_routes() {
     }
     let text = definition(&surface).description;
     assert!(text.contains("previews Audio, Video, PDF, Document."));
-    assert!(text.contains("read(media["));
+    assert!(text.contains("read(bart.media["));
     assert!(text.contains("returned media"));
 }
 
@@ -1925,19 +1931,23 @@ async fn job_wait_exists_only_in_autonomous_sessions() {
         let context = session(dir.path(), Confinement::Unrestricted, 10_000);
         context.set_turn_mode(mode);
         let code = if can_wait {
-            "j = bg_run(['echo', 'waited'])\nassert hasattr(j, 'wait')\nr = j.wait()\nassert type(r) is Result and r.returncode == 0 and r.stdout == 'waited\\n'\nj.wait()"
+            "job = bg_run(['echo', 'waited'])"
         } else {
-            "j = bg_run(['true'])\nassert not hasattr(j, 'wait')"
+            "job = bg_run(['true'])"
         };
-        let output = cell(&context, code).await;
-        assert!(!output.is_error(), "{}", output.text);
+        let started = cell(&context, code).await;
+        assert!(!started.is_error(), "{}", started.text);
         if can_wait {
+            let output = cell(&context, "r = job.wait()\nassert type(r) is Result and r.returncode == 0 and r.stdout == 'waited\\n'\nbart.jobs[job.id].wait()").await;
+            assert!(!output.is_error(), "{}", output.text);
             assert_eq!(output.text, "<job id=\"1\" exit=\"0\">\nwaited\n</job>");
             assert_eq!(output.waited_jobs, [1]);
             assert!(context.jobs.has_notifications());
             let assigned = cell(&context, "bad = bg_run(['false']).wait()").await;
             assert_eq!(assigned.text, r#"<job id="2" exit="1"/>"#);
             assert_eq!(assigned.waited_jobs, [2]);
+        } else {
+            text(&context, "print(hasattr(job, 'wait'))", "False").await;
         }
     }
 }
@@ -2108,7 +2118,7 @@ async fn full_job_registry_refuses_foreground_before_spawning_and_recovers() {
     let context = session(dir.path(), Confinement::Unrestricted, 10000);
     let result = cell(
         &context,
-        "jobs = [bg_run([\"bash\", \"-c\", 'sleep 30']) for _ in range(16)]\nrun([\"bash\", \"-c\", 'touch must-not-exist'], check=True)",
+        "handles = [bg_run([\"bash\", \"-c\", 'sleep 30']) for _ in range(16)]\nrun([\"bash\", \"-c\", 'touch must-not-exist'], check=True)",
     )
     .await;
     assert!(
@@ -2118,7 +2128,7 @@ async fn full_job_registry_refuses_foreground_before_spawning_and_recovers() {
     );
     assert!(!dir.path().join("must-not-exist").exists());
     assert_eq!(context.jobs.running_count(), 16);
-    let ended = cell(&context, "for j in jobs: j.kill()\nprint('stopped')").await;
+    let ended = cell(&context, "for j in handles: j.kill()\nprint('stopped')").await;
     assert!(
         !ended.is_error() && ended.text.ends_with("stopped"),
         "{}",
@@ -2191,8 +2201,8 @@ r = run(["python3", "-c", "import sys; sys.stdout.write('line\\n'*130000); sys.s
 assert r.stdout == 'line\n'*130000 and r.stderr == 'warn\n'
 assert len(r.output) == 650005
 assert r.stdout.count('\n') == 130000
-assert list(cell[1].run) == list(cell[1].stdout) == list(cell[1].stderr) == list(cell[1].combined) == [1]
-assert not list(cell[1].code.parent.glob('run-1-*'))
+assert list(bart.cells[1].run) == list(bart.cells[1].stdout) == list(bart.cells[1].stderr) == list(bart.cells[1].combined) == [1]
+assert not list(bart.cells[1].code.parent.glob('run-1-*'))
 print('views read')"#)).await;
     assert!(
         !first.is_error() && first.text.contains("views read"),
@@ -2204,10 +2214,10 @@ print('views read')"#)).await;
     Box::pin(text(
         &resumed,
         r"
-assert list(cell[1].run) == [1]
-assert cell[1].stdout[1].read_bytes() == b'line\n'*130000
-assert not list(cell[1].code.parent.glob('run-1-1.log'))
-assert cell[1].stderr[1].read_bytes() == b'warn\n'
+assert list(bart.cells[1].run) == [1]
+assert bart.cells[1].stdout[1].read_bytes() == b'line\n'*130000
+assert not list(bart.cells[1].code.parent.glob('run-1-1.log'))
+assert bart.cells[1].stderr[1].read_bytes() == b'warn\n'
 print('restored')",
         "restored",
     ))
@@ -2232,7 +2242,7 @@ async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() 
     context.jobs.settled().await;
     let restarted = call(
         &json!({"restart": true, "code": format!(
-            "assert 'echo one' in read(cell[{number}].code)\nassert read(cell[{number}].run[2]) == 'two\\n'\nsaved = read(cell[{number}].output)\nassert 'one' in saved and 'two' in saved\nassert 'jobbed' in job[{}].stdout\nprint('artifacts recovered')", started.jobs[0])}),
+            "assert 'echo one' in read(bart.cells[{number}].code)\nassert read(bart.cells[{number}].run[2]) == 'two\\n'\nsaved = read(bart.cells[{number}].output)\nassert 'one' in saved and 'two' in saved\nassert 'jobbed' in bart.jobs[{}].stdout\nprint('artifacts recovered')", started.jobs[0])}),
         &context,
     ).await;
     assert!(
@@ -2241,24 +2251,29 @@ async fn earlier_cells_processes_and_jobs_are_files_by_number_across_restarts() 
         restarted.text
     );
     for missing in [
-        "cell[999]",
-        "cell[1].run[9]",
-        "media[1]",
-        "paste[1]",
-        "cell[0]",
+        "bart.cells[999]",
+        "bart.cells[1].run[9]",
+        "bart.media[1]",
+        "bart.pastes[1]",
+        "bart.cells[0]",
     ] {
         refused(&context, missing).await;
     }
     text(
         &context,
         &format!(
-            "assert {number} in cell and 999 not in cell and 0 not in cell and 'x' not in cell and True not in cell\nassert cell.get(True) is None and cell.get({number}).output == cell[{number}].output\nassert ({number}, cell[{number}]) in cell.items() and (999, None) not in cell.items()\ncell[{number}].output.with_name('job-999.json').touch()\nassert 999 not in job and job.get(999) is None\nassert 1 not in paste and paste.get(1) is None\nassert 1 not in media and media.get(1, 'none') == 'none'\nassert 2 in cell[{number}].run and 9 not in cell[{number}].run\nassert cell[{number}].run.get(9) is None and cell[{number}].run.get(2) == cell[{number}].run[2]\nprint('mapping ok')"
+            "assert {number} in bart.cells and 999 not in bart.cells and 0 not in bart.cells and 'x' not in bart.cells and True not in bart.cells\nassert bart.cells.get(True) is None and bart.cells.get({number}).output == bart.cells[{number}].output\nassert ({number}, bart.cells[{number}]) in bart.cells.items() and (999, None) not in bart.cells.items()\nbart.cells[{number}].output.with_name('job-999.json').touch()\nassert 999 not in bart.jobs and bart.jobs.get(999) is None\nassert 1 not in bart.pastes and bart.pastes.get(1) is None\nassert 1 not in bart.media and bart.media.get(1, 'none') == 'none'\nassert 2 in bart.cells[{number}].run and 9 not in bart.cells[{number}].run\nassert bart.cells[{number}].run.get(9) is None and bart.cells[{number}].run.get(2) == bart.cells[{number}].run[2]\nprint('mapping ok')"
         ),
         "mapping ok",
     )
     .await;
-    cell(&context, "cell = 5").await;
-    text(&context, "print(cell)", "5").await;
+    cell(&context, "jobs, cells, media, pastes, history = range(5)").await;
+    text(
+        &context,
+        "print(jobs, cells, media, pastes, history, 1 in bart.cells)",
+        "0 1 2 3 4 True",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2290,7 +2305,7 @@ async fn a_call_that_only_waited_for_a_busy_cell_is_not_numbered_as_one() {
     assert!(ran > busy.cell.unwrap());
     text(
         &context,
-        &format!("code = read(cell[{ran}].code)\nprint(code)"),
+        &format!("code = read(bart.cells[{ran}].code)\nprint(code)"),
         "print('ran')",
     )
     .await;
@@ -2324,7 +2339,7 @@ for redirect, stdout_eof, stderr_eof in [
 ]:
     r = run(["sh", "-c", f"echo stdout; echo stderr >&2; {redirect} sleep 30 & exit 0"], check=True)
     assert r.retained_job is not None, redirect
-    j = job[r.retained_job]
+    j = bart.jobs[r.retained_job]
     try:
         assert r.stdout_file.path.read_bytes() == b"stdout\n"
         assert r.stderr_file.path.read_bytes() == b"stderr\n"
@@ -2354,7 +2369,7 @@ async fn an_adopted_foreground_job_is_reachable_and_numbered_as_a_job() {
     context.jobs.settled().await;
     text(
         &context,
-        &format!("j = job[{id}]\nassert j.stdout == 'before\\nafter\\n' and j.stderr == ''\nassert j.outcome == {{'exit':0}} and j\nassert j.stdout_file.path == r.stdout_file.path\nt = repr(j); print('before' in t and 'after' in t)"),
+        &format!("j = bart.jobs[{id}]\nassert j.stdout == 'before\\nafter\\n' and j.stderr == ''\nassert j.outcome == {{'exit':0}} and j\nassert j.stdout_file.path == r.stdout_file.path\nt = repr(j); print('before' in t and 'after' in t)"),
         "True",
     )
     .await;
@@ -2391,11 +2406,20 @@ async fn showing_a_saved_image_again_names_it_without_its_path() {
         crate::history::test_support::PNG,
     )
     .unwrap();
-    let mut shown = cell(&context, "read(media[3])").await;
+    let printed = cell(&context, "image = read(bart.media[3])\nprint(image)").await;
     let saved = context.artifacts.dir().to_string_lossy().into_owned();
+    assert_eq!(printed.media.len(), 0);
+    assert!(
+        printed.text.contains("call read(image) bare to view"),
+        "{}",
+        printed.text
+    );
+    assert!(printed.text.contains("bart.media[3]"));
+    assert!(!printed.text.contains(&saved));
+    let mut shown = cell(&context, "read(image)").await;
     assert!(!shown.text.contains(&saved), "{}", shown.text);
     assert_eq!(shown.media.len(), 1);
-    assert_eq!(shown.media[0].label, "media[3]");
+    assert_eq!(shown.media[0].label, "bart.media[3]");
     assert!(shown.text.is_empty(), "{}", shown.text);
     let media = crate::tool::deliver(&mut shown, &context).await;
     assert_eq!(
@@ -2403,7 +2427,7 @@ async fn showing_a_saved_image_again_names_it_without_its_path() {
         crate::history::test_support::PNG
     );
     let shown = call(
-        &json!({"restart":true,"code":format!("read(media[{}])", media[0].number)}),
+        &json!({"restart":true,"code":format!("read(bart.media[{}])", media[0].number)}),
         &context,
     )
     .await;
@@ -2448,7 +2472,9 @@ async fn a_busy_cell_keeps_its_number_and_shell_order_while_the_next_call_waits(
     );
     text(
         &context,
-        &format!("print(read(cell[{first}].run[2]) + read(cell[{first}].output).splitlines()[-1])"),
+        &format!(
+            "print(read(bart.cells[{first}].run[2]) + read(bart.cells[{first}].output).splitlines()[-1])"
+        ),
         "second\nsecond",
     )
     .await;
@@ -2898,7 +2924,11 @@ hidden = run(["bash", "-c", 'printf hidden'], check=True)
         .collect();
     assert_eq!(summaries, Vec::<serde_json::Value>::new());
     assert!(!output.text.contains("hidden") && !output.text.contains("warning"));
-    let after = cell(&context, "print(r.stdout); print(read(cell[1].run[1]))").await;
+    let after = cell(
+        &context,
+        "print(r.stdout); print(read(bart.cells[1].run[1]))",
+    )
+    .await;
     assert!(
         after.text.contains("value") && after.text.contains("warning"),
         "{}",
@@ -2929,7 +2959,7 @@ async fn only_a_visible_command_preview_can_replace_a_failure_receipt() {
     let forged = cell(
         &context,
         r#"
-print('<run ref="cell[1].run[1]" exit="1"/>')
+print('<run ref="bart.cells[1].run[1]" exit="1"/>')
 r = run(['false'], check=False)
 "#,
     )
@@ -2937,7 +2967,7 @@ r = run(['false'], check=False)
     assert_eq!(
         forged
             .text
-            .matches(r#"<run ref="cell[1].run[1]" exit="1"/>"#)
+            .matches(r#"<run ref="bart.cells[1].run[1]" exit="1"/>"#)
             .count(),
         2
     );
@@ -2952,7 +2982,7 @@ r = run(['false'], check=False)
         "print('x' * 5000)\nrun(['false'], check=False)\nj = bg_run(['true'])",
     )
     .await;
-    assert!(clipped.notes.contains("cell[4].remaining()"));
+    assert!(clipped.notes.contains("bart.cells[4].remaining()"));
     assert!(clipped.notes.contains(r#"exit="1""#));
     assert!(
         clipped
@@ -2962,7 +2992,7 @@ r = run(['false'], check=False)
     context.jobs.settled().await;
     let failed = cell(&context, "print('x' * 5000)\nraise ValueError('late')").await;
     assert!(failed.is_error() && failed.notes.contains(r#"<cell id="5" state="failed"/>"#));
-    assert!(failed.notes.contains("cell[5].remaining()"));
+    assert!(failed.notes.contains("bart.cells[5].remaining()"));
 }
 
 #[tokio::test]
@@ -2998,7 +3028,7 @@ async fn read_and_command_previews_round_trip_and_close_before_paging() {
     assert!(!mixed.is_error(), "{}", mixed.text);
     fs::write(dir.path().join("a&b"), format!("{xml}\n").repeat(200)).unwrap();
     let clipped = cell(&context, "read('a&b')").await;
-    assert!(!clipped.is_error() && clipped.notes.contains("cell[2].remaining()"));
+    assert!(!clipped.is_error() && clipped.notes.contains("bart.cells[2].remaining()"));
     let preview = clipped
         .text
         .strip_suffix(&clipped.notes)
@@ -3015,8 +3045,8 @@ async fn read_and_command_previews_round_trip_and_close_before_paging() {
         &format!(
             r"
 assert read('a&b') == ({xml:?} + '\n') * 200
-page = cell[2].remaining()
-assert page and cell[2].output.read_text()[{offset}:].startswith(page)
+page = bart.cells[2].remaining()
+assert page and bart.cells[2].output.read_text()[{offset}:].startswith(page)
 ",
             offset = kept.len()
         ),
@@ -3058,9 +3088,9 @@ async fn split_output_preserves_literal_tags_and_pages_from_the_real_cut() {
         &context,
         &format!(
             r"
-page = cell[2].remaining()
-assert page and cell[2].output.read_bytes()[{}:].startswith(page.encode())
-assert cell[2].run[1].read_text() == 'first\nignored\n' + '界'*1000 + '\nlast\n'
+page = bart.cells[2].remaining()
+assert page and bart.cells[2].output.read_bytes()[{}:].startswith(page.encode())
+assert bart.cells[2].run[1].read_text() == 'first\nignored\n' + '界'*1000 + '\nlast\n'
 ",
             kept.len()
         ),
@@ -3100,11 +3130,11 @@ run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
         let display = format!("<run exit=\"0\">\n{word}\n</run>");
         assert_eq!(output.text.matches(&display).count(), 1, "{}", output.text);
     }
-    assert_eq!(output.text.matches("cell[1].run[7]").count(), 1);
+    assert_eq!(output.text.matches("bart.cells[1].run[7]").count(), 1);
     assert!(
         output
             .text
-            .contains("<run ref=\"cell[1].run[7]\" exit=\"7\">\nstderr-output\n</run>")
+            .contains("<run ref=\"bart.cells[1].run[7]\" exit=\"7\">\nstderr-output\n</run>")
     );
     let mixed = cell(&context, "run(['bash', '-c', 'echo out-success; echo err-success >&2'], check=True)\nrun(['bash', '-c', 'echo out-failure; echo err-failure >&2; exit 2'], check=False)").await;
     assert!(!mixed.is_error(), "{}", mixed.text);
@@ -3112,7 +3142,7 @@ run(["bash", "-c", "printf stderr-output >&2; exit 7"], check=False)
         assert_eq!(mixed.text.matches(marker).count(), 1, "{}", mixed.text);
     }
     let later = cell(&context, "held").await;
-    assert!(later.text.contains("cell[1].run[1]") && later.text.contains("held-output"));
+    assert!(later.text.contains("bart.cells[1].run[1]") && later.text.contains("held-output"));
     let empty = cell(&context, "run(['true'], check=True)").await;
     assert!(empty.text.starts_with("<run exit=\"0\"/>"));
     assert!(!empty.text.contains("full") && !empty.text.contains("[no output]"));
@@ -3138,7 +3168,7 @@ else:
     assert!(
         output
             .text
-            .contains("<run ref=\"cell[1].run[1]\" exit=\"0\">"),
+            .contains("<run ref=\"bart.cells[1].run[1]\" exit=\"0\">"),
         "{}",
         &output.text[..output.text.len().min(300)]
     );
@@ -3149,7 +3179,7 @@ else:
     )
     .await;
     assert!(!binary.is_error() && binary.text.contains('�'));
-    let recovered = call(&json!({"restart": true, "code": "assert cell[1].stdout[1].read_bytes() == b'x' * 20000 + b'END'\nassert cell[1].stderr[1].read_bytes() == bytes([255])"}), &context).await;
+    let recovered = call(&json!({"restart": true, "code": "assert bart.cells[1].stdout[1].read_bytes() == b'x' * 20000 + b'END'\nassert bart.cells[1].stderr[1].read_bytes() == bytes([255])"}), &context).await;
     assert!(!recovered.is_error(), "{}", recovered.text);
     assert!(
         !output
@@ -3162,7 +3192,7 @@ else:
         r#"
 p=run(['bash', '-c', 'echo partial-output; sleep 30 & exit 0'], check=True)
 p
-job[p.retained_job].kill()
+bart.jobs[p.retained_job].kill()
 "#,
     )
     .await;
@@ -3177,7 +3207,9 @@ job[p.retained_job].kill()
         partial.text
     );
     assert!(
-        partial.text.contains("left processes running as job["),
+        partial
+            .text
+            .contains("left processes running as bart.jobs["),
         "{}",
         partial.text
     );
@@ -3205,7 +3237,7 @@ assert json.loads(r.stdout) == list(range(20000))
 try:
     r.stderr
 except BartError as error:
-    assert 'cell[1].stderr[1].read_bytes()' in str(error)
+    assert 'bart.cells[1].stderr[1].read_bytes()' in str(error)
 else:
     raise AssertionError('binary stderr was silently decoded')
 assert r.stdout_file.incomplete is None and r.stderr_file.incomplete is None
@@ -3346,7 +3378,7 @@ async fn success_statuses_stay_out_of_the_result_without_hiding_failure_or_incom
     assert!(!output.is_error(), "{}", output.text);
     assert!(!output.text.contains("exit=\"0\""), "{}", output.text);
     assert!(
-        output.text.contains("cell[1].run[71]\" exit=\"7\""),
+        output.text.contains("bart.cells[1].run[71]\" exit=\"7\""),
         "{}",
         output.text
     );
@@ -3357,7 +3389,7 @@ async fn success_statuses_stay_out_of_the_result_without_hiding_failure_or_incom
     );
     let output = cell(
         &context,
-        "r=run(['true'], check=True); r=run(['bash','-c','echo prefix; sleep 30 &'], check=True); job[r.retained_job].kill(); r=run(['true'], check=True)",
+        "r=run(['true'], check=True); r=run(['bash','-c','echo prefix; sleep 30 &'], check=True); bart.jobs[r.retained_job].kill(); r=run(['true'], check=True)",
     )
     .await;
     assert!(output.text.contains("stdout incomplete"), "{}", output.text);
@@ -3435,7 +3467,7 @@ async fn compaction_snapshot_recovers_reused_helpers_beyond_the_inventory_limit(
     assert!(!context.python_snapshot().contains("helper:"));
     text(&context, "secret = 'do not display'\nhelper(41)", "42").await;
     let snapshot = context.python_snapshot();
-    let helper = format!("helper:function@cell[{}]", first.cell.unwrap());
+    let helper = format!("helper:function@bart.cells[{}]", first.cell.unwrap());
     assert!(snapshot.contains(&helper));
     assert!(!snapshot.contains("do not display"));
     assert!(!snapshot.contains("original:") && !snapshot.contains("os:module"));
@@ -3490,12 +3522,12 @@ async fn function_inventory_points_to_defining_cells_through_aliases_and_redefin
     };
     assert_eq!(
         binding("helper")["source"],
-        format!("cell[{}].code", second.cell.unwrap())
+        format!("bart.cells[{}].code", second.cell.unwrap())
     );
     assert_eq!(binding("helper")["line"], 1);
     assert_eq!(
         binding("old_helper")["source"],
-        format!("cell[{first_cell}].code")
+        format!("bart.cells[{first_cell}].code")
     );
     assert_eq!(binding("old_helper")["line"], 2);
     assert_eq!(binding("old_helper")["positional_only"], 1);
@@ -3505,14 +3537,16 @@ async fn function_inventory_points_to_defining_cells_through_aliases_and_redefin
     let failed = cell(&context, "old_helper(None)").await;
     assert!(failed.is_error());
     assert!(
-        failed.text.contains(&format!("cell[{first_cell}].code")),
+        failed
+            .text
+            .contains(&format!("bart.cells[{first_cell}].code")),
         "{}",
         failed.text
     );
     assert!(
         failed
             .text
-            .contains(&format!("cell[{}].code", failed.cell.unwrap())),
+            .contains(&format!("bart.cells[{}].code", failed.cell.unwrap())),
         "{}",
         failed.text
     );
@@ -3538,7 +3572,7 @@ async fn oversized_bare_read_streams_a_prefix_and_saves_the_complete_numbered_vi
     let (prefix, notice) = output.text.split_once("</read>\n").unwrap();
     assert!(full.starts_with(prefix) && prefix.ends_with('\n'));
     assert!(prefix.len() <= 32768 && notice.starts_with("<output "));
-    assert!(output.notes.contains("cell[1].remaining()"));
+    assert!(output.notes.contains("bart.cells[1].remaining()"));
     assert!(full.ends_with("5001|LAST_SENTINEL\n</read>\n"));
     text(&context, "data = read('many.txt')\nassert data.endswith('LAST_SENTINEL\\n')\nassert len(data.splitlines()) == 5001\nprint('raw intact')", "raw intact").await;
 }
@@ -3650,7 +3684,7 @@ async fn cell_traceback_source_uses_python_newlines_and_does_not_leak_cache() {
     assert!(syntax.text.contains('^'), "{}", syntax.text);
     text(
         &context,
-        "import linecache\nassert not any(k.startswith('cell[') for k in linecache.cache)\nprint('cache clean')",
+        "import linecache\nassert not any(k.startswith('bart.cells[') for k in linecache.cache)\nprint('cache clean')",
         "cache clean",
     )
     .await;
@@ -3669,7 +3703,7 @@ async fn imported_project_and_chained_tracebacks_survive_without_harness_frames(
     assert!(output.is_error(), "{}", output.text);
     for location in [
         "scoring.py",
-        "cell[1].code",
+        "bart.cells[1].code",
         "The above exception was the direct cause",
         "ValueError: project failure",
         "RuntimeError: wrapper",
@@ -3698,7 +3732,7 @@ async fn imported_project_and_chained_tracebacks_survive_without_harness_frames(
 async fn late_process_failures_survive_match_pressure_and_status_overflow_is_recoverable() {
     let dir = TempDir::new("late-process-status");
     let context = session(dir.path(), Confinement::Unrestricted, 32 * 1024);
-    let arguments = json!({"code":"print('padding' * 6000); print('MATCH ' + 'x' * 1900)\nfor _ in range(70): r=run(['false'], check=False)\nrecords=[json.loads(line) for line in cell[1].status.read_text().splitlines()]\nassert len(records)==70 and records[-1]['process']==70 and records[-1]['returncode']==1"});
+    let arguments = json!({"code":"print('padding' * 6000); print('MATCH ' + 'x' * 1900)\nfor _ in range(70): r=run(['false'], check=False)\nrecords=[json.loads(line) for line in bart.cells[1].status.read_text().splitlines()]\nassert len(records)==70 and records[-1]['process']==70 and records[-1]['returncode']==1"});
     let call = crate::history::ToolCall {
         id: "status-overflow".into(),
         name: "python".into(),
@@ -3717,7 +3751,7 @@ async fn late_process_failures_survive_match_pressure_and_status_overflow_is_rec
     assert!(
         output
             .text
-            .contains(r#"<run omitted="6" records="cell[1].status"/>"#),
+            .contains(r#"<run omitted="6" records="bart.cells[1].status"/>"#),
         "{}",
         output.text
     );
@@ -3804,9 +3838,9 @@ async fn background_launches_report_their_handles_once_even_when_assigned() {
     assert_eq!(printed.text, "<job id=\"2\" exit=\"0\">\nhello\n</job>");
     let bare = cell(&context, "j").await;
     assert_eq!(bare.text, "<job id=\"2\" exit=\"0\">\nhello\n</job>");
-    let indexed = cell(&context, "job[2]").await;
+    let indexed = cell(&context, "bart.jobs[2]").await;
     assert_eq!(indexed.text, "<job id=\"2\" exit=\"0\">\nhello\n</job>");
-    let looped = cell(&context, "for _ in range(1): job[3]").await;
+    let looped = cell(&context, "for _ in range(1): bart.jobs[3]").await;
     assert_eq!(looped.text, "<job id=\"3\" exit=\"0\"/>");
     let refused = cell(&context, "bg_run(['true'], cwd='no-such-cwd')").await;
     assert!(
@@ -3876,7 +3910,7 @@ print(j)
     context.stop();
     drop(context);
     let context = session(dir.path(), Confinement::Unrestricted, 12_000);
-    let resumed = cell(&context, &format!("j=job[{id}]\nassert j.stdout == 'first\\nREADY\\nfinal\\n'\nassert j.stderr == 'warning\\n'\nassert j.outcome == {{'exit':7}}\nprint(j)")).await;
+    let resumed = cell(&context, &format!("j=bart.jobs[{id}]\nassert j.stdout == 'first\\nREADY\\nfinal\\n'\nassert j.stderr == 'warning\\n'\nassert j.outcome == {{'exit':7}}\nprint(j)")).await;
     assert!(!resumed.is_error(), "{}", resumed.text);
     assert!(resumed.text.contains("exit=\"7\""));
 }
@@ -3937,7 +3971,7 @@ for i in range(3):
     r = run([sys.executable, "-c", f"print('start{i}');print('€'*20000);print('end{i}')"], check=True)
     r
     assert r.stdout.splitlines()[1] == "€"*20000
-    assert cell[1].run[i+1].read_text() == r.stdout
+    assert bart.cells[1].run[i+1].read_text() == r.stdout
 print("verified subsequent work")
 "#)).await;
     assert!(!result.is_error(), "{}", result.text);
@@ -3997,7 +4031,7 @@ read("data", limit=3)
 assert read("data") == data
 r = run(["cat", "data"], check=True, tail=2)
 r
-assert r.stdout == data == cell[1].run[1].read_text()
+assert r.stdout == data == bart.cells[1].run[1].read_text()
 print("checked full values")
 "#,
     ))
@@ -4047,7 +4081,7 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     );
     assert!(!failed.text.contains("first "), "{}", failed.text);
     assert!(
-        failed.text.contains("<run ref=\"cell[1].run[1]\" ")
+        failed.text.contains("<run ref=\"bart.cells[1].run[1]\" ")
             && failed.text.contains("</head>\n<tail>"),
         "{}",
         failed.text
@@ -4061,7 +4095,9 @@ async fn run_error_shows_head_and_tail_for_oversized_failures() {
     .await;
     assert!(utf8_boundary.is_error());
     assert!(
-        utf8_boundary.text.contains("<run ref=\"cell[2].run[1]\" ")
+        utf8_boundary
+            .text
+            .contains("<run ref=\"bart.cells[2].run[1]\" ")
             && !utf8_boundary.text.contains("\\x"),
         "{}",
         utf8_boundary.text
@@ -4162,7 +4198,8 @@ async fn dynamic_helpers_enforce_gates_and_clear_stale_shadows_when_enabled() {
     assert!(absent.is_error() && absent.text.contains("Image input is unknown"));
 
     let bound = cell(&context, "display = 'local'\nweb_search = 'local'").await;
-    assert!(!bound.is_error() && !bound.text.contains("helper bindings removed"));
+    assert!(!bound.is_error() && !bound.text.contains("restored_builtins="));
+    text(&context, "web_search", "'local'").await;
 
     context.set_modalities(Modalities::vision());
     let provider = Provider::custom(

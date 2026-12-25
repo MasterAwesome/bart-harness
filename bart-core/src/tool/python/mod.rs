@@ -106,7 +106,7 @@ fn description(surface: &Surface) -> String {
             r#"
 def {}(prompt: str{references}) -> list[Path]:
     """Generate {} from a self-contained prompt. Only the arguments go to the generator.
-    Bart delivers the media to the user. Returns media[N] paths; use read(path) for your own preview if supported."""
+    Bart delivers the media to the user. Returns bart.media[N] paths; use read(path) for your own preview if supported."""
 "#,
             kind.helper(),
             kind.name()
@@ -158,7 +158,8 @@ Check callers and tests before editing. Verify repairs through the public API on
 
 Synchronous, no IPython or top-level await. The {cell_secs}s cell timer pauses during run(){wait_note} until timeout.
 Preloaded: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time. Check dependencies with shutil.which or importlib.util.find_spec.
-Reserve job, cell, media, paste and history for lookups. paste[N] and history[N] are paths to user text and prior JSON messages.
+bart is a built-in, not an import. Its read-only registries are bart.jobs, bart.cells, bart.media, bart.pastes and bart.history.
+bart.pastes[N] and bart.history[N] are paths to user text and prior JSON messages. bart.whoami() returns the current provider, model and reasoning_effort.
 
 ```python
 "#,
@@ -177,7 +178,7 @@ fn files(modes: crate::provider::Modalities) -> String {
         String::new()
     } else {
         format!(
-            "\n    Bare read(\"path\") or read(media[1]) previews {supported}. Assign for .data bytes (≤{} MiB). Ranges require text.",
+            "\n    Bare read(\"path\") or read(bart.media[1]) previews {supported}. Assign for .data bytes (≤{} MiB). Ranges require text.",
             crate::history::MAX_MEDIA_BYTES / (1024 * 1024)
         )
     };
@@ -217,10 +218,10 @@ fn commands(escape: bool, autonomous: bool) -> String {
     """head/tail limit preview lines, not saved output. Long logs default to both ends.
     Literal argv, no shell/glob. Use cwd/env, not os.chdir/os.environ. input: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
     Required check: False allows nonzero (127 missing, 126 not executable); True raises RunError (a BartError with .result) on failure.
-    Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Survivors: job[r.retained_job].{approval}"""
+    Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Survivors: bart.jobs[r.retained_job].{approval}"""
 
 def bg_run(argv, *, notify=None, cwd=None, env=None{options}) -> Job:
-    """build = bg_run(["make"]) returns immediately; same argv/cwd/env rules as run, no timeout. job[id] recovers the handle even after restart.
+    """build = bg_run(["make"]) returns immediately; same argv/cwd/env rules as run, no timeout. bart.jobs[id] recovers the handle even after restart.
     notify: first matching line (Rust regex, no look-around/backreferences). Notifies on completion and match. Work independently; don't poll or sleep. stdout/stderr/output require completion.
     {wait_guidance}"""
 
@@ -250,12 +251,9 @@ class Job(Result):
     command: str
 {wait}    def kill(self): ...
 
-"""cell[N] paths: .code, .output, .status (JSONL), .run[M] (display), .stdout[M], .stderr[M], .combined[M] (raw).
-Use read(cell[N].run[M]) for an excerpted command or cell[N].stderr[M].read_bytes() for exact bytes.
-For clipped cells, filter cell[N].output.read_text() or call the offered cell[N].remaining() for the next page."""
-
-def whoami() -> dict:
-    """Current provider, model and reasoning_effort."""
+"""bart.cells[N] paths: .code, .output, .status (JSONL), .run[M] (display), .stdout[M], .stderr[M], .combined[M] (raw).
+Use read(bart.cells[N].run[M]) for an excerpted command or bart.cells[N].stderr[M].read_bytes() for exact bytes.
+For clipped cells, filter bart.cells[N].output.read_text() or call the offered bart.cells[N].remaining() for the next page."""
 "#,
     )
 }
@@ -326,7 +324,7 @@ fn mcp(display: bool) -> String {
     let (media, skip_media) = if display {
         (
             " and returned media",
-            " and returned media (saved as media[N])",
+            " and returned media (saved as bart.media[N])",
         )
     } else {
         ("", "")

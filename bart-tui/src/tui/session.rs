@@ -151,7 +151,7 @@ impl UiEvent {
     pub(super) fn media(file: &crate::history::Media) -> Self {
         Self::Media {
             path: file.path.clone(),
-            label: format!("media[{}] · {}", file.number, file.media_type),
+            label: format!("bart.media[{}] · {}", file.number, file.media_type),
         }
     }
 

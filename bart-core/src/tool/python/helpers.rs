@@ -684,7 +684,10 @@ async fn save_mcp_media(context: &Context, outcome: &mut Outcome, label: &str) {
         };
         outcome.notes.push(match context.save_media(image).await {
             Ok(artifact) => {
-                format!(r#"<media ref="media[{}]" shown="false"/>"#, artifact.number)
+                format!(
+                    r#"<media ref="bart.media[{}]" shown="false"/>"#,
+                    artifact.number
+                )
             }
             Err(error) => format!(
                 r#"<media type="{}" saved="false">{}</media>"#,
