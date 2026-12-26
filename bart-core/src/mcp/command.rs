@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 
@@ -7,7 +10,7 @@ use super::{
     config::{self, Server, Settings},
     oauth, path, secrets,
 };
-use crate::{auth::Store, persist::ReplaceError};
+use crate::{persist::ReplaceError, runtime::Services};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -109,17 +112,32 @@ fn saved(file: &Path, result: Result<(), ReplaceError>) -> Result<Option<String>
     }
 }
 
-fn save_config(config: &Config, file: &Path) -> Result<(), String> {
+pub enum Report<'a> {
+    Output(String),
+    Notice(String),
+    Login { name: &'a str, url: &'a str },
+}
+
+fn save_config(
+    config: &Config,
+    file: &Path,
+    report: &mut impl FnMut(Report<'_>),
+) -> Result<(), String> {
     if let Some(warning) = saved(file, config.save(file))? {
-        crate::terminal_text::stderr_line(format_args!(
+        report(Report::Notice(format!(
             "MCP configuration replacement is visible; {warning}"
-        ));
+        )));
     }
     Ok(())
 }
 
-pub async fn command(command: Command, config_dir: &Path, store: &Store) -> Result<(), String> {
-    let file = path(config_dir);
+pub async fn command(
+    command: Command,
+    services: &Services,
+    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+    mut report: impl FnMut(Report<'_>),
+) -> Result<(), String> {
+    let file = path(services.config_dir());
     let changes = matches!(
         command,
         Command::Add(_) | Command::AddJson { .. } | Command::Remove { .. }
@@ -134,79 +152,79 @@ pub async fn command(command: Command, config_dir: &Path, store: &Store) -> Resu
         None
     };
     let mut config = Config::load(&file)?;
-    let entry = |config: &Config, name: &str| -> Result<config::Entry, String> {
-        config
-            .entries()
-            .find(|(candidate, _)| *candidate == name)
-            .map(|(_, entry)| entry.clone())
-            .ok_or_else(|| format!("no MCP server named {name}"))
-    };
     match command {
         Command::Add(add) => {
             let (name, entry) = from_add(add)?;
             config.add(&name, config::Entry::Valid(entry))?;
-            save_config(&config, &file)?;
-            crate::terminal_text::stderr_line(format_args!(
+            save_config(&config, &file, &mut report)?;
+            report(Report::Notice(format!(
                 "Added {name}; `bart mcp get {}` checks it.",
                 crate::shell_quote::quote(&name)
-            ));
+            )));
         }
         Command::AddJson { name, json } => {
             let entry: Value =
                 serde_json::from_str(&json).map_err(|error| format!("invalid JSON: {error}"))?;
             config.add(&name, config::Entry::new(entry))?;
-            save_config(&config, &file)?;
-            crate::terminal_text::stderr_line(format_args!("Added {name}."));
+            save_config(&config, &file, &mut report)?;
+            report(Report::Notice(format!("Added {name}.")));
         }
         Command::List => {
-            let signed_in = store.load().map_err(|error| error.to_string())?;
+            let signed_in = services.store().load().map_err(|error| error.to_string())?;
             for (name, entry) in config.entries() {
-                crate::terminal_text::stdout_line(format_args!(
-                    "{}",
-                    describe(name, entry, signed_in.mcp.contains_key(name))
-                ));
+                report(Report::Output(describe(
+                    name,
+                    entry,
+                    signed_in.mcp.contains_key(name),
+                )));
             }
         }
         Command::Get { name } => {
             let mut single = Config::default();
-            single.add(&name, entry(&config, &name)?)?;
-            let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+            single.add(&name, config.remove(&name)?)?;
+            let cwd = cwd().map_err(|error| error.to_string())?;
             let registry = Registry::start(
                 &single,
                 crate::confinement::Place {
-                    executable: std::env::current_exe().map_err(|error| error.to_string())?,
+                    executable: services.executable().to_path_buf(),
                     spill_dir: cwd.clone(),
+                    roots: None,
                     cwd,
                     confinement: crate::confinement::Confinement::Unrestricted,
                 },
-                &crate::http_client::new()?,
-                store,
+                services.client().await?,
+                services,
             );
             let tools = get_tools(&registry, &name).await?;
-            crate::terminal_text::stdout_line(format_args!("{name}: ready\n{tools}"));
+            report(Report::Output(format!("{name}: ready\n{tools}")));
         }
         Command::Remove { name } => {
-            remove_server(&mut config, &file, &name, store).await?;
+            config.remove(&name)?;
+            save_config(&config, &file, &mut report)
+                .map_err(|error| format!("{error}; MCP credentials for {name} were not changed"))?;
+            oauth::logout(&name, services).await.map_err(|error| {
+                format!("{error}; MCP server {name} was removed from configuration; credential removal failed")
+            })?;
+            report(Report::Notice(format!("Removed {name}.")));
         }
         Command::Login { name } => {
             let name = name.as_str();
-            let entry = entry(&config, name)?;
-            let resolved = config::resolve(&entry)?;
+            let resolved = config::resolve(config.entry(name)?)?;
             let config::Server::Http { url, .. } = &resolved else {
                 return Err(format!(
                     "{name} is a local server; sign-in is for remote ones"
                 ));
             };
-            oauth::login(name, url, store, |url| {
-                crate::auth::open_browser(name, url);
+            oauth::login(name, url, services, |url| {
+                report(Report::Login { name, url });
             })
             .await
-            .map_err(|error| clean(&error, &secrets(name, Some(&resolved), store)))?;
-            crate::terminal_text::stderr_line(format_args!("Signed in to {name}."));
+            .map_err(|error| clean(&error, &secrets(name, Some(&resolved), services)))?;
+            report(Report::Notice(format!("Signed in to {name}.")));
         }
         Command::Logout { name } => {
-            if oauth::logout(&name, store).await? {
-                crate::terminal_text::stderr_line(format_args!("Signed out of {name}."));
+            if oauth::logout(&name, services).await? {
+                report(Report::Notice(format!("Signed out of {name}.")));
             } else {
                 return Err(format!("{name} has no stored sign-in"));
             }
@@ -225,53 +243,40 @@ pub(super) async fn get_tools(registry: &Registry, name: &str) -> Result<String,
     }
 }
 
-async fn remove_server(
-    config: &mut Config,
-    file: &Path,
-    name: &str,
-    store: &Store,
-) -> Result<(), String> {
-    if !config.remove(name) {
-        return Err(format!("no MCP server named {name}"));
-    }
-    save_config(config, file)
-        .map_err(|error| format!("{error}; MCP credentials for {name} were not changed"))?;
-    oauth::logout(name, store).await.map_err(|error| {
-        format!(
-            "{error}; MCP server {name} was removed from configuration; credential removal failed"
-        )
-    })?;
-    crate::terminal_text::stderr_line(format_args!("Removed {name}."));
-    Ok(())
-}
-
 pub async fn toggle(
     name: &str,
     config_dir: &Path,
     registry: &Registry,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<Option<String>, String> {
     let file = path(config_dir);
     let _lock = crate::persist::lock(&file)
         .await
         .map_err(|error| error.to_string())?;
     let mut config = Config::load(&file)?;
-    let enabled = config
-        .entries()
-        .find(|(candidate, _)| *candidate == name)
-        .ok_or_else(|| format!("no MCP server named {name}"))?
-        .1
-        .disabled();
-    let entry = config.set_disabled(name, !enabled)?.clone();
+    config.toggle(name)?;
+    let entry = config.entry(name)?;
     let warning = saved(&file, config.save(&file))?;
-    if let Err(error) = registry.apply(name, &entry).await {
-        let choice = if enabled { "enabled" } else { "disabled" };
+    if let Err(error) = registry.apply(name, entry).await {
+        let choice = if entry.disabled() {
+            "disabled"
+        } else {
+            "enabled"
+        };
         let mut message = format!("{choice} in configuration; live change failed: {error}");
         if let Some(warning) = warning {
-            message.push_str(&format!("; {warning}"));
+            message.push_str("; ");
+            message.push_str(&warning);
         }
         return Err(message);
     }
-    Ok((enabled, warning))
+    Ok(warning.map(|warning| {
+        let state = if entry.disabled() {
+            "disabled in this session and future sessions"
+        } else {
+            "enabled; it is starting"
+        };
+        format!("{name} {state}; {warning}")
+    }))
 }
 
 fn shown_url(url: &str) -> String {
@@ -309,7 +314,10 @@ fn describe(name: &str, entry: &config::Entry, signed_in: bool) -> String {
         } else {
             format!(
                 " ({field}: {})",
-                map.keys().cloned().collect::<Vec<_>>().join(", ")
+                map.keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         }
     };

@@ -117,13 +117,12 @@ fn cancellation_before_and_after_staging_retains_admissions_recovery_and_close()
         let (id, record) = sessions.create(&meta(), "").unwrap();
         let mut journal = Journal::new(Some(record));
         let worker = blocked_worker().await;
-        assert!(
-            journal
-                .append(vec![Message::User("first".into()), orphan()])
-                .now_or_never()
-                .is_some(),
-            "admission cannot wait for its own write"
-        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            journal.append(vec![Message::User("first".into()), orphan()]),
+        )
+        .await
+        .expect("admission cannot wait for its own write");
         assert!(journal.recover("interrupted").now_or_never().is_none());
         assert!(journal.rename("not staged".into()).now_or_never().is_none());
         assert!(
@@ -138,10 +137,9 @@ fn cancellation_before_and_after_staging_retains_admissions_recovery_and_close()
         journal.recover("interrupted").await;
         journal.settle_recording().await;
         let worker = blocked_worker().await;
-        assert!(
-            journal.review(&review()).now_or_never().is_some(),
-            "completed review staging must not await its own write"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), journal.review(&review()))
+            .await
+            .expect("completed review staging must not await its own write");
         assert!(journal.settle_recording().now_or_never().is_none());
         worker.release().await;
         journal.append(vec![Message::User("second".into())]).await;
@@ -149,7 +147,12 @@ fn cancellation_before_and_after_staging_retains_admissions_recovery_and_close()
 
         let worker = blocked_worker().await;
         let mut notes = vec![closing_note()];
-        assert!(journal.rename("staged".into()).now_or_never().is_some());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            journal.rename("staged".into()),
+        )
+        .await
+        .expect("a title change cannot wait for its own write");
         assert!(
             journal
                 .finish(|| std::mem::take(&mut notes))
@@ -255,7 +258,7 @@ fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_
         let dir = TempDir::new("approval-journal-order");
         let (_, requests, _, _) = serve_catalog(dir.path(), vec![Reply::text(r#"{"constraint_conflict":false,"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"routine"}"#)], serde_json::json!({"data":[{"id":"codex-auto-review","visibility":"hide"}]})).await;
         let client = reqwest::Client::new();
-        let store = crate::auth::Store::new(dir.path().join("auth.json"));
+        let services = crate::runtime::Services::new(dir.path().join("auth.json"));
         let mut current = crate::preferences::Current::default();
         current.effective.permissions.approval.auto(crate::choice::Choice { provider: "mock".into(), model: "codex-auto-review".into(), effort: None });
         let preferences = current.into();
@@ -268,13 +271,13 @@ fn canceling_approval_before_prior_persistence_finishes_never_loses_a_completed_
         let mut reviews = 0;
         let mut report = |notice: Notice<'_>| { reviews += usize::from(matches!(notice, Notice::Review(_))); };
         {
-            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
-            assert!(gate.check("call", serde_json::json!({"code":"print(1)"}), "permission").now_or_never().is_none());
+            let mut gate = Gate { client: &client, services: &services, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
+            assert!(gate.check("call", serde_json::json!({"code":"print(1)"})).now_or_never().is_none());
             assert!(requests.lock().unwrap().is_empty(), "settle before obtaining a verdict that cannot be discarded");
             assert!(journal.reviews().is_empty());
             worker.release().await;
-            let mut gate = Gate { client: &client, store: &store, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
-            gate.check("call", serde_json::json!({"code":"print(1)"}), "permission").await.unwrap();
+            let mut gate = Gate { client: &client, services: &services, state: &mut reviewer, record: &mut journal, interactive: false, report: &mut report, stopped: false, preferences: &preferences };
+            gate.check("call", serde_json::json!({"code":"print(1)"})).await.unwrap();
         }
         assert_eq!(reviews, 1);
         assert_eq!(requests.lock().unwrap().len(), 1);

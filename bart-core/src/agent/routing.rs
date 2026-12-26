@@ -1,13 +1,13 @@
-use std::{num::NonZeroU64, path::Path, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use reqwest::Client;
 use tokio::time::Instant;
 
 use super::{ContextBudget, Settings};
 use crate::{
-    auth::Store,
-    preferences::{Change, Current},
+    preferences::{Change, Current, Preferences},
     provider::{self, Model, Request},
+    runtime::Services,
     tool::{self, Confinement, WebRoute},
 };
 
@@ -16,11 +16,10 @@ const CATALOG_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) struct Routing {
     pub(super) client: Client,
     pub(super) transport: crate::provider::Transport,
-    pub(super) store: Store,
+    pub(super) services: Services,
     settings: Settings,
     pub(super) preferences: crate::preferences::State,
-    pub(super) catalog: Catalog,
-    turn_output: Option<provider::Generation>,
+    catalog: Catalog,
 }
 
 pub(super) enum Catalog {
@@ -30,8 +29,8 @@ pub(super) enum Catalog {
 }
 
 impl Catalog {
-    async fn load(client: &Client, store: &Store, settings: &Settings, retry: bool) -> Self {
-        let lookup = || provider::model(client, store, &settings.provider, &settings.model);
+    async fn load(client: &Client, services: &Services, settings: &Settings, retry: bool) -> Self {
+        let lookup = || provider::model(client, services, &settings.provider, &settings.model);
         let mut result = lookup().await;
         if retry
             && let Err(error @ (provider::Error::Interrupted(_) | provider::Error::Transport(_))) =
@@ -52,7 +51,7 @@ impl Catalog {
 
     pub(super) async fn prepare(
         client: &Client,
-        store: &Store,
+        services: &Services,
         settings: &Settings,
         requested_tier: Option<&str>,
     ) -> Result<Self, String> {
@@ -67,7 +66,7 @@ impl Catalog {
         if requested_tier.is_some() && !capabilities.service_tiers {
             return Err("a service tier requires a Responses provider".into());
         }
-        let catalog = Self::load(client, store, settings, true).await;
+        let catalog = Self::load(client, services, settings, true).await;
         catalog.validate(settings)?;
         if let Some(tier) = requested_tier {
             catalog.validate_tier(settings, tier)?;
@@ -128,19 +127,19 @@ pub(super) struct Preferred {
 impl Routing {
     pub(super) fn new(
         client: Client,
-        store: Store,
+        services: Services,
         settings: Settings,
         preferences: crate::preferences::State,
         cwd: std::path::PathBuf,
+        catalog: Catalog,
     ) -> Self {
         Self {
             client,
             transport: crate::provider::Transport::new(cwd),
-            store,
+            services,
             settings,
             preferences,
-            catalog: Catalog::NotLooked,
-            turn_output: None,
+            catalog,
         }
     }
 
@@ -152,26 +151,47 @@ impl Routing {
         self.preferences.snapshot()
     }
 
-    pub(super) fn select(&mut self, settings: Settings, catalog: Catalog) {
+    async fn load_catalog(&self, settings: &Settings) -> Catalog {
+        let retry = self
+            .preferences()
+            .effective
+            .context_override(settings.provider.name(), &settings.model)
+            .is_none();
+        Catalog::load(&self.client, &self.services, settings, retry).await
+    }
+
+    pub(super) async fn prepare_switch(&self, settings: &Settings) -> Result<Catalog, String> {
+        let preferences = self.preferences();
+        let tier = preferences
+            .effective
+            .service_tier
+            .as_deref()
+            .filter(|_| self.settings.same_model(settings));
+        match Catalog::prepare(&self.client, &self.services, settings, tier).await? {
+            Catalog::NotLooked => Ok(self.load_catalog(settings).await),
+            catalog => Ok(catalog),
+        }
+    }
+
+    pub(super) fn select(&mut self, settings: Settings, catalog: Catalog, context: &tool::Context) {
         if !self.settings.same_model(&settings) {
             self.preferences.set_tier(None);
         }
         self.settings = settings;
         self.catalog = catalog;
+        self.configure_tools(context);
     }
 
-    pub(super) async fn entry(&mut self) -> Option<&Model> {
+    pub(super) async fn resolve_model(&mut self, context: &tool::Context) {
         if matches!(self.catalog, Catalog::NotLooked)
             || matches!(self.catalog, Catalog::Failed { retry_at, .. } if Instant::now() >= retry_at)
         {
-            let retry = self
-                .preferences()
-                .effective
-                .context_override(self.settings.provider.name(), &self.settings.model)
-                .is_none();
-            self.catalog = Catalog::load(&self.client, &self.store, &self.settings, retry).await;
+            self.catalog = self.load_catalog(&self.settings).await;
         }
-        self.cached()
+        context.set_modalities(self.modalities(
+            &self.preferences().effective,
+            context.confinement().network(),
+        ));
     }
 
     pub(super) fn cached(&self) -> Option<&Model> {
@@ -184,14 +204,14 @@ impl Routing {
             .map_err(super::Error::Unsupported)
     }
 
-    pub(super) fn modalities(&self) -> provider::Modalities {
-        let mut modes = self.preferences().effective.modalities(
-            &self.settings.provider,
-            &self.settings.model,
-            self.cached(),
-        );
-        modes.turn_output = self.turn_output;
-        modes
+    fn modalities(
+        &self,
+        preferences: &Preferences,
+        network: tool::Network,
+    ) -> provider::Modalities {
+        preferences
+            .capabilities(&self.settings.provider, &self.settings.model, self.cached())
+            .modalities(network)
     }
 
     pub(super) fn context_budget(&self) -> Result<ContextBudget, super::Error> {
@@ -212,58 +232,67 @@ impl Routing {
                 };
                 super::Error::UnknownWindow(format!(
                     "the context window of {model} on {provider} is unknown ({reason}); set it with /settings, or as models.{provider}.{model}.context_window in {}",
-                    self.store.config_dir().join("settings.json").display()
+                    self.services.config_dir().join("settings.json").display()
                 ))
             })
     }
 
-    pub(super) fn configure_tools(&mut self, context: &tool::Context) {
-        context.route_web(self.web_route(context.diagnostics.clone()));
-        self.turn_output = None;
+    pub(super) fn configure_tools(&self, context: &tool::Context) {
+        let preferences = &self.preferences().effective;
+        let network = context.confinement().network();
+        let modes = self.modalities(preferences, network);
         let mut routes = std::collections::BTreeMap::new();
-        if context.confinement().network() != tool::Network::Off {
-            let preferences = &self.preferences().effective;
+        let mut web = None;
+        if network != tool::Network::Off {
+            web = self.web_route(preferences, context.diagnostics.clone());
             for (&kind, generator) in &preferences.generation {
-                if generator.in_turn(kind, &self.settings.provider, &self.settings.model) {
-                    self.turn_output = Some(kind);
-                    continue;
+                if Some(kind) != modes.turn_output
+                    && let Some(route) = self.generator_route(kind, generator, preferences)
+                {
+                    routes.insert(kind, Arc::new(route));
                 }
-                let Ok(provider) =
-                    provider::Provider::named(generator.provider(), self.store.config_dir())
-                else {
-                    continue;
-                };
-                if !generator.supported_by(&provider, kind) {
-                    continue;
-                }
-                let text_output = generator.model().and_then(|model| {
-                    preferences.media_override(&provider, model, provider::Capability::TextOutput)
-                });
-                routes.insert(
-                    kind,
-                    Arc::new(provider::GeneratorRoute {
-                        client: self.client.clone(),
-                        store: self.store.clone(),
-                        text_output,
-                        provider,
-                        target: generator.clone(),
-                    }),
-                );
             }
         }
-        context.route_generators(routes);
+        context.configure(&self.settings, modes, &preferences.python, web, routes);
+    }
+
+    fn generator_route(
+        &self,
+        kind: provider::Generation,
+        generator: &provider::Generator,
+        preferences: &Preferences,
+    ) -> Option<provider::GeneratorRoute> {
+        let provider =
+            provider::Provider::named(generator.provider(), self.services.config_dir()).ok()?;
+        if !generator.supported_by(&provider, kind) {
+            return None;
+        }
+        let text_output = generator.model().and_then(|model| {
+            preferences
+                .capabilities(&provider, model, None)
+                .get(provider::Capability::TextOutput)
+                .setting
+        });
+        Some(provider::GeneratorRoute {
+            client: self.client.clone(),
+            services: self.services.clone(),
+            text_output,
+            provider,
+            target: generator.clone(),
+        })
     }
 
     fn web_route(
         &self,
-        diagnostics: Option<std::sync::Arc<crate::diagnostics::Log>>,
+        preferences: &Preferences,
+        diagnostics: Option<Arc<crate::diagnostics::Log>>,
     ) -> Option<WebRoute> {
-        let preferences = &self.preferences().effective;
         let choice = preferences.search.as_ref()?;
-        let provider = provider::Provider::named(&choice.provider, self.store.config_dir()).ok()?;
+        let provider =
+            provider::Provider::named(&choice.provider, self.services.config_dir()).ok()?;
         provider.capabilities().web_search.then(|| WebRoute {
             client: self.client.clone(),
-            store: self.store.clone(),
+            services: self.services.clone(),
             provider,
             model: choice.model.clone(),
             effort: choice.effort.clone(),
@@ -274,6 +303,7 @@ impl Routing {
 
     pub(super) fn request<'a>(
         &'a self,
+        modalities: provider::Modalities,
         history: provider::History<'a>,
         tools: &'a [tool::Definition],
         instructions: &'a str,
@@ -287,7 +317,7 @@ impl Routing {
             instructions,
             history,
             tools: provider::Tools::Functions(tools),
-            modalities: self.modalities(),
+            modalities,
             tool_input: preferences.tool_input(self.settings.provider.name()),
             service_tier: self
                 .settings
@@ -313,13 +343,11 @@ impl Routing {
     pub(super) async fn prefer(
         &mut self,
         change: &Change,
-        cwd: &Path,
-        confinement: Confinement,
-        mcp_pending: bool,
+        context: &tool::Context,
     ) -> Result<Preferred, String> {
         if let Change::ServiceTier(tier) = change {
             if let Some(value) = tier {
-                self.entry().await;
+                self.resolve_model(context).await;
                 self.catalog.validate_tier(&self.settings, value)?;
             }
             self.preferences.set_tier(tier.clone());
@@ -329,28 +357,39 @@ impl Routing {
             });
         }
         if let Change::ContextWindow {
-            provider, model, ..
+            provider,
+            model,
+            tokens,
         } = change
         {
             if provider != self.settings.provider.name() || model != &self.settings.model {
                 return Err("context window edit belongs to another model".into());
             }
-            let entry = self.entry().await.cloned();
-            let mut proposed = self.preferences().effective.clone();
-            change.apply(&mut proposed)?;
-            proposed.window(provider, model, entry.as_ref())?;
+            self.resolve_model(context).await;
+            if let Some(tokens) = tokens {
+                tokens.validate(self.cached())?;
+            }
         }
-        let config = self.store.config_dir().to_owned();
-        let cwd = cwd.to_owned();
-        let retry_mcp = mcp_pending && matches!(change, Change::Sandbox(_) | Change::Network(_));
+        let config = self.services.config_dir().to_owned();
+        let tool::Place {
+            cwd,
+            confinement,
+            roots,
+            ..
+        } = context.place();
+        let retry_mcp =
+            context.mcp_pending() && matches!(change, Change::Sandbox(_) | Change::Network(_));
         let (confinement, warning) = self
             .preferences
-            .save(self.store.config_dir(), change, move |effective| {
+            .save(self.services.config_dir(), change, move |effective| {
                 let next = effective.permissions.confinement()?;
                 if next == confinement && !retry_mcp {
                     return Ok(None);
                 }
-                tool::check_confinement(&cwd, &config, next)?;
+                match roots {
+                    Some(roots) => roots.check(&cwd, next)?,
+                    None => tool::check_confinement(&cwd, &config, next)?,
+                }
                 Ok(Some((
                     next,
                     crate::mcp::Config::load(&crate::mcp::path(&config))?,

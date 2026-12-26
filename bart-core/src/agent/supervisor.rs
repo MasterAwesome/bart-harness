@@ -1,10 +1,12 @@
 mod directory;
 mod driver;
+mod notice;
+pub(crate) use notice::Notice;
 pub(crate) mod swarm;
 
 pub use crate::record::{Inspection, InspectionScope};
 use directory::Directory;
-pub use directory::{AgentRow, BoardCursor, BoardPage, BoardPost, BoardTask};
+pub use directory::{AgentRow, BoardCursor, BoardPage, BoardPost, BoardTask, BoardTaskState};
 use driver::{Assignment, Driver, Route};
 
 use std::{
@@ -29,6 +31,36 @@ use crate::{
     tool::{Jobs, Live},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Idle,
+    Working,
+    Stopping,
+    Delivering,
+    Closing,
+    CloseFailed,
+}
+
+impl AgentStatus {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Stopping => "stopping",
+            Self::Delivering => "delivering",
+            Self::Closing => "closing",
+            Self::CloseFailed => "close failed",
+        }
+    }
+}
+
+impl serde::Serialize for AgentStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AgentInfo {
     pub name: String,
@@ -38,7 +70,7 @@ pub struct AgentInfo {
     pub model: String,
     pub effort: Option<String>,
     pub task: Option<u64>,
-    pub status: &'static str,
+    pub status: AgentStatus,
     pub jobs_running: usize,
     pub queued: usize,
     #[serde(skip)]
@@ -50,7 +82,8 @@ pub struct AgentInfo {
 impl AgentInfo {
     #[must_use]
     pub fn can_stop(&self) -> bool {
-        self.status == "working" || (self.status == "idle" && self.jobs_running > 0)
+        self.status == AgentStatus::Working
+            || (self.status == AgentStatus::Idle && self.jobs_running > 0)
     }
 }
 
@@ -153,12 +186,14 @@ impl Worker {
     fn info(&self, name: &str) -> AgentInfo {
         let jobs_running = self.jobs_running();
         let (status, task) = match &self.phase {
-            Phase::Running(id, cancel) if cancel.is_cancelled() => ("stopping", Some(*id)),
-            Phase::Running(id, _) => ("working", Some(*id)),
-            Phase::Idle(_) => ("idle", None),
-            Phase::Delivering(_) => ("delivering", None),
-            Phase::Closing => ("closing", None),
-            Phase::CloseFailed => ("close failed", None),
+            Phase::Running(id, cancel) if cancel.is_cancelled() => {
+                (AgentStatus::Stopping, Some(*id))
+            }
+            Phase::Running(id, _) => (AgentStatus::Working, Some(*id)),
+            Phase::Idle(_) => (AgentStatus::Idle, None),
+            Phase::Delivering(_) => (AgentStatus::Delivering, None),
+            Phase::Closing => (AgentStatus::Closing, None),
+            Phase::CloseFailed => (AgentStatus::CloseFailed, None),
         };
         AgentInfo {
             name: name.into(),
@@ -384,10 +419,9 @@ impl AgentSupervisor {
                 if !header.delegated || header.generation_id.as_ref() != Some(&generation) {
                     continue;
                 }
-                let Ok(provider) = providers
-                    .entry(meta.provider.clone())
-                    .or_insert_with(|| Provider::named(&meta.provider, opener.store.config_dir()))
-                else {
+                let Ok(provider) = providers.entry(meta.provider.clone()).or_insert_with(|| {
+                    Provider::named(&meta.provider, opener.services.config_dir())
+                }) else {
                     continue;
                 };
                 let route = Settings {
@@ -526,14 +560,15 @@ impl AgentSupervisor {
 
     pub(crate) async fn models(&self, query: &str) -> Result<impl serde::Serialize, String> {
         let query = query.trim().to_lowercase();
-        let store = &self.opener.store;
+        let services = &self.opener.services;
         let current = self.roster().settings.provider.clone();
-        let mut providers = provider::all(store.config_dir())?;
+        let mut providers = provider::all(services.config_dir())?;
         providers.retain(|p| p.name() != current.name());
         providers.push(current);
         let mut catalogs = BTreeMap::new();
         for provider in providers {
-            let Ok(models) = provider::models(&self.opener.client, store, &provider).await else {
+            let Ok(models) = provider::models(&self.opener.client, services, &provider).await
+            else {
                 continue;
             };
             let matches = |text: &str| text.to_lowercase().contains(&query);
@@ -648,7 +683,7 @@ impl AgentSupervisor {
         let agent_name = name.clone();
         let agent_role = role.clone();
         let cwd = self.opener.cwd.clone();
-        let config = self.opener.store.config_dir().to_owned();
+        let config = self.opener.services.config_dir().to_owned();
         let (settings, pending, _admission) = tokio::task::spawn_blocking(move || {
             let settings = route.resolve(parent, &config)?;
             let meta = settings.meta(&cwd);
@@ -855,14 +890,14 @@ impl AgentSupervisor {
             }
             closing.push(async move {
                 if let Err(error) = self.close(name, generation).await {
-                    self.jobs.agent_event(
+                    self.jobs.post(Notice::reply(
                         (name, generation),
                         *task_id,
                         AgentOutcome::Failed,
                         None,
                         &format!("Automatic close failed: {error}. Call close() again."),
                         true,
-                    );
+                    ));
                 }
             });
             if closing.len() >= parallelism {
@@ -940,4 +975,18 @@ fn validate_prompt(prompt: &str) -> Result<(), String> {
         return Err("expected a nonempty subagent prompt".into());
     }
     Ok(())
+}
+
+#[test]
+fn agent_statuses_keep_their_wire_names() {
+    for (status, name) in [
+        (AgentStatus::Idle, "idle"),
+        (AgentStatus::Working, "working"),
+        (AgentStatus::Stopping, "stopping"),
+        (AgentStatus::Delivering, "delivering"),
+        (AgentStatus::Closing, "closing"),
+        (AgentStatus::CloseFailed, "close failed"),
+    ] {
+        assert_eq!(serde_json::json!(status), name);
+    }
 }

@@ -1,3 +1,4 @@
+use super::{COMBINED_EXCERPT_BYTES, Notice};
 use std::{fmt::Write as _, io::ErrorKind};
 
 use crate::history::{Notification, NotificationKind};
@@ -6,6 +7,76 @@ use crate::tool::{
     output::{self, CaptureFailure, JobReport, SaveProblem, SavedLog},
     process::JobStatus,
 };
+
+pub(super) enum Pending {
+    Plain(Notification),
+    Agent(Notice),
+    Matched {
+        id: u32,
+        body: String,
+        partial: bool,
+    },
+    Finished(Box<Finished>),
+}
+
+impl Pending {
+    fn render(self, grant: usize) -> Notification {
+        match self {
+            Self::Plain(note) => note,
+            Self::Agent(notice) => notice.render(grant),
+            Self::Matched { id, body, partial } => {
+                let text = if grant < body.len() {
+                    format!(r#"<match job="{id}" preview="omitted"/>"#)
+                } else if body.is_empty() {
+                    format!(r#"<match job="{id}"/>"#)
+                } else {
+                    let attr = if partial { r#" partial="true""# } else { "" };
+                    format!("<match job=\"{id}\"{attr}>\n{body}\n</match>")
+                };
+                Notification {
+                    text: text.into(),
+                    kind: NotificationKind::JobMatched { id },
+                }
+            }
+            Self::Finished(job) => job.render(grant),
+        }
+    }
+}
+
+pub(super) fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
+    let mut priority = Vec::new();
+    let mut successes = Vec::new();
+    for (index, item) in pending.iter().enumerate() {
+        match item {
+            Pending::Agent(Notice::Tagged { body, .. }) => priority.push((body.len(), index)),
+            Pending::Plain(_) | Pending::Agent(_) => (),
+            Pending::Matched { body, .. } => priority.push((body.len(), index)),
+            Pending::Finished(job) => {
+                let group = if job.report.priority || job.result_problem.is_some() {
+                    &mut priority
+                } else {
+                    &mut successes
+                };
+                group.push((job.report.excerpt.len(), index));
+            }
+        }
+    }
+    let mut remaining = COMBINED_EXCERPT_BYTES;
+    let mut grants = vec![0; pending.len()];
+    for mut group in [priority, successes] {
+        group.sort_unstable();
+        for (pos, &(need, index)) in group.iter().enumerate() {
+            let grant = need.min(remaining / (group.len() - pos));
+            grants[index] = grant;
+            remaining -= grant;
+        }
+    }
+    pending
+        .into_iter()
+        .zip(grants)
+        .map(|(item, grant)| item.render(grant))
+        .collect()
+}
 
 pub(super) struct Finished {
     pub(super) id: u32,

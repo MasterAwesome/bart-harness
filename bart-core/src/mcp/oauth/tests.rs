@@ -1,9 +1,11 @@
 use reqwest::Client;
 
-use crate::auth::{self, Credential, Store};
+use crate::auth::{self, Credential};
+use crate::runtime::Services;
 
-async fn seed(store: &Store, provider_name: &str) {
-    store
+async fn seed(services: &Services, provider_name: &str) {
+    services
+        .store()
         .update(async |credentials| {
             credentials.providers.insert(
                 provider_name.into(),
@@ -26,33 +28,38 @@ async fn seed(store: &Store, provider_name: &str) {
 #[tokio::test]
 async fn provider_and_mcp_logout_never_cross_namespaces() {
     let dir = crate::tool::test_support::TempDir::new("auth-namespaces");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     for provider_name in ["docs", "mcp-docs"] {
-        seed(&store, provider_name).await;
-        assert!(super::logout("docs", &store).await.unwrap());
+        seed(&services, provider_name).await;
+        assert!(super::logout("docs", &services).await.unwrap());
         assert_eq!(
-            store.load().unwrap().providers.get(provider_name),
+            services
+                .store()
+                .load()
+                .unwrap()
+                .providers
+                .get(provider_name),
             Some(&Credential::ApiKey {
                 key: auth::api_key("provider-secret").unwrap()
             }),
         );
-        crate::provider::logout(dir.path(), &store, provider_name)
+        crate::provider::logout(&services, provider_name)
             .await
             .unwrap();
     }
 }
 
-async fn authorized(store: &Store, endpoint: &str) -> super::Authorized {
+async fn authorized(services: &Services, endpoint: &str) -> super::Authorized {
     use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata};
     let mut manager = AuthorizationManager::new(endpoint).await.unwrap();
     manager
-        .with_client(crate::http_client::oauth().unwrap())
+        .with_client(services.oauth_client().await.unwrap().clone())
         .unwrap();
     let mut metadata = AuthorizationMetadata::default();
     metadata.authorization_endpoint = endpoint.into();
     metadata.token_endpoint = endpoint.into();
     manager.set_metadata(metadata);
-    let tokens = super::Tokens::new(store, "docs");
+    let tokens = super::Tokens::new(services, "docs");
     manager.set_credential_store(tokens.clone());
     assert!(manager.initialize_from_store().await.unwrap());
     super::Authorized {
@@ -110,11 +117,10 @@ async fn dropped_mcp_refresh(proactive: bool) {
     use crate::auth::refresh;
     use rmcp::transport::streamable_http_client::StreamableHttpClient as _;
     use std::{collections::HashMap, sync::atomic::Ordering};
-    let _serial = refresh::mock::SERIAL.lock().await;
     let server = refresh::mock::Server::new(r#"{"access_token":"access-B","refresh_token":"B","token_type":"Bearer","expires_in":3600}"#).await;
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    store.update(async |all| {
+    let services = Services::new(dir.path().join("auth.json"));
+    services.store().update(async |all| {
         all.mcp.insert("docs".into(), auth::SecretValue(serde_json::json!({
             "client_id": "fixture", "issuer": server.url, "token_response": {
                 "access_token":"access-A", "refresh_token":"A", "token_type":"Bearer", "expires_in":3600
@@ -123,8 +129,8 @@ async fn dropped_mcp_refresh(proactive: bool) {
         Ok(())
     }).await.unwrap();
     let (uri, mut received, service) = challenge_server().await;
-    let client = authorized(&store, &server.url).await;
-    let competing = authorized(&store, &server.url).await;
+    let client = authorized(&services, &server.url).await;
+    let competing = authorized(&services, &server.url).await;
     let caller = {
         let (client, uri) = (client.clone(), uri.clone());
         tokio::spawn(async move {
@@ -147,7 +153,10 @@ async fn dropped_mcp_refresh(proactive: bool) {
                 .await
         })
     };
-    let draining = tokio::spawn(refresh::drain());
+    let draining = {
+        let services = services.clone();
+        tokio::spawn(async move { services.drain().await })
+    };
     tokio::task::yield_now().await;
     assert!(!draining.is_finished());
     server.release.notify_one();
@@ -165,11 +174,11 @@ async fn dropped_mcp_refresh(proactive: bool) {
         "cancelled service must not retry its request"
     );
     assert_eq!(
-        store.load().unwrap().mcp["docs"].0["token_response"]["refresh_token"],
+        services.store().load().unwrap().mcp["docs"].0["token_response"]["refresh_token"],
         "B"
     );
     assert_eq!(server.requests.load(Ordering::SeqCst), 1);
-    let lock = store.lock().await.unwrap();
+    let lock = services.store().lock().await.unwrap();
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(1), client.token(None))
             .await
@@ -179,7 +188,7 @@ async fn dropped_mcp_refresh(proactive: bool) {
     );
     let pending = tokio::spawn(async move { client.token(Some("access-B".into())).await });
     tokio::task::yield_now().await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), refresh::drain())
+    tokio::time::timeout(std::time::Duration::from_secs(1), services.drain())
         .await
         .unwrap();
     assert!(!pending.is_finished());
@@ -211,7 +220,6 @@ async fn refresh_holds_store_lock_until_rotated_credentials_are_persisted() {
         sync::Notify,
     };
 
-    let _serial = crate::auth::refresh::mock::SERIAL.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
     let first_started = Arc::new(Notify::new());
@@ -262,26 +270,27 @@ async fn refresh_holds_store_lock_until_rotated_credentials_are_persisted() {
     use std::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    let tokens = super::Tokens::new(&store, "docs");
+    let services = Services::new(dir.path().join("auth.json"));
+    let tokens = super::Tokens::new(&services, "docs");
     let outer = tokens.acquire_refresh_guard().await.unwrap().unwrap();
     let inner = tokens.acquire_refresh_guard().await.unwrap().unwrap();
     drop(inner);
     assert!(
-        tokio::time::timeout(Duration::from_millis(80), store.lock())
+        tokio::time::timeout(Duration::from_millis(80), services.store().lock())
             .await
             .is_err(),
         "dropping a nested refresh guard must not release the outer store lock"
     );
     drop(outer);
     drop(
-        tokio::time::timeout(Duration::from_secs(2), store.lock())
+        tokio::time::timeout(Duration::from_secs(2), services.store().lock())
             .await
             .expect("outer guard drop must release the store lock")
             .unwrap(),
     );
 
-    store
+    services
+        .store()
         .update(async |all| {
             all.mcp.insert(
                 "docs".into(),
@@ -302,7 +311,7 @@ async fn refresh_holds_store_lock_until_rotated_credentials_are_persisted() {
         .await
         .unwrap();
 
-    let client = authorized(&store, &endpoint).await;
+    let client = authorized(&services, &endpoint).await;
     let refreshing = tokio::spawn(async move { client.token(Some("access-A".into())).await });
 
     let deadline = Duration::from_secs(5);
@@ -310,9 +319,9 @@ async fn refresh_holds_store_lock_until_rotated_credentials_are_persisted() {
         .await
         .expect("timed out waiting for first refresh request");
     let competitor = tokio::spawn({
-        let store = store.clone();
+        let services = services.clone();
         async move {
-            let locked = store.lock().await.unwrap();
+            let locked = services.store().lock().await.unwrap();
             locked.load().unwrap().mcp["docs"].0["token_response"]["refresh_token"]
                 .as_str()
                 .unwrap()

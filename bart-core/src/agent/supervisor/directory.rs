@@ -5,6 +5,7 @@ use std::{
 };
 
 use super::{AgentInfo, AgentSupervisor, Roster};
+use crate::history::AgentOutcome;
 
 #[derive(Clone, Debug)]
 pub enum AgentRow {
@@ -145,11 +146,39 @@ impl AgentSupervisor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardTaskState {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl BoardTaskState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => AgentOutcome::Completed.label(),
+            Self::Failed => AgentOutcome::Failed.label(),
+            Self::Stopped => AgentOutcome::Stopped.label(),
+        }
+    }
+}
+
+impl serde::Serialize for BoardTaskState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct BoardTask {
     pub id: i64,
     pub agent: Option<String>,
-    pub state: String,
+    pub state: BoardTaskState,
     pub urgent: bool,
 }
 

@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::UnixStream,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    sync::watch,
 };
 
 pub(crate) enum DetachOutcome {
@@ -19,6 +20,7 @@ pub(crate) enum DetachOutcome {
 }
 
 pub(crate) struct Prepared {
+    pub(crate) sink: crate::diagnostics::Sink,
     command: Command,
     listener: UnixListener,
     directory: PathBuf,
@@ -48,6 +50,7 @@ impl Prepared {
         };
         listener.set_nonblocking(true)?;
         Ok(Self {
+            sink: crate::diagnostics::Sink::default(),
             command,
             listener,
             directory,
@@ -99,21 +102,44 @@ pub(crate) struct TargetExit {
 }
 pub(crate) struct Empty;
 
+#[derive(Clone, Copy)]
+enum Phase {
+    Starting,
+    Running,
+    Exited(TargetExit),
+    Empty(TargetExit),
+    SpawnFailed,
+}
+
+impl Phase {
+    fn empty(self) -> bool {
+        matches!(self, Self::Empty(_) | Self::SpawnFailed)
+    }
+}
+
 pub(crate) struct Owner {
+    sink: crate::diagnostics::Sink,
     child: Option<Child>,
     control: Option<BufReader<UnixStream>>,
-    started: bool,
-    target: Option<TargetExit>,
-    empty: bool,
+    phase: Phase,
     task: Option<tokio::task::JoinHandle<()>>,
     frame: Vec<u8>,
     failure: Option<String>,
+    reapers: Option<watch::Sender<()>>,
 }
 impl Owner {
+    #[cfg(test)]
     pub(crate) async fn spawn(command: &mut Prepared) -> io::Result<Self> {
+        Self::spawn_tracked(command, None).await
+    }
+
+    pub(crate) async fn spawn_tracked(
+        command: &mut Prepared,
+        reapers: Option<watch::Sender<()>>,
+    ) -> io::Result<Self> {
         let mut slot = None;
-        Self::spawn_into(command, &mut slot).await?;
-        Ok(slot.expect("spawned owner"))
+        Self::start(command, &mut slot, reapers).await?;
+        slot.ok_or_else(|| io::Error::other("missing process monitor"))
     }
 
     // Publish ownership before awaiting the handshake: an error after spawn
@@ -121,6 +147,14 @@ impl Owner {
     pub(crate) async fn spawn_into(
         command: &mut Prepared,
         slot: &mut Option<Self>,
+    ) -> io::Result<()> {
+        Self::start(command, slot, None).await
+    }
+
+    async fn start(
+        command: &mut Prepared,
+        slot: &mut Option<Self>,
+        reapers: Option<watch::Sender<()>>,
     ) -> io::Result<()> {
         let socket = command.socket();
         let retain = if command.retain_descendants { "1" } else { "0" };
@@ -130,25 +164,24 @@ impl Owner {
             .env("BART_SUPERVISOR_ADOPT", retain);
         let listener = tokio::net::UnixListener::from_std(command.listener.try_clone()?)?;
         let owner = slot.insert(Self {
+            sink: command.sink.clone(),
             child: Some(command.spawn()?),
             control: None,
-            started: false,
-            target: None,
-            empty: false,
+            phase: Phase::Starting,
             task: None,
             frame: Vec::new(),
             failure: None,
+            reapers,
         });
         let start = async {
-            let child = owner.child.as_mut().expect("starting process monitor");
+            let child = owner
+                .child
+                .as_mut()
+                .ok_or_else(|| io::Error::other("missing process monitor"))?;
+            let stdin = child.stdin.take();
             let (socket, _) = tokio::select! {
                 connected = listener.accept() => connected?,
-                exited = async {
-                    loop {
-                        if let Some(status) = child.try_wait()? { break io::Result::Ok(status); }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                } => {
+                exited = child.wait() => {
                     let status = exited?;
                     let mut diagnostic = Vec::new();
                     if let Some(stderr) = child.stderr.take() {
@@ -159,10 +192,11 @@ impl Owner {
                     return Err(io::Error::other(format!("process monitor exited: {status}: {}", crate::terminal_text::safe_text(&String::from_utf8_lossy(&diagnostic), crate::terminal_text::TextMode::Diagnostic))));
                 }
             };
+            child.stdin = stdin;
             owner.control = Some(BufReader::new(socket));
             owner.request(Request::Start { exit_on_exec })?;
             owner.event().await?;
-            if !owner.started {
+            if !matches!(owner.phase, Phase::Running) {
                 return Err(io::Error::other("process monitor did not start target"));
             }
             io::Result::Ok(())
@@ -177,44 +211,43 @@ impl Owner {
             })?
     }
     pub(crate) async fn settle(mut self) -> io::Result<()> {
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            // On an error or timeout Drop can wait for the monitor. Keep both
-            // that fallback and its owner on the worker until it returns.
+        tokio::time::timeout(CLEANUP + Duration::from_secs(1), async {
             if self.control.is_none() {
+                if let Some(reaper) = self.stop() {
+                    tokio::spawn(reaper.wait())
+                        .await
+                        .map_err(io::Error::other)?;
+                }
                 return Err(io::Error::other("process monitor did not connect"));
             }
             self.kill();
-            runtime.block_on(async {
-                tokio::time::timeout(CLEANUP + Duration::from_secs(1), self.empty())
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "process monitor cleanup timed out")
-                    })?
-                    .map(drop)
-            })
+            self.empty().await.map(drop)
         })
         .await
-        .map_err(io::Error::other)?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process monitor cleanup timed out"))?
     }
 
     pub(crate) fn pipes(
         &mut self,
     ) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
-        let child = self.child.as_mut().expect("owned process monitor");
+        let Some(child) = self.child.as_mut() else {
+            return (None, None, None);
+        };
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     }
     pub(crate) fn task(&mut self, task: tokio::task::JoinHandle<()>) {
         self.task = Some(task);
     }
+    fn control(&self) -> io::Result<&UnixStream> {
+        self.control
+            .as_ref()
+            .map(BufReader::get_ref)
+            .ok_or_else(not_connected)
+    }
     fn request(&self, request: Request) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(b'\n');
-        let control = self
-            .control
-            .as_ref()
-            .ok_or_else(|| io::Error::other("process monitor not connected"))?;
-        match control.get_ref().try_write(&bytes) {
+        match self.control()?.try_write(&bytes) {
             Ok(n) if n == bytes.len() => Ok(()),
             Ok(_) => Err(io::Error::other("incomplete process monitor request")),
             Err(error) => Err(error),
@@ -224,7 +257,7 @@ impl Owner {
         &mut self,
         streams: crate::supervise::handoff::Streams<'_>,
     ) -> io::Result<DetachOutcome> {
-        if self.empty {
+        if self.phase.empty() {
             return Ok(DetachOutcome::Finished);
         }
         if self.request(Request::Detach {}).is_err() {
@@ -243,10 +276,7 @@ impl Owner {
                 _ => return Err(io::Error::other("process monitor refused job handoff")),
             }
         }
-        crate::supervise::handoff::send(
-            self.control.as_ref().expect("connected").get_ref(),
-            streams,
-        )?;
+        crate::supervise::handoff::send(self.control()?, streams)?;
         if !matches!(self.read_event().await?, Event::Detached {}) {
             return Err(io::Error::other(
                 "process monitor did not acknowledge job handoff",
@@ -271,7 +301,7 @@ impl Owner {
         }
     }
     async fn read_event(&mut self) -> io::Result<Event> {
-        let control = self.control.as_mut().expect("connected process monitor");
+        let control = self.control.as_mut().ok_or_else(not_connected)?;
         loop {
             let available = control.fill_buf().await?;
             if available.is_empty() {
@@ -298,34 +328,30 @@ impl Owner {
     }
     fn accept_event(&mut self, event: Event) -> io::Result<()> {
         use std::os::unix::process::ExitStatusExt;
-        match event {
-            Event::Started {} if !self.started && self.target.is_none() && !self.empty => {
-                self.started = true;
-            }
-            Event::TargetExited { status, survivors }
-                if self.started && self.target.is_none() && !self.empty =>
-            {
+        self.phase = match (self.phase, event) {
+            (Phase::Starting, Event::Started {}) => Phase::Running,
+            (Phase::Running, Event::TargetExited { status, survivors }) => {
                 let exit = ExitStatus::from_raw(status);
                 let valid = (status & !0xff00 == 0)
                     || (status & !0xff == 0 && status & 0x7f > 0 && status & 0x7f < 0x7f);
                 if !valid || (exit.code().is_none() && exit.signal().is_none()) {
                     return Err(io::Error::other("invalid target exit status"));
                 }
-                self.target = Some(TargetExit {
+                Phase::Exited(TargetExit {
                     status: exit,
                     survivors,
-                });
+                })
             }
-            Event::Empty {} if self.target.is_some() && !self.empty => self.empty = true,
-            Event::Failed { reason } => {
-                return Err(io::Error::other(if self.started {
-                    format!("process monitor cleanup failed: {reason}")
-                } else {
+            (Phase::Exited(exit), Event::Empty {}) => Phase::Empty(exit),
+            (phase, Event::Failed { reason }) => {
+                return Err(io::Error::other(if matches!(phase, Phase::Starting) {
                     reason
+                } else {
+                    format!("process monitor cleanup failed: {reason}")
                 }));
             }
             _ => return Err(io::Error::other("invalid process monitor event ordering")),
-        }
+        };
         Ok(())
     }
 
@@ -336,13 +362,13 @@ impl Owner {
             }
             let event = self.read_event().await?;
             if let Event::SpawnFailed { reason } = event {
-                if self.started {
+                if !matches!(self.phase, Phase::Starting) {
                     return Err(io::Error::other("unexpected launch failure after start"));
                 }
                 // No target existed. Confirm the monitor's exit before treating
                 // its scope as empty, while still reporting the launch error.
                 self.reap().await?;
-                self.empty = true;
+                self.phase = Phase::SpawnFailed;
                 return Err(io::Error::other(reason));
             }
             self.accept_event(event)?;
@@ -353,19 +379,18 @@ impl Owner {
             self.failure = Some(error.to_string());
             self.kill();
             if let Err(cleanup) = self.reap().await {
-                return Err(io::Error::other(format!(
-                    "{}; {cleanup}",
-                    result.expect_err("failed protocol")
-                )));
+                return Err(io::Error::other(format!("{error}; {cleanup}")));
             }
         }
         result
     }
     pub(crate) async fn target_exit(&mut self) -> io::Result<TargetExit> {
-        while self.target.is_none() {
+        loop {
+            if let Phase::Exited(exit) | Phase::Empty(exit) = self.phase {
+                return Ok(exit);
+            }
             self.event().await?;
         }
-        Ok(self.target.expect("target exited"))
     }
     async fn reap(&mut self) -> io::Result<()> {
         if let Some(child) = &mut self.child {
@@ -384,11 +409,10 @@ impl Owner {
                 )));
             }
         }
-        self.child = None;
         Ok(())
     }
     pub(crate) async fn empty(&mut self) -> io::Result<Empty> {
-        while !self.empty {
+        while !self.phase.empty() {
             self.event().await?;
         }
         self.reap().await?;
@@ -399,50 +423,93 @@ impl Owner {
         self.empty().await?;
         Ok(exit.status)
     }
-}
-impl Drop for Owner {
-    fn drop(&mut self) {
-        if let Some(task) = &self.task {
+
+    pub(crate) fn cleanup_lease(&self) -> Option<watch::Receiver<()>> {
+        self.reapers.as_ref().map(watch::Sender::subscribe)
+    }
+
+    fn stop(&mut self) -> Option<Reaper> {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
         self.kill();
         let connected = self.control.take().is_some();
-        if let Some(mut child) = self.child.take() {
-            if !connected {
-                let _ = child.start_kill();
-            }
-            let deadline = Instant::now() + CLEANUP + Duration::from_secs(1);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            crate::terminal_text::stderr_line(format_args!(
-                                "bart: supervisor failed during cleanup: {status}"
-                            ));
-                        }
-                        break;
-                    }
-                    Err(error) => {
-                        crate::terminal_text::stderr_line(format_args!(
-                            "bart: cannot reap supervisor: {error}"
-                        ));
-                        break;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(2))
-                    }
-                    Ok(None) => {
-                        crate::terminal_text::stderr_line(format_args!(
-                            "bart: supervisor cleanup deadline exceeded"
-                        ));
-                        // Do not kill the ancestor which is still reclaiming its descendants.
-                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                            runtime.spawn(async move {
-                                let _ = child.wait().await;
-                            });
-                        }
-                        break;
-                    }
+        let mut child = self.child.take()?;
+        if !connected {
+            let _ = child.start_kill();
+        }
+        Some(Reaper {
+            sink: self.sink.clone(),
+            child,
+            _lease: self.cleanup_lease(),
+        })
+    }
+}
+
+struct Reaper {
+    sink: crate::diagnostics::Sink,
+    child: Child,
+    _lease: Option<watch::Receiver<()>>,
+}
+
+fn not_connected() -> io::Error {
+    io::Error::other("process monitor not connected")
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.stop()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(reaper.wait());
+        }
+    }
+}
+
+impl Reaper {
+    async fn wait(mut self) {
+        let result =
+            match tokio::time::timeout(CLEANUP + Duration::from_secs(1), self.child.wait()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.sink
+                        .report(format_args!("bart: supervisor cleanup deadline exceeded"));
+                    self.child.wait().await
+                }
+            };
+        self.report(result);
+    }
+
+    fn report(&self, result: io::Result<ExitStatus>) {
+        match result {
+            Ok(status) if !status.success() => self.sink.report(format_args!(
+                "bart: supervisor failed during cleanup: {status}"
+            )),
+            Err(error) => self
+                .sink
+                .report(format_args!("bart: cannot reap supervisor: {error}")),
+            Ok(_) => {}
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if self.child.id().is_none() {
+            return;
+        }
+        let deadline = Instant::now() + CLEANUP + Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return self.report(Ok(status)),
+                Err(error) => return self.report(Err(error)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    self.sink
+                        .report(format_args!("bart: supervisor cleanup deadline exceeded"));
+                    return;
                 }
             }
         }
@@ -453,8 +520,7 @@ impl Drop for Owner {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_timed_out_monitor_is_dropped_off_the_current_thread() {
+    async fn held_monitor() -> (Owner, ChildStdin, watch::Sender<()>) {
         let mut command = Command::new("python3");
         command
             .args([
@@ -470,22 +536,74 @@ sys.stdin.buffer.read(1)
             ])
             .stdin(std::process::Stdio::piped());
         let mut program = Prepared::from_command(command).unwrap();
-        let mut owner = Owner::spawn(&mut program).await.unwrap();
+        let reapers = watch::channel(()).0;
+        let mut owner = Owner::spawn_tracked(&mut program, Some(reapers.clone()))
+            .await
+            .unwrap();
         let stdin = owner.pipes().0.unwrap();
+        (owner, stdin, reapers)
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_settle_leaves_the_runtime_free_to_release_the_monitor() {
+        let (owner, stdin, _) = held_monitor().await;
+        let pid = owner.child.as_ref().unwrap().id().unwrap().to_string();
+        let started = Instant::now();
+        drop(owner);
+        drop(stdin);
+        assert!(started.elapsed() < CLEANUP);
+        crate::tool::test_support::wait_until_dead(&pid).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_thread_shutdown_reaps_cancelled_monitors() {
+        for yield_first in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let pid = runtime.block_on(async {
+                let (owner, stdin, _) = held_monitor().await;
+                let pid = owner.child.as_ref().unwrap().id().unwrap();
+                drop(owner);
+                if yield_first {
+                    tokio::task::yield_now().await;
+                }
+                drop(stdin);
+                pid
+            });
+            drop(runtime);
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_times_out_but_tracks_the_monitor_until_reaped() {
+        let (mut owner, stdin, reapers) = held_monitor().await;
+        let pid = owner.child.as_ref().unwrap().id().unwrap().to_string();
         let (dropping, dropped_task) = tokio::sync::oneshot::channel::<()>();
         owner.task(tokio::spawn(async move {
             std::future::pending::<()>().await;
             drop(dropping);
         }));
-        let settle = tokio::spawn(owner.settle());
-        // Drop aborts the reader task before waiting for the child. Only this
-        // runtime thread can poll the aborted task and release the fixture.
-        assert!(dropped_task.await.is_err());
-        assert!(!settle.is_finished());
+        tokio::time::pause();
+        tokio::time::timeout(CLEANUP + Duration::from_secs(2), async {
+            assert_eq!(
+                owner.settle().await.unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert!(dropped_task.await.is_err());
+        })
+        .await
+        .unwrap();
+        tokio::time::resume();
+
+        assert!(!reapers.is_closed());
         drop(stdin);
-        assert_eq!(
-            settle.await.unwrap().unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
+        tokio::time::timeout(CLEANUP, reapers.closed())
+            .await
+            .unwrap();
+        crate::tool::test_support::wait_until_dead(&pid).await;
     }
 }

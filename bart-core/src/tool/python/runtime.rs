@@ -1,5 +1,5 @@
 use crate::{
-    child::{Owner, Prepared},
+    child::Prepared,
     tool::{Context, process::confined},
 };
 use sha2::{Digest, Sha256};
@@ -15,6 +15,7 @@ use tokio::io::AsyncWriteExt as _;
 
 pub(super) const VERSION: &str = "3.15.2";
 const RELEASE: &str = "20261201";
+const DOWNLOAD_LIMIT: u64 = 128 * 1024 * 1024;
 
 fn asset() -> io::Result<(String, &'static str)> {
     let arch = std::env::consts::ARCH;
@@ -84,7 +85,8 @@ async fn probe(context: &Context, interpreter: &std::ffi::OsStr) -> Result<Probe
     command.args(["-c", r#"exec "$@""#, "bart-probe"]).arg(interpreter)
         .args(["-I", "-c", "import sys\nif sys.version_info < (3, 10):\n print(sys.version.split()[0]); sys.exit(43)\nimport json, pathlib, threading\nsys.exit(42)"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = Owner::spawn(&mut command)
+    let mut child = context
+        .spawn(&mut command)
         .await
         .map_err(|e| e.to_string())?;
     let (_, stdout, _) = child.pipes();
@@ -141,11 +143,7 @@ pub(super) async fn command(
     gate: Option<&mut crate::approval::Gate<'_>>,
 ) -> Result<(Prepared, Option<fs::File>), String> {
     use crate::preferences::Python;
-    let setting = context
-        .python_runtime
-        .lock()
-        .expect(crate::NOT_POISONED)
-        .clone();
+    let setting = context.configuration().python.clone();
     let reason = match setting {
         Python::Custom(path) => {
             return Ok((
@@ -165,16 +163,19 @@ pub(super) async fn command(
         }
         Python::Managed => None,
     };
-    let state =
-        crate::auth::xdg_base("XDG_STATE_HOME", ".local/state").map_err(|e| e.to_string())?;
-    let (prefix, lease) = managed(
-        &state.join("bart/python"),
-        progress,
-        reason.as_deref(),
-        gate,
-    )
-    .await
-    .map_err(|e| format!("cannot install managed Python: {e}"))?;
+    let root = match &context.roots {
+        Some(roots) => roots
+            .permanent
+            .as_ref()
+            .unwrap_or(&roots.state)
+            .join("python"),
+        None => crate::auth::xdg_base("XDG_STATE_HOME", ".local/state")
+            .map_err(|e| e.to_string())?
+            .join("bart/python"),
+    };
+    let (prefix, lease) = managed(&root, progress, reason.as_deref(), gate)
+        .await
+        .map_err(|e| format!("cannot install managed Python: {e}"))?;
     Ok((
         crate::confinement::Program::ManagedPython(&prefix).launch(
             &context.place(),
@@ -213,7 +214,10 @@ async fn managed(
             "https://github.com/astral-sh/python-build-standalone/releases/download/{RELEASE}/{name}-install_only_stripped.tar.gz"
         );
         let activity = progress.scoped_activity(&format!("Downloading Python {VERSION}…"));
-        let result = install(root, &prefix, &url, digest, |title| activity.rename(title)).await;
+        let result = install(root, &prefix, &url, digest, DOWNLOAD_LIMIT, |title| {
+            activity.rename(title);
+        })
+        .await;
         activity.finish(result.is_ok());
         result?;
     }
@@ -253,25 +257,44 @@ async fn install(
     prefix: &Path,
     url: &str,
     digest: &str,
+    limit: u64,
     mut status: impl FnMut(String),
 ) -> io::Result<()> {
     let stage = tempfile::tempdir_in(root)?;
     let archive = stage.path().join("archive.tar.gz");
-    let mut response = reqwest::Client::new()
+    let mut response = reqwest::Client::builder()
+        .https_only(url.starts_with("https://"))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(io::Error::other)?
         .get(url)
         .timeout(Duration::from_secs(90))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(io::Error::other)?;
+    let total = response.content_length().filter(|n| *n != 0);
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Python archive exceeds {limit} bytes"),
+        )
+    };
+    if total.is_some_and(|length| length > limit) {
+        return Err(too_large());
+    }
     let mut hash = Sha256::new();
     let mut file = tokio::fs::File::create(&archive).await?;
-    let total = response.content_length().filter(|n| *n != 0);
     let mut received = 0u64;
     let mut last = None;
     while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+        received = received
+            .checked_add(chunk.len() as u64)
+            .filter(|&length| length <= limit)
+            .ok_or_else(too_large)?;
         file.write_all(&chunk).await?;
-        received += chunk.len() as u64;
         hash.update(chunk);
         let unit = total.map_or(received >> 20, |n| {
             (received.saturating_mul(100) / n).min(100)
@@ -297,11 +320,11 @@ async fn install(
         return Err(io::Error::other("archive SHA-256 mismatch"));
     }
     status(format!("Installing Python {VERSION}…"));
-    let stage_path = stage.path().to_owned();
-    tokio::task::spawn_blocking(move || {
+    let stage = tokio::task::spawn_blocking(move || {
         let file = fs::File::open(archive)?;
         let decoder = flate2::read::GzDecoder::new(io::BufReader::new(file));
-        tar::Archive::new(decoder).unpack(stage_path)
+        tar::Archive::new(decoder).unpack(stage.path())?;
+        io::Result::Ok(stage)
     })
     .await
     .map_err(io::Error::other)??;
@@ -336,6 +359,7 @@ mod tests {
                 &dir.path().join("prefix"),
                 &url,
                 "invalid",
+                DOWNLOAD_LIMIT,
                 |_| {},
             )
             .await
@@ -343,6 +367,48 @@ mod tests {
             if length == 4 {
                 assert!(error.to_string().contains("SHA-256"), "{error}");
             }
+            server.await.unwrap();
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn redirected_download_enforces_declared_and_streamed_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            "Content-Length: 5\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        ] {
+            let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let release = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", origin.local_addr().unwrap());
+            let location = release.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for (socket, response) in [
+                    (
+                        origin,
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{location}/asset\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                    ),
+                    (release, format!("HTTP/1.1 200 OK\r\n{body}")),
+                ] {
+                    let (mut stream, _) = socket.accept().await.unwrap();
+                    assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let error = install(
+                dir.path(),
+                &dir.path().join("prefix"),
+                &url,
+                "invalid",
+                4,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
             server.await.unwrap();
             assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         }

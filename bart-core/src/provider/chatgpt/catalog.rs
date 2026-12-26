@@ -2,18 +2,17 @@ use crate::provider::{Error, HttpEndpoint, Model, Resolved, authorize, catalog::
 use serde_json::Value;
 use std::{
     path::PathBuf,
-    sync::{LazyLock, Once, OnceLock},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 const BUNDLED: &str = "0.200.0";
-static LATEST: OnceLock<String> = OnceLock::new();
-static CACHED: LazyLock<Option<String>> = LazyLock::new(|| {
-    let bytes = crate::persist::read(&cache_path()?, 64).ok()??;
-    String::from_utf8(bytes)
-        .ok()
-        .filter(|v| is_newer(v, BUNDLED))
-});
+#[derive(Default)]
+pub(in crate::provider) struct Version {
+    latest: OnceLock<String>,
+    cached: tokio::sync::OnceCell<Option<String>>,
+    start: OnceLock<()>,
+}
 
 fn cache_path() -> Option<PathBuf> {
     Some(
@@ -42,55 +41,71 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     )
 }
 
-pub(in crate::provider) fn version() -> &'static str {
-    if cfg!(test) {
-        return BUNDLED;
+impl Version {
+    pub(in crate::provider) fn get(&self) -> &str {
+        if cfg!(test) {
+            return BUNDLED;
+        }
+        self.latest
+            .get()
+            .or_else(|| self.cached.get()?.as_ref())
+            .map_or(BUNDLED, String::as_str)
     }
-    LATEST
-        .get()
-        .or_else(|| CACHED.as_ref())
-        .map_or(BUNDLED, String::as_str)
-}
 
-pub(in crate::provider) fn discover(client: &reqwest::Client) {
-    static START: Once = Once::new();
-    if cfg!(test) {
-        return;
-    }
-    START.call_once(|| {
-        let head = client
-            .head("https://github.com/openai/codex/releases/latest")
-            .timeout(Duration::from_secs(5));
-        tokio::spawn(async move {
-            let Ok(response) = head.send().await else {
-                return;
-            };
-            if response.status().is_success()
-                && let Some((_, tag)) = response.url().path().rsplit_once("/tag/")
-                && let Some(release) = tag.strip_prefix("rust-v")
-                && is_newer(release, version())
-                && LATEST.set(release.to_owned()).is_ok()
-                && let Some(path) = cache_path()
-            {
-                tokio::task::spawn_blocking(move || {
-                    let _ = crate::persist::replace(&path, version().as_bytes());
-                });
-            }
+    pub(in crate::provider) async fn discover(self: &Arc<Self>, client: &reqwest::Client) {
+        if cfg!(test) {
+            return;
+        }
+        self.cached
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| {
+                    let bytes = crate::persist::read(&cache_path()?, 64).ok()??;
+                    String::from_utf8(bytes)
+                        .ok()
+                        .filter(|v| is_newer(v, BUNDLED))
+                })
+                .await
+                .ok()
+                .flatten()
+            })
+            .await;
+        self.start.get_or_init(|| {
+            let version = self.clone();
+            let head = client
+                .head("https://github.com/openai/codex/releases/latest")
+                .timeout(Duration::from_secs(5));
+            tokio::spawn(async move {
+                let Ok(response) = head.send().await else {
+                    return;
+                };
+                if response.status().is_success()
+                    && let Some((_, tag)) = response.url().path().rsplit_once("/tag/")
+                    && let Some(release) = tag.strip_prefix("rust-v")
+                    && is_newer(release, version.get())
+                    && version.latest.set(release.to_owned()).is_ok()
+                    && let Some(path) = cache_path()
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = crate::persist::replace(&path, version.get().as_bytes());
+                    });
+                }
+            });
         });
-    });
+    }
 }
 
 pub(in crate::provider) async fn list(
     client: &reqwest::Client,
     endpoint: HttpEndpoint<'_>,
     credential: Option<&Resolved>,
+    cookies: &crate::http_client::Cookies,
+    version: &str,
 ) -> Result<Vec<Model>, Error> {
-    let version = version();
     let mut url = endpoint.url("/models");
     url.query_pairs_mut().append_pair("client_version", version);
-    let builder =
-        authorize(client.get(url.clone()), &url, endpoint, credential)?.header("version", version);
-    models(&model_page(builder, credential).await?)
+    let builder = authorize(client.get(url.clone()), &url, endpoint, credential, cookies)?
+        .header("version", version);
+    models(&model_page(builder, credential, cookies).await?)
 }
 
 pub(in crate::provider) fn models(list: &Value) -> Result<Vec<Model>, Error> {

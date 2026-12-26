@@ -10,11 +10,10 @@ fn settings(provider: Provider) -> Settings {
 }
 
 async fn open(dir: &TempDir, provider: Provider) -> Session {
-    delegation_opener(dir)
+    delegation_runtime(dir)
         .open(settings(provider), Current::default(), SessionSource::New)
         .await
         .unwrap()
-        .0
 }
 
 async fn activate(root: &mut Session) {
@@ -359,15 +358,15 @@ assert list(swarm.find()) == ['a', 'b']",
 #[tokio::test]
 async fn swarm_restores_owners_rotates_work_and_isolates_reused_names() {
     let dir = TempDir::new("swarm-work");
-    let opener = delegation_opener(&dir);
+    let runtime = delegation_runtime(&dir);
     let (provider, requests) =
         serve(dir.path(), (0..6).map(|_| Reply::text("done")).collect()).await;
     let settings = settings(provider);
-    let (mut root, id) = opener
-        .clone()
+    let mut root = runtime
         .open(settings.clone(), Current::default(), SessionSource::New)
         .await
         .unwrap();
+    let id = root.id().to_owned();
     activate(&mut root).await;
     run(
         &root,
@@ -381,7 +380,7 @@ swarm.submit('first',topic='work')",
     idle(&root).await;
     assert_eq!(root.finish().await, Finish::default());
     drop(root);
-    let agents = opener.sessions.dir(&id).join("agents");
+    let agents = runtime.sessions().dir(&id).join("agents");
     crate::record::Sessions::create_nested(
         &agents,
         &settings.meta(dir.path()),
@@ -392,8 +391,8 @@ swarm.submit('first',topic='work')",
     )
     .unwrap()
     .commit();
-    let record = opener.sessions.resume(&id).unwrap();
-    let (mut root, _) = opener
+    let record = runtime.sessions().resume(&id).unwrap();
+    let mut root = runtime
         .open(
             settings,
             Current::default(),
@@ -1127,7 +1126,7 @@ swarm.submit('next',to='api')",
 #[tokio::test]
 async fn swarm_introduces_the_full_team_or_directory_after_resume() {
     let dir = TempDir::new("large-swarm");
-    let opener = delegation_opener(&dir);
+    let runtime = delegation_runtime(&dir);
     let (provider, requests) = serve(dir.path(), vec![
         Reply::text("ready"),
         Reply::python("find", &json!({"code":"assert swarm.find('Lunar') == {'orbit': 'Lunar dynamics'}\nswarm.post('checked')"})),
@@ -1136,11 +1135,11 @@ async fn swarm_introduces_the_full_team_or_directory_after_resume() {
         Reply::text("updated"),
     ]).await;
     let settings = settings(provider);
-    let (mut root, id) = opener
-        .clone()
+    let mut root = runtime
         .open(settings.clone(), Current::default(), SessionSource::New)
         .await
         .unwrap();
+    let id = root.id().to_owned();
     activate(&mut root).await;
     run(
         &root,
@@ -1157,8 +1156,8 @@ assert type(swarm.post('for reference',topic='review')) is int",
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert_eq!(root.finish().await, Finish::default());
     drop(root);
-    let record = opener.sessions.resume(&id).unwrap();
-    let (mut root, _) = opener
+    let record = runtime.sessions().resume(&id).unwrap();
+    let mut root = runtime
         .open(
             settings,
             Current::default(),
@@ -1218,7 +1217,7 @@ async fn swarm_auto_enables_subagents_for_session_without_saving_or_busting_cach
         ..Default::default()
     };
     disabled.save(&config).unwrap();
-    let opener = delegation_opener(&dir);
+    let runtime = delegation_runtime(&dir);
     let (provider, requests) = serve(
         dir.path(),
         vec![
@@ -1231,11 +1230,11 @@ async fn swarm_auto_enables_subagents_for_session_without_saving_or_busting_cach
     let settings = settings(provider);
     let current = Current::load(&config).unwrap();
     assert!(!current.saved.subagents && !current.effective.subagents);
-    let (mut root, id) = opener
-        .clone()
+    let mut root = runtime
         .open(settings.clone(), current, SessionSource::New)
         .await
         .unwrap();
+    let id = root.id().to_owned();
     run(
         &root,
         "assert 'subagents' not in __builtins__ and 'swarm' not in __builtins__",
@@ -1289,10 +1288,10 @@ assert swarm.me == 'main' and qa.role == 'Verify results'",
     assert_eq!(root.finish().await, Finish::default());
     drop(root);
 
-    let record = opener.sessions.resume(&id).unwrap();
+    let record = runtime.sessions().resume(&id).unwrap();
     let resumed_prefs = Current::load(&config).unwrap();
     assert!(!resumed_prefs.saved.subagents);
-    let (mut resumed, _) = opener
+    let mut resumed = runtime
         .open(
             settings,
             resumed_prefs,
@@ -1486,12 +1485,12 @@ async fn swarm_usage_rolls_up_and_fork_clones_agents_and_board_independently() {
     .await;
     let alias = dir.path().join("alias");
     std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
-    let opener = Opener {
-        sessions: crate::record::Sessions::new(&alias.join("records"), dir.path()),
-        ..delegation_opener(&dir)
-    };
-    let (mut root, root_id) = opener
-        .clone()
+    let runtime = crate::Runtime::from_services(
+        dir.path().into(),
+        alias,
+        Services::new(dir.path().join("auth.json")),
+    );
+    let mut root = runtime
         .open(
             settings(provider.clone()),
             Current::default(),
@@ -1513,15 +1512,12 @@ first_post = swarm.submit('build endpoint', to='api')",
         .unwrap();
     assert_eq!(root.accounting().usage.output_tokens, Some(77));
 
-    let forked_resumed = opener.sessions.fork(&root_id).unwrap();
-    let (mut forked, _fork_id) = opener
-        .open(
-            settings(provider),
-            Current::default(),
-            SessionSource::Resume(Box::new(forked_resumed)),
-        )
+    let plan = runtime
+        .prepare(settings(provider), Arc::default())
         .await
         .unwrap();
+    let mut forked = root.fork(plan).await.unwrap();
+    assert_ne!(forked.id(), root.id());
     run(
         &forked,
         "assert 'api' in swarm.find()
@@ -1560,12 +1556,12 @@ async fn forked_worker_has_a_distinct_provider_session_that_survives_resume() {
     .save()
     .unwrap();
     let settings = settings(Provider::named("mock", dir.path()).unwrap());
-    let opener = delegation_opener(&dir);
-    let (mut root, id) = opener
-        .clone()
+    let runtime = delegation_runtime(&dir);
+    let mut root = runtime
         .open(settings.clone(), Current::default(), SessionSource::New)
         .await
         .unwrap();
+    let id = root.id().to_owned();
     activate(&mut root).await;
     run(
         &root,
@@ -1591,11 +1587,10 @@ swarm.submit('start', to='api')",
         let source = match fork_id.as_deref() {
             None => SessionSource::Fork(id.clone()),
             Some(branch) => {
-                SessionSource::Resume(Box::new(opener.sessions.resume(branch).unwrap()))
+                SessionSource::Resume(Box::new(runtime.sessions().resume(branch).unwrap()))
             }
         };
-        let (mut branch, branch_id) = opener
-            .clone()
+        let mut branch = runtime
             .open(settings.clone(), Current::default(), source)
             .await
             .unwrap();
@@ -1619,7 +1614,7 @@ swarm.submit('{post}', to='api')"
         .await;
         idle(&branch).await;
         assert_eq!(branch.finish().await, Finish::default());
-        fork_id = Some(branch_id);
+        fork_id = Some(branch.id().to_owned());
     }
 
     let requests = requests.lock().unwrap();
@@ -1656,6 +1651,38 @@ async fn gated_swarm(dir: &TempDir, replies: Vec<Reply>) -> (Session, Arc<tokio:
 }
 
 #[tokio::test]
+async fn fork_settles_the_latest_name_and_refuses_a_failed_recording() {
+    let dir = TempDir::new("fork-recording");
+    let (provider, _) = serve(dir.path(), vec![Reply::text("answer")]).await;
+    let runtime = delegation_runtime(&dir);
+    let prepare = || runtime.prepare(settings(provider.clone()), Arc::default());
+    let mut root = prepare()
+        .await
+        .unwrap()
+        .open(SessionSource::New)
+        .await
+        .unwrap();
+    let id = root.id().to_owned();
+    root.turn("question".to_owned().into(), |_: Event<'_>| {})
+        .await
+        .unwrap();
+    root.journal.rename("latest".into()).await;
+    let mut branch = root.fork(prepare().await.unwrap()).await.unwrap();
+    assert_eq!(branch.journal().name(), Some("latest (fork)"));
+    assert_eq!(branch.finish().await, Finish::default());
+
+    assert_eq!(root.finish().await, Finish::default());
+    let path = runtime.sessions().record(&id).unwrap();
+    root.journal = Journal::new(Some(crate::record::Recorder::read_only(&path)));
+    root.journal.rename("unsaved".into()).await;
+    let result = root.fork(prepare().await.unwrap()).await;
+    assert!(
+        matches!(result, Err(crate::runtime::StartError::Failed(reason)) if reason.contains("recording stopped"))
+    );
+    assert_eq!(runtime.sessions().list_here().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn fork_waits_for_agent_work_and_accepts_idle_members() {
     let dir = TempDir::new("swarm-fork-busy");
     let (mut root, release) = gated_swarm(
@@ -1667,21 +1694,28 @@ async fn fork_waits_for_agent_work_and_accepts_idle_members() {
         ],
     )
     .await;
-    let prepare = || delegation_opener(&dir).prepare(root.settings().clone(), Current::default());
+    let runtime = delegation_runtime(&dir);
+    let prepare = || runtime.prepare(root.settings().clone(), Arc::default());
     let blocked = prepare().await.unwrap();
     let allowed = prepare().await.unwrap();
+    let view = root.view();
+    assert!(matches!(
+        prepare()
+            .await
+            .unwrap()
+            .open(SessionSource::Fork(view.id().to_owned()))
+            .await,
+        Err(crate::runtime::StartError::Locked { id }) if id == view.id()
+    ));
     run(&root, "swarm.submit('first', to='api')").await;
-    let result = blocked
-        .fork(root.cache_key.clone(), root.context.clone())
-        .await;
-    assert!(matches!(result, Err(reason) if reason.contains("api")));
+    let result = root.fork(blocked).await;
+    assert!(
+        matches!(result, Err(crate::runtime::StartError::Busy(reason)) if reason.contains("api"))
+    );
     release.notify_one();
     idle(&root).await;
     root.wake(|_: Event<'_>| {}).await.unwrap();
-    let (mut branch, _) = allowed
-        .fork(root.cache_key.clone(), root.context.clone())
-        .await
-        .unwrap();
+    let mut branch = root.fork(allowed).await.unwrap();
     run(
         &branch,
         "assert 'api' in swarm.find() and swarm.tasks()[0]['result']=='done'",
@@ -1773,13 +1807,13 @@ async fn rewind_preserves_explicit_delegation_suspension() {
 async fn temporary_worker_unavailability_preserves_ownership() {
     let dir = TempDir::new("swarm-transient");
     let (provider, _) = serve(dir.path(), vec![Reply::text("ready")]).await;
-    let opener = delegation_opener(&dir);
+    let runtime = delegation_runtime(&dir);
     let settings = settings(provider);
-    let (mut root, id) = opener
-        .clone()
+    let mut root = runtime
         .open(settings.clone(), Current::default(), SessionSource::New)
         .await
         .unwrap();
+    let id = root.id().to_owned();
     activate(&mut root).await;
     run(
         &root,
@@ -1798,18 +1832,17 @@ assert swarm.owners('work') == ['alpha']",
         .generation;
     assert_eq!(root.finish().await, Finish::default());
     drop(root);
-    let path = opener
-        .sessions
+    let path = runtime
+        .sessions()
         .dir(&id)
         .join("agents")
         .join(generation)
         .join("session.jsonl");
     let temp = path.with_file_name("unavailable");
     std::fs::rename(&path, &temp).unwrap();
-    assert!(opener.sessions.fork(&id).is_err());
-    let r = opener.sessions.resume(&id).unwrap();
-    let (mut second, _) = opener
-        .clone()
+    assert!(runtime.sessions().fork(&id, None).is_err());
+    let r = runtime.sessions().resume(&id).unwrap();
+    let mut second = runtime
         .open(
             settings.clone(),
             Current::default(),
@@ -1820,8 +1853,8 @@ assert swarm.owners('work') == ['alpha']",
     assert_eq!(second.finish().await, Finish::default());
     drop(second);
     std::fs::rename(&temp, &path).unwrap();
-    let r = opener.sessions.resume(&id).unwrap();
-    let (mut third, _) = opener
+    let r = runtime.sessions().resume(&id).unwrap();
+    let mut third = runtime
         .open(
             settings,
             Current::default(),

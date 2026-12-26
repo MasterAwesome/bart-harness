@@ -3,7 +3,7 @@ use super::{
     Capability, Error, HttpProtocol, Kind, Protocol, Provider, authorize, credential, gemini,
     http_error,
 };
-use crate::{auth::Store, history::InlineMedia, http_body};
+use crate::{history::InlineMedia, http_body, runtime::Services};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -284,7 +284,7 @@ impl Generator {
     }
 
     #[must_use]
-    pub fn in_turn(&self, kind: Generation, provider: &Provider, model: &str) -> bool {
+    pub(crate) fn in_turn(&self, kind: Generation, provider: &Provider, model: &str) -> bool {
         self.provider() == provider.name()
             && self.supported_by(provider, kind)
             && self.model().is_none_or(|id| id == model)
@@ -299,7 +299,7 @@ impl Generator {
 
 pub(crate) struct GeneratorRoute {
     pub(crate) client: Client,
-    pub(crate) store: Store,
+    pub(crate) services: Services,
     pub(crate) provider: Provider,
     pub(crate) target: Generator,
     pub(crate) text_output: Option<bool>,
@@ -511,7 +511,7 @@ impl GeneratorRoute {
         {
             return false;
         }
-        super::model(&self.client, &self.store, &self.provider, model)
+        super::model(&self.client, &self.services, &self.provider, model)
             .await
             .ok()
             .flatten()
@@ -534,7 +534,7 @@ impl GeneratorRoute {
         let stream = endpoint.codex();
         let (model, voice) = match &self.target {
             Generator::Hosted { .. } => (
-                super::catalog::hosted_controller(client, &self.store, &self.provider, kind)
+                super::catalog::hosted_controller(client, &self.services, &self.provider, kind)
                     .await?,
                 None,
             ),
@@ -546,15 +546,22 @@ impl GeneratorRoute {
         })
         .await
         .map_err(|e| Error::Invalid(e.to_string()))??;
-        let mut resolved = credential(client, &self.store, &self.provider).await?;
+        let mut resolved = credential(client, &self.services, &self.provider).await?;
         let send = async {
             let url = endpoint.url(&plan.path);
             let mut replay = true;
             let response = loop {
                 let credential = resolved.as_ref();
-                let mut post = authorize(client.post(url.clone()), &url, endpoint, credential)?;
+                let cookies = &self.services.providers.cookies;
+                let mut post = authorize(
+                    client.post(url.clone()),
+                    &url,
+                    endpoint,
+                    credential,
+                    cookies,
+                )?;
                 if endpoint.codex() {
-                    post = post.header("version", super::chatgpt::catalog::version());
+                    post = post.header("version", self.services.providers.version.get());
                 }
                 let response = post
                     .timeout(super::IDLE_TIMEOUT)
@@ -563,13 +570,14 @@ impl GeneratorRoute {
                     .send()
                     .await
                     .map_err(Error::Transport)?;
-                super::http::store_cookies(&url, credential, response.headers());
+                super::http::store_cookies(&url, credential, response.headers(), cookies);
                 if !response.status().is_success() {
                     let error = http_error(response).await;
                     if let Some(issued) = error.reject_credential(credential)
                         && std::mem::take(&mut replay)
                         && let Some(fresh) =
-                            super::refresh_credential(&self.store, &self.provider, issued).await?
+                            super::refresh_credential(&self.services, &self.provider, issued)
+                                .await?
                     {
                         resolved = Some(fresh);
                         continue;
@@ -601,7 +609,7 @@ impl GeneratorRoute {
             if method == Method::Videos {
                 return video(
                     client,
-                    &self.store,
+                    &self.services,
                     &self.provider,
                     endpoint,
                     &mut resolved,
@@ -623,7 +631,7 @@ impl GeneratorRoute {
 
 async fn video(
     client: &Client,
-    store: &Store,
+    services: &Services,
     provider: &Provider,
     endpoint: super::HttpEndpoint<'_>,
     resolved: &mut Option<super::Resolved>,
@@ -658,17 +666,19 @@ async fn video(
         let mut replay = true;
         loop {
             let credential = resolved.as_ref();
-            let response = authorize(client.get(url.clone()), url, endpoint, credential)?
+            let cookies = &services.providers.cookies;
+            let response = authorize(client.get(url.clone()), url, endpoint, credential, cookies)?
                 .timeout(super::IDLE_TIMEOUT)
                 .send()
                 .await
                 .map_err(Error::Transport)?;
-            super::http::store_cookies(url, credential, response.headers());
+            super::http::store_cookies(url, credential, response.headers(), cookies);
             if !response.status().is_success() {
                 let error = http_error(response).await;
                 if let Some(issued) = error.reject_credential(credential)
                     && std::mem::take(&mut replay)
-                    && let Some(fresh) = super::refresh_credential(store, provider, issued).await?
+                    && let Some(fresh) =
+                        super::refresh_credential(services, provider, issued).await?
                 {
                     *resolved = Some(fresh);
                     continue;

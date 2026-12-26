@@ -19,7 +19,6 @@ pub(super) struct Channel {
     pub(super) replies: jsonl::Reader<BufReader<ChildStdout>>,
     pub(super) exchange: Exchange,
     pub(super) process: Option<ProgramTask>,
-    pub(super) inventory: Option<Value>,
 }
 
 impl Channel {
@@ -41,9 +40,15 @@ pub(super) struct CellOutput {
     pub(super) ended: bool,
 }
 
+pub(super) struct Done {
+    pub(super) cell: u64,
+    pub(super) failed: bool,
+    pub(super) inventory: Value,
+}
+
 #[derive(Default)]
 pub(super) struct Exchange {
-    pub(super) done: Option<bool>,
+    pub(super) done: Option<Done>,
     pub(super) awaiting: bool,
     pub(super) cancelled: bool,
     unsent: Cursor<Vec<u8>>,
@@ -146,6 +151,7 @@ pub(super) async fn transition(
     reply: PythonMessage,
     channel: &mut Channel,
     effects: &mut Effects,
+    cell: u64,
 ) -> std::io::Result<Transition> {
     let next = match reply {
         PythonMessage::Done {
@@ -153,8 +159,11 @@ pub(super) async fn transition(
             changed,
             inventory,
         } => {
-            channel.inventory = Some(inventory);
-            channel.exchange.done = Some(failed);
+            channel.exchange.done = Some(Done {
+                cell,
+                failed,
+                inventory,
+            });
             effects.changed = changed;
             Transition::Continue
         }

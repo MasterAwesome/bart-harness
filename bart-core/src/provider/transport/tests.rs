@@ -19,7 +19,7 @@ struct Fixture {
     dir: tempfile::TempDir,
     provider: Provider,
     transport: Transport,
-    store: Store,
+    services: Services,
     client: Client,
     headers: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -29,19 +29,20 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let (provider, _, _, headers) = serve_catalog(dir.path(), replies, json!(null)).await;
         let provider = install(dir.path(), &provider).await;
-        let store = Store::new(dir.path().join("auth.json"));
+        let services = Services::new(dir.path().join("auth.json"));
         Self {
             dir,
             provider,
             transport: Transport::default(),
-            store,
+            services,
             client: crate::http_client::new().unwrap(),
             headers,
         }
     }
 
     async fn save(&self, credential: Credential) {
-        self.store
+        self.services
+            .store()
             .update(async |stored| {
                 stored
                     .providers
@@ -73,7 +74,7 @@ impl Fixture {
         self.transport
             .stream(
                 &self.client,
-                &self.store,
+                &self.services,
                 &request(&self.provider, &[Message::User("hi".into())]),
                 |_: Delta<'_>| {},
                 attempts,
@@ -154,7 +155,7 @@ async fn command_key_replay_finishes_two_linked_traces_and_http_prewarm_runs_no_
         .transport
         .prewarm(
             &fixture.client,
-            &fixture.store,
+            &fixture.services,
             &request(&fixture.provider, &[]),
         )
         .await
@@ -162,7 +163,7 @@ async fn command_key_replay_finishes_two_linked_traces_and_http_prewarm_runs_no_
     assert_eq!(fixture.runs(), 0);
 
     let dir = fixture.dir.path();
-    let log = Arc::new(Log::open(dir).unwrap());
+    let log = Arc::new(Log::open(dir, crate::diagnostics::Sink::default()).unwrap());
     fixture
         .send(Some(&mut Attempts::new(&log, 1)))
         .await
@@ -217,7 +218,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
         )
         .await;
         let original = install(dir.path(), &endpoint).await;
-        let store = Store::new(dir.path().join("auth.json"));
+        let services = Services::new(dir.path().join("auth.json"));
         let key_file = dir.path().join("key");
         fs::write(&key_file, "key-A").unwrap();
         let argv = [
@@ -235,7 +236,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
                 argv: argv.clone().try_into().unwrap(),
             },
         });
-        crate::provider::commit_identity(&store, original.name(), Some(command), None)
+        crate::provider::commit_identity(&services, original.name(), Some(command), None)
             .await
             .unwrap();
         let client = crate::http_client::new().unwrap();
@@ -243,7 +244,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
             let history = [Message::User("hi".into())];
             stream(
                 &client,
-                &store,
+                &services,
                 &request(provider, &history),
                 |_: Delta<'_>| {},
                 None,
@@ -265,7 +266,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
                             fs::write(&key_file, "key-B").unwrap();
                             let provider = install(dir.path(), &replacement.provider).await;
                             crate::provider::commit_identity(
-                                &store,
+                                &services,
                                 original.name(),
                                 Some(Credential::Bound(auth::Binding {
                                     endpoint: provider.endpoint().unwrap().to_string(),
@@ -285,7 +286,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
                             2
                         }
                         "logout" => {
-                            crate::provider::logout(dir.path(), &store, original.name())
+                            crate::provider::logout(&services, original.name())
                                 .await
                                 .unwrap();
                             1
@@ -293,7 +294,7 @@ async fn replay_fails_closed_after_repointing_logout_or_switching_to_a_static_ke
                         _ => {
                             let key = auth::api_key("replacement-key").unwrap();
                             crate::provider::commit_identity(
-                                &store,
+                                &services,
                                 original.name(),
                                 Some(Credential::ApiKey { key }),
                                 None,
@@ -397,6 +398,9 @@ async fn header_rejection_refreshes_only_command_sets() {
     for dynamic in [false, true] {
         let denied = || Reply {
             status: 401,
+            chunks: vec![
+                json!({"error":{"message":"rejected key-2 / Bearer fixture-token / fixture-token"}}),
+            ],
             ..Reply::text("")
         };
         let fixture = Fixture::new(vec![denied(), denied()]).await;
@@ -421,17 +425,29 @@ async fn header_rejection_refreshes_only_command_sets() {
             .save(Credential::Bound(auth::Binding {
                 endpoint: fixture.provider.endpoint().unwrap().to_string(),
                 source: auth::CredentialSource::Headers {
-                    headers: [("x-key".into(), source)].into(),
+                    headers: [
+                        ("x-key".into(), source),
+                        (
+                            "x-extra".into(),
+                            Source::Literal(value("Bearer fixture-token").unwrap()),
+                        ),
+                    ]
+                    .into(),
                 },
             }))
             .await;
-        assert!(matches!(
-            fixture.send(None).await,
-            Err(Error::Http {
-                status: reqwest::StatusCode::UNAUTHORIZED,
-                ..
-            })
-        ));
+        let error = fixture.send(None).await.unwrap_err();
+        let Error::Http {
+            status, message, ..
+        } = error
+        else {
+            panic!("expected a rejected credential: {error}");
+        };
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+        assert!(
+            message.contains("rejected [redacted] / [redacted] / [redacted]"),
+            "{message}"
+        );
         assert!(fixture.authorizations().is_empty());
         let heads = fixture.headers.lock().unwrap();
         let keys: Vec<_> = heads
@@ -481,7 +497,7 @@ async fn failed_refresh_does_not_start_a_phantom_trace_or_disclose_stderr() {
     .await;
     fixture.command(r#"if [ -f "$1/used" ]; then echo private-detail >&2; exit 3; fi; touch "$1/used"; echo key-1"#).await;
     let dir = fixture.dir.path();
-    let log = Arc::new(Log::open(dir).unwrap());
+    let log = Arc::new(Log::open(dir, crate::diagnostics::Sink::default()).unwrap());
     let error = fixture
         .send(Some(&mut Attempts::new(&log, 1)))
         .await

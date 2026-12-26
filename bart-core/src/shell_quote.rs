@@ -19,7 +19,7 @@ pub fn quote(value: &str) -> String {
     quoted
 }
 
-pub fn argv(args: &[String]) -> String {
+pub(crate) fn argv(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
             if !arg.is_empty()

@@ -14,9 +14,10 @@ use crate::{
     mcp::{CallFailure, CallStatus, Outcome},
     tool::{
         Context, Network,
+        jobs::Snapshot,
         live::Progress,
         output::{CommandName, CommandOutput},
-        process::Launch,
+        process::{Launch, ProgramResult},
         web,
     },
 };
@@ -28,7 +29,6 @@ const HELPER_WATCHDOG_GRACE: Duration = crate::supervise::CLEANUP
 pub(super) enum Work {
     Resume(ProgramTask),
     Program(crate::tool::execution::Request, CommandName),
-    Outside(crate::tool::execution::Request, CommandName),
     JobWait { id: u32, timeout: Duration },
     Background(Value),
     Other(Helper),
@@ -38,7 +38,7 @@ impl Work {
     pub(super) fn watchdog(&self) -> Option<Duration> {
         let bound = match self {
             Self::Resume(process) => Some(process.timeout),
-            Self::Program(request, _) | Self::Outside(request, _) => Some(request.timeout),
+            Self::Program(request, _) => Some(request.timeout),
             Self::JobWait { timeout, .. } => Some(*timeout),
             Self::Other(Helper::Generate(request)) => Some(request.timeout()),
             Self::Background(_) | Self::Other(_) => None,
@@ -57,19 +57,20 @@ impl Work {
             match self {
                 Self::Resume(task) => task.wait(process).await,
                 Self::Program(request, name) => {
-                    let task = start_program(&request, name, context, live).await?;
-                    task.wait(process).await
-                }
-                Self::Outside(request, name) => {
-                    Box::pin(outside_program(request, name, review, live))
-                        .await
-                        .map(|result| Helped::Program(name, Box::new(result)))
+                    if let Some(reason) = request.outside.as_deref() {
+                        let result =
+                            Box::pin(outside_program(&request, reason, name, review, live)).await?;
+                        Ok(Helped::Command(name, Box::new(result)))
+                    } else {
+                        let task = start_program(&request, name, context, live).await?;
+                        task.wait(process).await
+                    }
                 }
                 Self::JobWait { id, timeout } => context
                     .jobs
                     .wait(id, timeout, context)
                     .await
-                    .map(|value| Helped::JobWaited(id, value)),
+                    .map(|result| Helped::Command(CommandName::Job(id), result)),
                 Self::Background(arguments) => job(arguments, review).await,
                 Self::Other(call) => helper(call, context, live).await,
             }
@@ -86,7 +87,7 @@ pub(super) async fn prepare(
     live: &Progress,
     room: usize,
 ) -> std::io::Result<Option<Work>> {
-    let helper = match transition(message, channel, effects).await? {
+    let helper = match transition(message, channel, effects, cell).await? {
         Transition::Continue => {
             channel.send().await?;
             return Ok(None);
@@ -123,11 +124,7 @@ pub(super) async fn prepare(
                         cell,
                         call: effects.processes,
                     };
-                    if request.outside.is_some() {
-                        Work::Outside(request, name)
-                    } else {
-                        Work::Program(request, name)
-                    }
+                    Work::Program(request, name)
                 }
                 Err(error) => {
                     channel.reply(&HostMessage::Error(&error)).await?;
@@ -195,46 +192,12 @@ pub(super) async fn finish(
     };
     let answer = match helped {
         Ok(Helped::Value(value)) => Ok(value),
-        Ok(Helped::JobWaited(id, value)) => {
-            if !effects.waited_jobs.contains(&id) {
-                effects.waited_jobs.push(id);
-                if value["returncode"] != 0
-                    && let Some(attributes) = value["attributes"].as_str()
-                {
-                    effects
-                        .process_summaries
-                        .note(CommandName::Job(id), attributes, None);
-                }
-            }
-            Ok(value)
-        }
-        Ok(Helped::Program(name, result)) => {
-            effects.jobs.extend(result.adopted);
-            let mut summary = json!({"process": effects.processes, "returncode": result.code});
-            if !matches!(result.outcome, crate::history::JobOutcome::Exit(_)) {
-                summary["outcome"] = json!(result.outcome);
-            }
-            if result.timed_out {
-                summary["timed_out"] = json!(true);
-            }
-            if result.cleanup_error.is_some() {
-                summary["cleanup_error"] = json!(result.cleanup_error);
-            }
-            if let Some(reason) = &result.stdout_file.incomplete {
-                summary["stdout_file_incomplete"] = json!(reason);
-            }
-            if let Some(reason) = &result.stderr_file.incomplete {
-                summary["stderr_file_incomplete"] = json!(reason);
-            }
-            if result.adopted.is_some() {
-                summary["retained_job"] = json!(result.adopted);
-            }
-            effects.process_summaries.push(summary, name, &result);
-            Ok(result.payload(name))
+        Ok(Helped::Command(name, result)) => {
+            effects.command(name, &result);
+            Ok(payload(name, &result))
         }
         Ok(Helped::Job(job)) => {
-            effects.jobs.push(job.id);
-            effects.launched.push(job.id);
+            effects.launched(job.id);
             Ok(json!(job))
         }
         Ok(Helped::Media(file)) => effects.attach(file).map(|()| Value::Null),
@@ -261,6 +224,30 @@ pub(super) async fn finish(
     }
 }
 
+fn payload(name: CommandName, result: &ProgramResult) -> Value {
+    let mut value = json!(result);
+    value["attributes"] = name.attributes(result.outcome).into();
+    value["reference"] = name.reference().into();
+    value
+}
+
+fn snapshot(id: u32, job: Snapshot) -> Value {
+    let name = CommandName::Job(id);
+    match job {
+        Snapshot::Finished(result) => payload(name, &result),
+        Snapshot::Running(capture) => {
+            let [stdout_file, stderr_file, combined_file] = &capture.streams;
+            json!({
+                "returncode": null, "outcome": null, "timed_out": false,
+                "attributes": format!(r#"id="{id}" state="running""#),
+                "reference": name.reference(), "cleanup_error": null, "retained_job": null,
+                "output_file": capture.output, "stdout_file": stdout_file,
+                "stderr_file": stderr_file, "combined_file": combined_file,
+            })
+        }
+    }
+}
+
 fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let bytes = STANDARD
@@ -271,8 +258,7 @@ fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, 
 
 enum Helped {
     Value(Value),
-    JobWaited(u32, Value),
-    Program(CommandName, Box<crate::tool::process::ProgramResult>),
+    Command(CommandName, Box<ProgramResult>),
     Job(crate::tool::jobs::Started),
     Media(InlineMedia),
     Generated(Vec<crate::history::Media>, String),
@@ -283,8 +269,8 @@ enum Helped {
 pub(super) struct ProgramTask {
     name: CommandName,
     timeout: Duration,
-    pub(super) task: tokio::task::JoinHandle<crate::tool::process::ProgramResult>,
-    cancellation: Option<crate::tool::jobs::CommandCancellation>,
+    pub(super) task: tokio::task::JoinHandle<Result<ProgramResult, String>>,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl Drop for ProgramTask {
@@ -301,13 +287,12 @@ impl ProgramTask {
         let name = self.name;
         let program = pending.insert(self);
         let result = (&mut program.task).await;
-        if result.is_ok() {
+        if matches!(result, Ok(Ok(_))) {
             program.cancellation.take();
         }
         pending.take();
-        result
-            .map(|result| Helped::Program(name, Box::new(result)))
-            .map_err(|error| format!("shell collection failed: {error}"))
+        let result = result.map_err(|error| format!("shell collection failed: {error}"))??;
+        Ok(Helped::Command(name, Box::new(result)))
     }
 }
 
@@ -339,12 +324,12 @@ pub(super) async fn start_program(
 }
 
 async fn outside_program(
-    request: crate::tool::execution::Request,
+    request: &crate::tool::execution::Request,
+    reason: &str,
     name: CommandName,
     review: &mut CellReview<'_, '_>,
     live: &Progress,
-) -> Result<crate::tool::process::ProgramResult, String> {
-    let reason = request.outside.as_deref().unwrap_or_default();
+) -> Result<ProgramResult, String> {
     let outside = escape::approve(review, "run", &request.command.review_label(), reason).await?;
     let context = review.context;
     let collector = CommandOutput::open_run(PROGRAM_OUTPUT_BYTES, &context.artifacts, name)
@@ -353,9 +338,9 @@ async fn outside_program(
     let process =
         crate::tool::process::Process::spawn(&request.command, context, Launch::Outside(outside))
             .await?;
-    Ok(process
+    process
         .finish_result(collector, live, request.timeout)
-        .await)
+        .await
 }
 
 async fn job(arguments: Value, review: &mut CellReview<'_, '_>) -> Result<Helped, String> {
@@ -377,11 +362,9 @@ async fn job(arguments: Value, review: &mut CellReview<'_, '_>) -> Result<Helped
 async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result<Helped, String> {
     match call {
         Helper::Whoami {} => {
-            let identity = context
+            let config = context.configuration();
+            let current = config
                 .identity
-                .lock()
-                .map_err(|_| "model identity unavailable")?;
-            let current = identity
                 .as_ref()
                 .ok_or("no model is attached to this workspace")?;
             serde_json::to_value(current)
@@ -420,7 +403,11 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
             })
             .await
         }
-        Helper::Job { id } => context.jobs.snapshot(id, context).await.map(Helped::Value),
+        Helper::Job { id } => context
+            .jobs
+            .snapshot(id, context)
+            .await
+            .map(|job| Helped::Value(snapshot(id, job))),
         Helper::Kill { job } => context
             .jobs
             .kill(job)
@@ -453,7 +440,9 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
                 return Err("web search is off: this session runs with --no-network".into());
             }
             let route = context
-                .web_route()
+                .configuration()
+                .web
+                .clone()
                 .ok_or("web search needs a provider that offers it")?;
             Ok(Helped::Value(
                 web::search(&route, &queries, live).await.into(),
@@ -548,7 +537,8 @@ async fn generate(
         return Err("generation is unavailable with --no-network".into());
     }
     let route = context
-        .generators()
+        .configuration()
+        .generators
         .get(&request.kind)
         .cloned()
         .ok_or_else(|| format!("Configure {} in /settings", request.kind.label()))?;

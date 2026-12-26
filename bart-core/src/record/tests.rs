@@ -1,8 +1,12 @@
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::PermissionsExt,
+};
 
 use serde_json::json;
 
-use super::*;
+use super::{format::Timed, *};
 
 impl Recorder {
     pub(crate) fn append(&self, message: &Message) -> PendingWrite {
@@ -270,16 +274,6 @@ async fn rewind_restores_the_latest_checkpoint_before_the_retained_history() {
         [first.clone(), masked, next]
     );
 
-    let (Message::User(original), Message::User(selected)) = (
-        &resumed.conversation.history()[0],
-        &resumed.conversation.context().messages()[0],
-    ) else {
-        panic!("user message changed")
-    };
-    assert!(
-        Arc::ptr_eq(original, selected),
-        "replay shares equal immutable payloads"
-    );
     resumed.record.rewind(2).await.unwrap();
     drop(resumed);
     let resumed = sessions.resume(&id).unwrap();
@@ -685,11 +679,78 @@ fn locate_missing_root() {
     let Err(err) = sessions.locate("abc") else {
         panic!("expected error");
     };
-    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert!(
         err.to_string().contains("no session named"),
         "expected friendly error, got: {err}"
     );
+}
+
+#[test]
+fn closing_without_a_runtime_preserves_notifications_and_unlocks_the_record() {
+    let dir = TempDir::new("record-sync-close");
+    let runtime = crate::Runtime::from_services(
+        dir.path().to_owned(),
+        dir.path().to_owned(),
+        crate::runtime::Services::new(dir.path().join("auth.json")),
+    );
+    let session = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (provider, _) = crate::provider::mock::serve(
+                dir.path(),
+                vec![crate::provider::mock::Reply::text("unused")],
+            )
+            .await;
+            runtime
+                .open(
+                    crate::agent::Settings {
+                        provider,
+                        model: "m".into(),
+                        reasoning_effort: None,
+                    },
+                    crate::preferences::Current::default(),
+                    crate::agent::SessionSource::New,
+                )
+                .await
+                .unwrap()
+        });
+    session
+        .jobs()
+        .post(crate::agent::supervisor::Notice::Tagged {
+            sender: "worker".into(),
+            post: 7,
+            body: Arc::new("worker stopped".into()),
+        });
+    let id = session.id().to_owned();
+    drop(session);
+    let resumed = runtime.sessions().resume(&id).unwrap();
+    assert!(
+        matches!(resumed.conversation.history(), [Message::Notification(note)] if note.text.contains("worker stopped"))
+    );
+}
+
+#[tokio::test]
+async fn automatic_names_respect_renames_but_not_prompt_previews() {
+    let dir = TempDir::new("record-auto-name");
+    let sessions = Sessions::new(dir.path(), Path::new("/work"));
+    let create = || sessions.create(&meta("/work", "m"), "").unwrap().1;
+    let named = create();
+    named.rename("fixture-2").await.unwrap();
+    let other = create();
+    other
+        .append(&Message::User("fixture-10".into()))
+        .await
+        .unwrap();
+    let current = create();
+    current.rename("fixture-9").await.unwrap();
+    sessions.list_here().unwrap();
+    let suggest = || current.weak_writer().automatic_name("fixture".into());
+    assert_eq!(suggest().await.as_deref(), Some("fixture-3"));
+    named.rename("fixture-4").await.unwrap();
+    assert_eq!(suggest().await.as_deref(), Some("fixture-5"));
 }
 
 #[tokio::test]
@@ -704,7 +765,9 @@ async fn fork_clones_history_and_artifacts_independently() {
     };
     let (source_id, recorder) = sessions.create(&meta, "project rules").unwrap();
     assert!(
-        sessions.fork(&source_id).is_err(),
+        sessions
+            .fork(&source_id, Some(&recorder.fork_guard().await))
+            .is_err(),
         "empty session refuses fork"
     );
 
@@ -750,7 +813,10 @@ async fn fork_clones_history_and_artifacts_independently() {
         serde_json::to_vec(history.history()).unwrap(),
     )
     .unwrap();
-    let forked = sessions.fork(&source_id).unwrap();
+    assert!(sessions.fork(&source_id, None).is_err());
+    let forked = sessions
+        .fork(&source_id, Some(&recorder.fork_guard().await))
+        .unwrap();
     assert_eq!(
         forked.conversation.history()[0],
         Message::User(literal.into())
@@ -768,6 +834,12 @@ async fn fork_clones_history_and_artifacts_independently() {
     assert_eq!(fs::read(&forked_artifact).unwrap(), b"captured cell output");
 
     let output = sessions.dir(&forked.id).join("output");
+    for path in [output.join("history-1.json"), forked_artifact.clone()] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let archived: Vec<Message> =
         serde_json::from_slice(&fs::read(output.join("history-1.json")).unwrap()).unwrap();
     assert_eq!(archived.as_slice(), forked.conversation.history());

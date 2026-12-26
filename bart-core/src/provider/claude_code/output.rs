@@ -48,7 +48,7 @@ impl Output {
         &mut self,
         event: &Value,
         request: &Request<'_>,
-        observer: &mut impl Observer,
+        observer: &mut dyn Observer,
         mut trace: Option<&mut Trace>,
     ) -> Result<(), Error> {
         if event["type"] == "message_start" {

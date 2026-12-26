@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::Escape;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 pub(super) const DEFAULT_SECONDS: u64 = 90;
 pub(super) const COMMAND_BYTES: usize = 32 * 1024;
@@ -21,7 +21,7 @@ struct Wire {
     argv: Vec<String>,
     timeout: f64,
     #[serde(default)]
-    env: std::collections::BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     cwd: Option<String>,
     #[serde(default = "sandbox_default")]
     sandbox: bool,
@@ -49,10 +49,14 @@ impl Request {
     pub(super) fn parse(arguments: Value, escape: Escape) -> Result<Self, String> {
         let wire: Wire =
             serde_json::from_value(arguments).map_err(|e| format!("invalid run request: {e}"))?;
-        let outside = outside(escape, wire.sandbox, wire.reason)?;
-        let command = Argv::parse(wire.argv)?
-            .with_env(wire.env)?
-            .with_cwd(wire.cwd)?;
+        let (command, outside) = Argv::validated(
+            wire.argv,
+            wire.env,
+            wire.cwd,
+            escape,
+            wire.sandbox,
+            wire.reason,
+        )?;
         let timeout = parse_timeout(wire.timeout).map_err(|mut error| {
             if wire.timeout > MAX_SECONDS && wire.stdin_b64.is_none() {
                 error.push_str("; use bg_run() for longer commands");
@@ -91,12 +95,26 @@ fn decode_input(data: String) -> Result<std::sync::Arc<[u8]>, String> {
 #[derive(Clone)]
 pub(super) struct Argv {
     args: Vec<String>,
-    env: std::collections::BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     cwd: Option<String>,
 }
 
 impl Argv {
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn parse(argv: Vec<String>) -> Result<Self, String> {
+        Self::validated(argv, BTreeMap::new(), None, Escape::Withheld, true, None)
+            .map(|(argv, _)| argv)
+    }
+
+    pub(super) fn validated(
+        argv: Vec<String>,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+        escape: Escape,
+        sandbox: bool,
+        reason: Option<String>,
+    ) -> Result<(Self, Option<String>), String> {
+        let outside = outside(escape, sandbox, reason)?;
         if argv.first().is_none_or(String::is_empty)
             || argv.iter().any(|arg| arg.contains('\0'))
             || argv
@@ -110,17 +128,6 @@ impl Argv {
                     .into(),
             );
         }
-        Ok(Self {
-            args: argv,
-            env: Default::default(),
-            cwd: None,
-        })
-    }
-
-    pub(super) fn with_env(
-        mut self,
-        env: std::collections::BTreeMap<String, String>,
-    ) -> Result<Self, String> {
         if env
             .iter()
             .any(|(key, value)| key.is_empty() || key.contains(['=', '\0']) || value.contains('\0'))
@@ -132,18 +139,19 @@ impl Argv {
         {
             return Err("env must map nonempty names without '=' or NUL to strings without NUL, at most 64 KiB total".into());
         }
-        self.env = env;
-        Ok(self)
-    }
-
-    pub(super) fn with_cwd(mut self, cwd: Option<String>) -> Result<Self, String> {
         if cwd.as_ref().is_some_and(|path| {
             path.is_empty() || path.contains('\0') || path.len() > COMMAND_BYTES
         }) {
             return Err("cwd must be a nonempty path without NUL, at most 32 KiB".into());
         }
-        self.cwd = cwd;
-        Ok(self)
+        Ok((
+            Self {
+                args: argv,
+                env,
+                cwd,
+            },
+            outside,
+        ))
     }
 
     pub(super) fn cwd(&self, base: &std::path::Path) -> std::path::PathBuf {
@@ -152,7 +160,7 @@ impl Argv {
             .map_or_else(|| base.to_owned(), |path| base.join(path))
     }
 
-    pub(super) fn env(&self) -> &std::collections::BTreeMap<String, String> {
+    pub(super) fn env(&self) -> &BTreeMap<String, String> {
         &self.env
     }
 
@@ -179,7 +187,7 @@ impl Argv {
     }
 }
 
-pub(super) fn outside(
+fn outside(
     escape: Escape,
     sandbox: bool,
     reason: Option<String>,
@@ -205,25 +213,19 @@ mod tests {
 
     #[test]
     fn environment_is_validated_and_present_in_review_but_not_routine_labels() {
-        let command = Argv::parse(vec!["python3".into()])
-            .unwrap()
-            .with_env([("TOKEN".into(), "sensitive-test-value".into())].into())
-            .unwrap();
-        assert!(!command.label().contains("sensitive-test-value"));
-        assert!(command.review_label().contains("sensitive-test-value"));
+        let command = |key: &str, value: &str| {
+            Request::parse(
+                serde_json::json!({"argv": ["python3"], "env": {key: value}, "timeout": 90}),
+                Escape::Withheld,
+            )
+            .map(|request| request.command)
+        };
+        let checked = command("TOKEN", "sensitive-test-value").unwrap();
+        assert!(!checked.label().contains("sensitive-test-value"));
+        assert!(checked.review_label().contains("sensitive-test-value"));
         for key in ["", "a=b", "a\0b"] {
-            assert!(
-                Argv::parse(vec!["true".into()])
-                    .unwrap()
-                    .with_env([(key.into(), "value".into())].into())
-                    .is_err()
-            );
+            assert!(command(key, "value").is_err());
         }
-        assert!(
-            Argv::parse(vec!["true".into()])
-                .unwrap()
-                .with_env([("KEY".into(), "a\0b".into())].into())
-                .is_err()
-        );
+        assert!(command("KEY", "a\0b").is_err());
     }
 }

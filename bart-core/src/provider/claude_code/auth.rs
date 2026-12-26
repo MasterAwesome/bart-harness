@@ -28,10 +28,9 @@ impl Drop for Probe {
     }
 }
 
-pub(super) async fn authenticated() -> Result<(), Error> {
-    let mut command = tokio::process::Command::from(
-        crate::supervise::detached(executable()).map_err(|error| failure(error.to_string()))?,
-    );
+pub(super) async fn authenticated(helper: &std::path::Path) -> Result<(), Error> {
+    let mut command =
+        tokio::process::Command::from(crate::supervise::detached_via(helper, executable()));
     let mut child = Probe(
         command
             .args([

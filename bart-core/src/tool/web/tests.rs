@@ -59,7 +59,7 @@ async fn search_on(
     .unwrap();
     let route = Route {
         client: Client::new(),
-        store: Store::new(dir.path().join("auth.json")),
+        services: Services::new(dir.path().join("auth.json")),
         provider,
         model: "m".into(),
         effort: None,
@@ -256,7 +256,7 @@ async fn batch_runs_concurrently_and_keeps_failures_with_their_queries() {
     .unwrap();
     let route = Route {
         client: Client::new(),
-        store: Store::new(dir.path().join("auth.json")),
+        services: Services::new(dir.path().join("auth.json")),
         provider,
         model: "m".into(),
         effort: None,
@@ -312,7 +312,7 @@ async fn web_search_reports_missing_credentials_without_contacting_the_provider(
     .unwrap();
     let route = Route {
         client: Client::new(),
-        store: Store::new(dir.path().join("auth.json")),
+        services: Services::new(dir.path().join("auth.json")),
         provider,
         model: "m".into(),
         effort: None,

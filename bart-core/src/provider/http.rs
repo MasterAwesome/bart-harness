@@ -8,13 +8,14 @@ use super::{
     Observer, Request, Resolved, Trace, chat, chatgpt, deliver, gemini, messages, negotiate,
     observe, observe_limits, prepare, responses,
 };
-use crate::{auth, history::Assistant};
+use crate::{auth, history::Assistant, http_client::Cookies};
 
 pub(super) fn authorize(
     builder: RequestBuilder,
     url: &reqwest::Url,
     endpoint: HttpEndpoint<'_>,
     credential: Option<&Resolved>,
+    cookies: &Cookies,
 ) -> Result<RequestBuilder, Error> {
     let builder = match endpoint.protocol() {
         HttpProtocol::Messages => messages::headers(builder),
@@ -50,9 +51,7 @@ pub(super) fn authorize(
             if let Some(residency) = &tokens.residency {
                 builder = builder.header("x-openai-internal-codex-residency", residency);
             }
-            if let Some(cookies) =
-                crate::http_client::chatgpt_cookie_header(&tokens.account_id, url)
-            {
+            if let Some(cookies) = cookies.header(&tokens.account_id, url) {
                 builder = builder.header(header::COOKIE, cookies);
             }
             builder
@@ -66,9 +65,10 @@ pub(super) fn store_cookies(
     url: &reqwest::Url,
     credential: Option<&Resolved>,
     headers: &header::HeaderMap,
+    cookies: &Cookies,
 ) {
     if let Some(Resolved::Chatgpt(tokens)) = credential {
-        crate::http_client::store_chatgpt_cookies(&tokens.account_id, url, headers);
+        cookies.store(&tokens.account_id, url, headers);
     }
 }
 
@@ -139,13 +139,59 @@ fn serialize_body(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Context<'a> {
+    pub(super) client: &'a Client,
+    pub(super) resources: &'a super::Resources,
+    pub(super) credential: Option<&'a Resolved>,
+}
+
+async fn post(
+    builder: RequestBuilder,
+    body: Vec<u8>,
+    mut trace: Option<&mut Trace>,
+) -> Result<reqwest::Response, Error> {
+    if let Some(trace) = &mut trace {
+        trace.body(body.len());
+    }
+    let sent = builder
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send();
+    let response = observe(time::timeout(IDLE_TIMEOUT, sent), trace.as_deref_mut())
+        .await
+        .map_err(|_| Error::Interrupted(format!("no response for {}s", IDLE_TIMEOUT.as_secs())))?
+        .map_err(Error::Transport)?;
+    if let Some(trace) = &mut trace {
+        trace.headers(response.status().as_u16());
+    }
+    Ok(response)
+}
+
+fn decoder(endpoint: HttpEndpoint<'_>, request: &Request<'_>) -> Decoder {
+    let events = match endpoint.protocol() {
+        HttpProtocol::Responses if endpoint.codex() => Events::Codex(chatgpt::Stream::new(request)),
+        HttpProtocol::Responses => Events::Responses(responses::Stream::new(request)),
+        HttpProtocol::Chat => Events::Chat(chat::Stream::new(endpoint.name(), request.model)),
+        HttpProtocol::Messages => {
+            Events::Messages(messages::Stream::new(endpoint.name(), request.model))
+        }
+        HttpProtocol::Gemini => Events::Gemini(gemini::Stream::new(endpoint.name(), request.model)),
+    };
+    Decoder::new(events)
+}
+
 pub(super) async fn send(
     endpoint: HttpEndpoint<'_>,
-    client: &Client,
-    credential: Option<&Resolved>,
+    Context {
+        client,
+        resources,
+        credential,
+    }: Context<'_>,
     request: &Request<'_>,
     turn: Option<&chatgpt::Turn>,
-    on_delta: &mut impl Observer,
+    on_delta: &mut dyn Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<Assistant, Error> {
     let protocol = endpoint.protocol();
@@ -164,7 +210,10 @@ pub(super) async fn send(
     let stream_url = endpoint.stream_url(request.model)?;
     let mut floor = negotiate::Profile::default();
     let response = loop {
-        let profile = negotiate::profile(protocol, &endpoint_key, request.model).merge(floor);
+        let profile = resources
+            .profiles
+            .profile(protocol, &endpoint_key, request.model)
+            .merge(floor);
         let effective = Request {
             verbosity: profile.verbosity(request.verbosity),
             image_detail: profile.image_detail(request.image_detail),
@@ -172,42 +221,37 @@ pub(super) async fn send(
         };
         let media_resolution = profile.media_resolution();
         let metadata = metadata.clone();
-        let (body, sent_options) = prepare::encode(&effective, move |snapshot| {
-            serialize_body(protocol, &snapshot.request(), metadata, media_resolution)
-        })
-        .await?;
+        let (body, sent_options) = resources
+            .workers
+            .encode(&effective, move |snapshot| {
+                serialize_body(protocol, &snapshot.request(), metadata, media_resolution)
+            })
+            .await?;
         let mut builder = authorize(
             client.post(stream_url.clone()),
             &stream_url,
             endpoint,
             credential,
+            &resources.cookies,
         )?;
         if codex {
             let turn_state = turn.and_then(|turn| turn.state.get().map(String::as_str));
-            for (name, value) in
-                chatgpt::codex_headers(request, turn_metadata.as_deref(), turn_state)
-            {
+            for (name, value) in chatgpt::codex_headers(
+                resources.version.get(),
+                request,
+                turn_metadata.as_deref(),
+                turn_state,
+            ) {
                 builder = builder.header(name, value);
             }
         }
-        if let Some(trace) = &mut trace {
-            trace.body(body.len());
-        }
-        let sent = builder
-            .header(header::ACCEPT, "text/event-stream")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send();
-        let response = observe(time::timeout(IDLE_TIMEOUT, sent), trace.as_deref_mut())
-            .await
-            .map_err(|_| {
-                Error::Interrupted(format!("no response for {}s", IDLE_TIMEOUT.as_secs()))
-            })?
-            .map_err(Error::Transport)?;
-        if let Some(trace) = &mut trace {
-            trace.headers(response.status().as_u16());
-        }
-        store_cookies(response.url(), credential, response.headers());
+        let response = post(builder, body, trace.as_deref_mut()).await?;
+        store_cookies(
+            response.url(),
+            credential,
+            response.headers(),
+            &resources.cookies,
+        );
         if codex {
             observe_limits(response.headers(), on_delta).await;
         }
@@ -242,18 +286,11 @@ pub(super) async fn send(
     {
         let _ = turn.state.set(value.to_owned());
     }
-    let events = match protocol {
-        HttpProtocol::Responses if codex => Events::Codex(chatgpt::Stream::new(request)),
-        HttpProtocol::Responses => Events::Responses(responses::Stream::new(request)),
-        HttpProtocol::Chat => Events::Chat(chat::Stream::new(endpoint.name(), request.model)),
-        HttpProtocol::Messages => {
-            Events::Messages(messages::Stream::new(endpoint.name(), request.model))
-        }
-        HttpProtocol::Gemini => Events::Gemini(gemini::Stream::new(endpoint.name(), request.model)),
-    };
     let header_cost = super::cost::from_headers(response.headers());
-    let mut assistant = read_stream(response, Decoder::new(events), on_delta, trace).await?;
-    negotiate::confirm(protocol, &endpoint_key, request.model, floor);
+    let mut assistant = read_stream(response, decoder(endpoint, request), on_delta, trace).await?;
+    resources
+        .profiles
+        .confirm(protocol, &endpoint_key, request.model, floor);
     if let Some(usage) = &mut assistant.usage {
         usage.cost = usage.cost.or(header_cost);
     }
@@ -263,7 +300,7 @@ pub(super) async fn send(
 async fn read_stream(
     mut response: reqwest::Response,
     mut decoder: Decoder,
-    on_delta: &mut impl Observer,
+    on_delta: &mut dyn Observer,
     mut trace: Option<&mut Trace>,
 ) -> Result<super::Reply, Error> {
     loop {
@@ -523,6 +560,11 @@ mod tests {
         })];
         let client = crate::http_client::new().unwrap();
 
+        let context = Context {
+            client: &client,
+            resources: &crate::provider::Resources::default(),
+            credential: None,
+        };
         let responses_provider = Provider::custom(
             "responses-neg",
             &Custom {
@@ -551,8 +593,7 @@ mod tests {
         let mut sink = |_: crate::provider::Delta<'_>| {};
         send(
             responses_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &responses_req,
             None,
             &mut sink,
@@ -562,8 +603,7 @@ mod tests {
         .unwrap();
         send(
             responses_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &responses_req,
             None,
             &mut sink,
@@ -599,8 +639,7 @@ mod tests {
         };
         send(
             gemini_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &gemini_req,
             None,
             &mut sink,
@@ -610,8 +649,7 @@ mod tests {
         .unwrap();
         send(
             gemini_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &gemini_req,
             None,
             &mut sink,
@@ -647,8 +685,7 @@ mod tests {
         };
         send(
             chat_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &chat_req,
             None,
             &mut sink,
@@ -658,8 +695,7 @@ mod tests {
         .unwrap();
         send(
             chat_provider.http().unwrap(),
-            &client,
-            None,
+            context,
             &chat_req,
             None,
             &mut sink,

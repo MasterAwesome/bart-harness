@@ -12,12 +12,9 @@ const NAME: &str = "Name this session from the user's first prompt. Do not conti
 
 impl Session {
     pub fn suggest_name(&self) -> Option<impl Future<Output = Option<String>> + use<>> {
+        let modes = self.context.modalities();
         if self.journal.name().is_some()
-            || self
-                .context
-                .modalities()
-                .get(provider::Capability::TextOutput)
-                == Some(false)
+            || modes.get(provider::Capability::TextOutput) == Some(false)
         {
             return None;
         }
@@ -37,11 +34,11 @@ impl Session {
                 .map(|_| "low"),
             summaries: false,
             verbosity: None,
-            ..routing.request(provider::History::Slice(&history), &[], "", None)
+            ..routing.request(modes, provider::History::Slice(&history), &[], "", None)
         };
         let reply = routing.transport.background(
             &routing.client,
-            &routing.store,
+            &routing.services,
             &request,
             self.context.diagnostics.clone(),
         );
@@ -80,7 +77,7 @@ pub(super) async fn respond(
     routing: &Routing,
     context: &crate::tool::Context,
     request: &Request<'_>,
-    on_event: &mut impl Reporter,
+    on_event: &mut dyn Reporter,
 ) -> Result<Assistant, Error> {
     let mut retries = 0;
     let mut attempts = context
@@ -88,13 +85,14 @@ pub(super) async fn respond(
         .as_ref()
         .map(|log| Attempts::new(log, 1));
     loop {
+        on_event.check()?;
         let mut streamed = false;
         let mut generating = false;
         let result = routing
             .transport
             .stream(
                 &routing.client,
-                &routing.store,
+                &routing.services,
                 request,
                 ResponseReporter {
                     context,
@@ -110,6 +108,7 @@ pub(super) async fn respond(
                 attempts.as_mut(),
             )
             .await;
+        on_event.check()?;
         let error = match result {
             Ok(assistant) => return Ok(assistant),
             Err(error) if generating => return Err(Error::Model(error)),
@@ -154,6 +153,7 @@ pub(super) async fn respond(
             attempts.retry(delay, reset);
         }
         on_event.flush().await;
+        on_event.check()?;
         if reset {
             let until = std::time::SystemTime::now() + delay;
             while let Ok(remaining) = until.duration_since(std::time::SystemTime::now()) {
@@ -169,24 +169,26 @@ pub(super) async fn respond(
     }
 }
 
-struct ResponseReporter<'a, R> {
+struct ResponseReporter<'a> {
     context: &'a crate::tool::Context,
     reasoning: bool,
-    reporter: &'a mut R,
+    reporter: &'a mut dyn Reporter,
     streamed: &'a mut bool,
     generating: &'a mut bool,
 }
 
-impl<R: Reporter> provider::Observer for ResponseReporter<'_, R> {
-    async fn store_media(
+impl provider::Observer for ResponseReporter<'_> {
+    fn store_media(
         &mut self,
         reply: provider::Reply,
         route: [u8; 32],
-    ) -> Result<Assistant, provider::Error> {
-        self.context
-            .save_reply(reply, route)
-            .await
-            .map_err(provider::Error::media_file)
+    ) -> futures_util::future::BoxFuture<'_, Result<Assistant, provider::Error>> {
+        Box::pin(async move {
+            self.context
+                .save_reply(reply, route)
+                .await
+                .map_err(provider::Error::media_file)
+        })
     }
 
     fn delta(&mut self, delta: Delta<'_>) {
@@ -202,8 +204,8 @@ impl<R: Reporter> provider::Observer for ResponseReporter<'_, R> {
         self.reporter.event(Event::ProviderObservation(observation));
     }
 
-    async fn flush(&mut self) {
-        self.reporter.flush().await;
+    fn flush(&mut self) -> futures_util::future::BoxFuture<'_, ()> {
+        self.reporter.flush()
     }
 }
 

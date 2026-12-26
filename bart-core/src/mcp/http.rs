@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use reqwest::Client;
 
-use crate::{auth::Store, tool::test_support::TempDir};
+use crate::{runtime::Services, tool::test_support::TempDir};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
@@ -71,7 +71,7 @@ async fn modern_and_legacy_servers_list_and_call_tools() {
             },
             &crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
             &Client::new(),
-            &Store::new(dir.path().join("auth.json")),
+            &Services::new(dir.path().join("auth.json")),
             std::sync::Arc::default(),
             &mut io,
         )
@@ -123,7 +123,7 @@ async fn replace_after_completed_http_failure() {
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let error = registry.find(Some("fx"), None).await.unwrap_err();
@@ -163,7 +163,7 @@ async fn held_handshake(close: bool) {
             &config,
             crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
             &Client::new(),
-            &Store::new(dir.path().join("auth.json")),
+            &Services::new(dir.path().join("auth.json")),
         );
         let socket = held_discover(&listener).await;
         let (healthy, server_task) = server("modern").await;
@@ -254,7 +254,7 @@ async fn toggle_reports_saved_choice_and_notifies_observers_while_shutdown_is_pe
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     tokio::time::timeout(std::time::Duration::from_secs(12), async {
         let socket = held_discover(&listener).await;
@@ -282,8 +282,8 @@ async fn toggle_reports_saved_choice_and_notifies_observers_while_shutdown_is_pe
                 );
                 assert!(matches!(registry.states()[0].1, super::State::Failed(_)));
             }
-            Ok((false, Some(warning))) => {
-                assert!(warning.contains("durability"));
+            Ok(Some(warning)) => {
+                assert!(warning.contains("fx disabled") && warning.contains("durability"));
                 assert!(matches!(socket.get_ref().try_read(&mut [0]), Ok(0)));
                 assert!(matches!(registry.states()[0].1, super::State::Disabled(_)));
             }

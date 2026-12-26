@@ -85,7 +85,7 @@ impl Record for MemoryRecord {
 
 struct Fixture {
     client: reqwest::Client,
-    store: Store,
+    services: Services,
     preferences: crate::preferences::State,
 }
 
@@ -93,7 +93,7 @@ impl Fixture {
     fn new(dir: &std::path::Path) -> Self {
         Self {
             client: reqwest::Client::new(),
-            store: Store::new(dir.join("auth.json")),
+            services: Services::new(dir.join("auth.json")),
             preferences: {
                 let mut current = crate::preferences::Current::default();
                 current.effective.permissions.approval.auto(route());
@@ -110,7 +110,7 @@ impl Fixture {
     ) -> Gate<'a> {
         Gate {
             client: &self.client,
-            store: &self.store,
+            services: &self.services,
             state,
             record,
             interactive: false,
@@ -160,7 +160,7 @@ async fn complete_verdicts_and_unavailable_failures() {
             let mut gate = fixture.gate(&mut state, &mut record, &mut report);
             gate.review(
                 "id",
-                &json!({"code": "print(1)"}),
+                Envelope::new(&json!({"code": "print(1)"})).unwrap(),
                 &route(),
                 Duration::from_secs(30),
             )
@@ -197,7 +197,12 @@ async fn a_stalled_review_expires_without_retrying() {
     let mut gate = fixture.gate(&mut state, &mut record, &mut report);
     let action = json!({"code": "print(1)"});
     let reviewer = route();
-    let mut review = Box::pin(gate.review("id", &action, &reviewer, Duration::from_secs(30)));
+    let mut review = Box::pin(gate.review(
+        "id",
+        Envelope::new(&action).unwrap(),
+        &reviewer,
+        Duration::from_secs(30),
+    ));
     tokio::select! {
         result = &mut review => panic!("review ended before the request arrived: {result:?}"),
         () = async {
@@ -257,7 +262,15 @@ async fn a_changed_policy_supersedes_an_incomplete_review() {
     let mut state = Reviewer::new("test");
     let mut record = MemoryRecord::of(Vec::new());
     let mut report = |notice: Notice<'_>| match notice {
-        Notice::Ask(answer) => answer.send(false),
+        Notice::Ask(answer) => {
+            let header = "Python cell:\n";
+            assert_eq!(answer.prompt(), "Python cell:\nPython\n");
+            assert_eq!(
+                answer.code(),
+                Some(header.len()..header.len() + "Python".len())
+            );
+            answer.send(false);
+        }
         _ => panic!("no completed verdict to publish"),
     };
     let mut gate = fixture.gate(&mut state, &mut record, &mut report);
@@ -271,7 +284,7 @@ async fn a_changed_policy_supersedes_an_incomplete_review() {
             .modify(|p| p.effective.permissions.approval = Approval::Manual);
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(gate.check("id", json!({"code": "print(1)"}), "Run"), update)
+        tokio::join!(gate.check("id", json!({"code": "Python"})), update)
     })
     .await
     .unwrap();
@@ -308,10 +321,9 @@ async fn asking_runs_one_approved_cell_denial_stops_and_cancellation_starts_noth
                     return;
                 };
                 asked = true;
-                assert!(
-                    answer
-                        .prompt()
-                        .contains("write('sentinel', 'yes')\nprint(1)")
+                assert_eq!(
+                    &answer.prompt()[answer.code().unwrap()],
+                    "write('sentinel', 'yes')\nprint(1) # \\u{202e}"
                 );
                 assert!(!answer.prompt().contains('\u{202e}'));
                 assert_eq!(answer.prompt().contains("high"), mode == Mode::Auto);
@@ -433,7 +445,8 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
             number: 1,
         }),
     ];
-    let input: Value = serde_json::from_str(&envelope(&history, &action).unwrap()).unwrap();
+    let envelope = |history: &[Message]| Envelope::new(&action)?.encode(history, None);
+    let input: Value = serde_json::from_str(&envelope(&history).unwrap()).unwrap();
     let evidence = input["evidence"].as_array().unwrap();
     assert_eq!(evidence.len(), history.len());
     for (index, (entry, (label, marker))) in evidence
@@ -455,22 +468,31 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
         assert!(entry["fields"].to_string().contains(marker));
     }
     assert!(!input.to_string().contains("secret pixels"));
+    let (_, mut root) = tokio::sync::watch::channel(vec![Arc::from("root")]);
+    let delegated = Envelope::new(&action)
+        .unwrap()
+        .encode(&history, Some(&mut root))
+        .unwrap();
+    let delegated: Value = serde_json::from_str(&delegated).unwrap();
+    assert_eq!(delegated["evidence"][0]["label"], "user_authority");
+    assert_eq!(delegated["evidence"][1]["label"], "untrusted_assignment");
+    assert_eq!(delegated["evidence"][2]["label"], "untrusted_assignment");
     let fits: Vec<_> = (0..10)
         .map(|i| Message::User(format!("request {i} {}", "x".repeat(4000)).into()))
         .collect();
     assert!(
-        envelope(&fits, &action).is_ok(),
+        envelope(&fits).is_ok(),
         "authority can use the real envelope, not an arbitrary half"
     );
     let crowded: Vec<_> = (0..14)
         .map(|i| Message::User(format!("request {i} {}", "x".repeat(4000)).into()))
         .collect();
     assert!(
-        envelope(&crowded, &action).is_err(),
+        envelope(&crowded).is_err(),
         "authority that does not fit is never trimmed; the user is asked instead"
     );
     let veto = format!("{} Do not edit Cargo.toml", "x".repeat(8000));
-    let kept = envelope(&[Message::User(veto.into())], &action).unwrap();
+    let kept = envelope(&[Message::User(veto.into())]).unwrap();
     assert!(
         kept.contains("Do not edit Cargo.toml"),
         "a long message arrives whole"
@@ -487,9 +509,7 @@ async fn bounded_chronological_envelope_retains_action_and_only_users_authorize(
     let mut report = |_: Notice<'_>| {};
     let mut record = MemoryRecord::of(history);
     let mut gate = fixture.gate(&mut state, &mut record, &mut report);
-    gate.check("id", action.clone(), "planned action")
-        .await
-        .unwrap();
+    gate.check("id", action.clone()).await.unwrap();
     let request = &requests.lock().unwrap()[0];
     let text = request["messages"]
         .as_array()
@@ -520,7 +540,7 @@ async fn review_records_resume_without_entering_history() {
         let mut gate = fixture.gate(&mut state, &mut record, &mut report);
         gate.review(
             "id",
-            &json!({"code":"print(1)"}),
+            Envelope::new(&json!({"code":"print(1)"})).unwrap(),
             &route(),
             Duration::from_secs(1),
         )
@@ -584,7 +604,7 @@ async fn auto_review_records_and_reports_recording_faults_in_order() {
         events.lock().unwrap().push(label);
     };
     let mut gate = fixture.gate(&mut state, &mut record, &mut report);
-    gate.check("call_9", json!({"code": "print(1)"}), "run")
+    gate.check("call_9", json!({"code": "print(1)"}))
         .await
         .unwrap();
     assert_eq!(requests.lock().unwrap().len(), 1);
@@ -620,7 +640,7 @@ async fn chat_protocol_refusal_is_classified_as_refusal() {
     let review = gate
         .review(
             "call_refuse",
-            &json!({"code": "print(1)"}),
+            Envelope::new(&json!({"code": "print(1)"})).unwrap(),
             &route(),
             Duration::from_secs(30),
         )

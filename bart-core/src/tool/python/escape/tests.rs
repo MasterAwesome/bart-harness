@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     approval::{Approval, Gate, Mode, Notice, Reviewer},
-    auth::Store,
     history::Message,
     provider::mock::{Reply, serve_catalog},
+    runtime::Services,
     tool::{
         Confinement, Escape, Network,
         test_support::{TempDir, context},
@@ -49,7 +49,7 @@ async fn ask(
         1000,
     ));
     let client = reqwest::Client::new();
-    let store = Store::new(project.path().join("auth.json"));
+    let services = Services::new(project.path().join("auth.json"));
     let mut reviewer = Reviewer::new("test");
     let mut journal =
         crate::agent::Journal::of(vec![Message::User("commit the fix".to_owned().into())]);
@@ -58,7 +58,7 @@ async fn ask(
         .modify(|p| p.effective.permissions.approval = approval(mode));
     let mut gate = Gate {
         client: &client,
-        store: &store,
+        services: &services,
         state: &mut reviewer,
         record: &mut journal,
         interactive,

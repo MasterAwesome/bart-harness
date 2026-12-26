@@ -75,24 +75,10 @@ pub struct Modalities {
     supported: u16,
     image_blocks: bool,
     pub(super) routes: Routes,
-    pub(crate) turn_output: Option<Generation>,
+    pub turn_output: Option<Generation>,
 }
 
 impl Modalities {
-    #[must_use]
-    pub fn with_defaults(mut self) -> Self {
-        for key in [
-            Capability::Image,
-            Capability::FunctionCalling,
-            Capability::TextOutput,
-        ] {
-            if self.get(key).is_none() {
-                self.set(key, true);
-            }
-        }
-        self
-    }
-
     #[must_use]
     pub fn functions(self) -> bool {
         self.get(Capability::FunctionCalling) != Some(false)
@@ -254,7 +240,7 @@ impl Modalities {
 }
 
 impl Provider {
-    pub fn media_scope(&self) -> String {
+    pub(crate) fn media_scope(&self) -> String {
         format!(
             "{:?} {}",
             self.protocol(),
@@ -272,7 +258,7 @@ impl Provider {
         .into()
     }
 
-    pub fn detected(&self, model: Option<&Model>) -> Modalities {
+    pub(crate) fn detected(&self, model: Option<&Model>) -> Modalities {
         use Capability::*;
         let mut modes = model.map_or_else(Modalities::default, |model| model.media);
         let protocol = self.protocol();

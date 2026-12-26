@@ -6,8 +6,12 @@ use std::{
 
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{Custom, Provider};
-use crate::persist;
+use super::{Auth, Custom, Provider};
+use crate::{
+    auth::{self, Binding, Credential, CredentialSource},
+    persist,
+    runtime::Services,
+};
 
 const MAX_PROVIDERS_BYTES: u64 = 64 * 1024;
 
@@ -62,7 +66,71 @@ fn load_custom(config_dir: &Path) -> io::Result<BTreeMap<String, Box<RawValue>>>
     }
 }
 
-pub struct CustomUpdate {
+pub async fn save_chatgpt(
+    services: &Services,
+    tokens: auth::chatgpt::Tokens,
+) -> Result<(), String> {
+    commit_identity(services, "chatgpt", Some(Credential::Chatgpt(tokens)), None)
+        .await
+        .map(drop)
+}
+
+pub async fn configure(
+    services: &Services,
+    name: &str,
+    custom: Option<Custom>,
+    source: Option<CredentialSource>,
+    read_key: impl FnOnce() -> Result<String, String>,
+) -> Result<&'static str, String> {
+    let config = services.config_dir();
+    let provider = match &custom {
+        Some(custom) => Provider::custom(name, custom)?,
+        None => Provider::named(name, config)?,
+    };
+    let (credential, saved) =
+        match (provider.auth(), source) {
+            (Auth::ApiKey(endpoint), Some(source)) => {
+                let saved = match source {
+                    CredentialSource::Command { .. } => "key command",
+                    CredentialSource::Headers { .. } => "credentials",
+                };
+                let binding = Binding {
+                    endpoint: endpoint.to_string(),
+                    source,
+                };
+                binding.verify(services).await?;
+                (Some(Credential::Bound(binding)), saved)
+            }
+            (Auth::ApiKey(_), None) => {
+                let key = auth::api_key(&read_key()?).map_err(|error| error.to_string())?;
+                (Some(Credential::ApiKey { key }), "credentials")
+            }
+            (_, Some(CredentialSource::Command { .. })) => {
+                return Err("--key-command is for providers that take an API key".into());
+            }
+            (_, Some(CredentialSource::Headers { .. })) => {
+                return Err("custom headers are for API key providers".into());
+            }
+            (Auth::External, None) => return Err(
+                "Configure authentication in Claude Code; Bart does not manage Claude credentials."
+                    .into(),
+            ),
+            (Auth::Chatgpt, None) => return Err(provider.login_hint()),
+            (Auth::None, None) => (None, "keyless provider"),
+        };
+    let update = match custom {
+        Some(custom) => Some(
+            CustomUpdate::prepare(config, name, Some(custom))
+                .await
+                .map_err(|error| format!("cannot prepare the provider: {error}"))?,
+        ),
+        None => None,
+    };
+    commit_identity(services, name, credential, update.as_ref()).await?;
+    Ok(saved)
+}
+
+pub(crate) struct CustomUpdate {
     path: PathBuf,
     _lock: persist::Lock,
     after: Vec<u8>,
@@ -70,7 +138,7 @@ pub struct CustomUpdate {
 }
 
 impl CustomUpdate {
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         config_dir: &Path,
         name: &str,
         custom: Option<Custom>,
@@ -85,7 +153,6 @@ impl CustomUpdate {
             .unwrap_or_default();
         let changed = match custom {
             Some(custom) => {
-                Provider::custom(name, &custom).map_err(io::Error::other)?;
                 let value = to_raw_value(&custom).map_err(io::Error::other)?;
                 providers.insert(name.into(), value);
                 true
@@ -106,7 +173,7 @@ impl CustomUpdate {
         })
     }
 
-    pub fn save(&self) -> Result<bool, String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         if self.changed {
             persist::replace(&self.path, &self.after).map_err(|error| {
                 let state = match &error {
@@ -116,64 +183,59 @@ impl CustomUpdate {
                 format!("cannot write provider configuration: {error}; {state}")
             })?;
         }
-        Ok(self.changed)
+        Ok(())
     }
 }
 
-pub async fn commit_identity(
-    store: &crate::auth::Store,
+pub(super) async fn commit_identity(
+    services: &Services,
     name: &str,
-    credential: Option<crate::auth::Credential>,
+    credential: Option<Credential>,
     update: Option<&CustomUpdate>,
-) -> Result<(bool, bool), String> {
-    let locked = store.lock().await.map_err(|error| error.to_string())?;
+) -> Result<bool, String> {
+    let locked = services
+        .store()
+        .lock()
+        .await
+        .map_err(|error| error.to_string())?;
     let mut after = locked.load().map_err(|error| error.to_string())?;
-    let had_credential = after.providers.contains_key(name);
-    let mut removed_chatgpt = None;
-    let state = if let Some(credential) = credential {
-        if let Some(crate::auth::Credential::Chatgpt(old)) =
-            after.providers.insert(name.into(), credential)
-        {
-            removed_chatgpt = Some(old.account_id);
-        }
-        "credentials were saved"
-    } else {
-        if let Some(crate::auth::Credential::Chatgpt(old)) = after.providers.remove(name) {
-            removed_chatgpt = Some(old.account_id);
-        }
-        if had_credential {
-            "credentials were removed"
-        } else {
-            "no credentials were stored"
-        }
+    let saving = credential.is_some();
+    let previous = match credential {
+        Some(value) => after.providers.insert(name.to_owned(), value),
+        None => after.providers.remove(name),
     };
     locked
         .save(&after)
         .map_err(|error| format!("{error}; provider configuration was not changed"))?;
-    if let Some(account_id) = removed_chatgpt {
-        crate::http_client::remove_chatgpt_cookies(&account_id);
+    if let Some(Credential::Chatgpt(old)) = &previous {
+        services.providers.cookies.remove(&old.account_id);
     }
-    let had_provider = update
-        .map(CustomUpdate::save)
-        .transpose()
-        .map_err(|error| format!("{error}; {state} for {name}"))?
-        .unwrap_or(false);
-    Ok((had_credential, had_provider))
+    if let Some(update) = update {
+        update.save().map_err(|error| {
+            let state = match (saving, previous.is_some()) {
+                (true, _) => "credentials were saved",
+                (false, true) => "credentials were removed",
+                (false, false) => "no credentials were stored",
+            };
+            format!("{error}; {state} for {name}")
+        })?;
+    }
+    Ok(previous.is_some())
 }
 
-pub async fn logout(config: &Path, store: &crate::auth::Store, name: &str) -> Result<(), String> {
+pub async fn logout(services: &Services, name: &str) -> Result<&'static str, String> {
+    let config = services.config_dir();
     let update = CustomUpdate::prepare(config, name, None)
         .await
         .map_err(|error| {
             format!("cannot prepare provider removal: {error}; credentials were not changed")
         })?;
-    let (had_credential, had_provider) = commit_identity(store, name, None, Some(&update)).await?;
-    let done = match (had_credential, had_provider) {
+    let had_credential = commit_identity(services, name, None, Some(&update)).await?;
+    let done = match (had_credential, update.changed) {
         (false, false) => return Err(format!("nothing is stored for {name}")),
         (true, true) => "provider and its key",
         (true, false) => "credentials",
         (false, true) => "provider",
     };
-    crate::terminal_text::stderr_line(format_args!("Removed the {done} for {name}."));
-    Ok(())
+    Ok(done)
 }

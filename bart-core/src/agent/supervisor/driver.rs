@@ -5,10 +5,10 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use super::{AgentSupervisor, Completion, Phase, Worker};
+use super::{AgentSupervisor, Completion, Notice, Phase, Worker};
 use crate::{
-    agent::{Event, Input, Opener, Session, SessionPlan, Settings},
-    history::{AgentOutcome, Content, Message, Usage},
+    agent::{Event, Input, Opener, Reporter, Session, SessionPlan, Settings},
+    history::{AgentOutcome, Content, Usage},
     preferences::State,
 };
 
@@ -115,10 +115,10 @@ impl Runtime {
         while let Some(task) = next {
             let mut usage = None;
             let mut result = match self.ensure_session(&mut session, &task.cancel).await {
-                Ok(()) => tokio::select! {
+                Ok(child) => tokio::select! {
                     biased;
                     () = task.cancel.cancelled() => Err("cancelled".to_owned()),
-                    result = self.turn(&mut session, task.id, task.prompt, task.route, &mut usage) => result,
+                    result = self.turn(child, task.id, task.prompt, task.route, &mut usage) => result,
                 },
                 Err(error) => Err(error),
             };
@@ -160,36 +160,13 @@ impl Runtime {
                 state,
                 parked,
             };
-            if task.route.board() {
-                next = self
-                    .finish_board(&owner, done, text, task.cancel, usage)
-                    .await;
+            next = if task.route.board() {
+                self.finish_board(&owner, done, text, task.cancel, usage)
+                    .await
             } else {
-                let mut roster = owner.roster();
-                owner.jobs.agent_event(
-                    (&self.name, &self.generation),
-                    id,
-                    state,
-                    usage,
-                    &text,
-                    self.ephemeral,
-                );
-                let cancelled = task.cancel.is_cancelled();
-                if cancelled && let Ok(worker) = roster.worker(&self.name, &self.generation) {
-                    for task in &worker.queued {
-                        owner.jobs.agent_event(
-                            (&self.name, &self.generation),
-                            task.id,
-                            AgentOutcome::Stopped,
-                            None,
-                            "cancelled before starting",
-                            self.ephemeral,
-                        );
-                    }
-                }
-                next = roster.advance(&self.name, &self.generation, done, cancelled);
-                owner.changed.notify_one();
-            }
+                self.finish_parent(&owner, done, text, task.cancel, usage)
+            };
+            owner.changed.notify_one();
             drop(owner);
             if next.is_none() && session.is_some() {
                 next = inbox.recv().await;
@@ -202,6 +179,40 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    fn finish_parent(
+        &self,
+        owner: &AgentSupervisor,
+        done: Completion,
+        text: String,
+        cancel: CancellationToken,
+        usage: Option<Usage>,
+    ) -> Option<Assignment> {
+        let post = |id, state, usage, text: &str| {
+            owner.jobs.post(Notice::reply(
+                (&self.name, &self.generation),
+                id,
+                state,
+                usage,
+                text,
+                self.ephemeral,
+            ));
+        };
+        let mut roster = owner.roster();
+        post(done.id, done.state, usage, &text);
+        let cancelled = cancel.is_cancelled();
+        if cancelled && let Ok(worker) = roster.worker(&self.name, &self.generation) {
+            for task in &worker.queued {
+                post(
+                    task.id,
+                    AgentOutcome::Stopped,
+                    None,
+                    "cancelled before starting",
+                );
+            }
+        }
+        roster.advance(&self.name, &self.generation, done, cancelled)
     }
 
     async fn finish_board(
@@ -250,7 +261,7 @@ impl Runtime {
                 Ok(next)
             })
             .await;
-        let next = result.unwrap_or_else(|error| {
+        result.unwrap_or_else(|error| {
             let mut roster = owner.roster();
             roster.directory.unrecorded.push(id);
             if let Ok(worker) = roster.worker(&self.name, &self.generation) {
@@ -273,9 +284,7 @@ impl Runtime {
                 },
                 true,
             )
-        });
-        owner.changed.notify_one();
-        next
+        })
     }
 
     fn can_park(&self, child: &Session) -> bool {
@@ -324,13 +333,13 @@ impl Runtime {
         owner.changed.notify_one();
     }
 
-    async fn ensure_session(
+    async fn ensure_session<'a>(
         &self,
-        session: &mut Option<Session>,
+        session: &'a mut Option<Session>,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        if session.is_some() {
-            return Ok(());
+    ) -> Result<&'a mut Session, String> {
+        if let Some(child) = session {
+            return Ok(child);
         }
         let mut child = SessionPlan::worker(
             self.opener.clone(),
@@ -360,24 +369,20 @@ impl Runtime {
             let _ = child.finish_runtime().await;
             return Err(error);
         }
-        *session = Some(child);
-        Ok(())
+        Ok(session.insert(child))
     }
 
     async fn turn(
         &self,
-        session: &mut Option<Session>,
+        child: &mut Session,
         id: u64,
         prompt: Arc<String>,
         route: Route,
         usage: &mut Option<Usage>,
     ) -> Result<String, String> {
         let introduction = if route.board() {
-            if let Some(child) = session.as_mut()
-                && child.context.jobs.any()
-            {
-                child.context.jobs.wait_all().await;
-                child.report_jobs(&mut |_: Event<'_>| {}).await;
+            if child.context.jobs.any() {
+                child.report_board_jobs(&mut |_: Event<'_>| {}).await;
             }
             let owner = self.owner.upgrade().ok_or("session is closing")?;
             owner.task_started(id, &self.name).await?
@@ -388,7 +393,6 @@ impl Runtime {
             Some(team) => format!("{team}\n{prompt}"),
             None => Arc::unwrap_or_clone(prompt),
         };
-        let child = session.as_mut().ok_or("subagent unavailable")?;
         let mut collect = |event: Event<'_>| {
             if let Event::Responded(Some(next)) = event {
                 if let Some(total) = usage {
@@ -399,13 +403,10 @@ impl Runtime {
             }
             self.report(id, event, introduction.as_ref());
         };
-        child
+        let reply = child
             .turn(Input::from(input), &mut collect)
             .await
             .map_err(|e| e.to_string())?;
-        let Some(Message::Assistant(reply)) = child.journal().history().last() else {
-            return Err("missing subagent reply".into());
-        };
         let result = reply
             .parts
             .iter()
@@ -415,9 +416,15 @@ impl Runtime {
             })
             .collect();
         if route.board() {
-            child.context.jobs.wait_all().await;
-            child.report_jobs(&mut collect).await;
+            child.report_board_jobs(&mut collect).await;
         }
         Ok(result)
+    }
+}
+
+impl Session {
+    async fn report_board_jobs(&mut self, reporter: &mut dyn Reporter) {
+        self.context.jobs.wait_all().await;
+        self.report_jobs(reporter).await;
     }
 }

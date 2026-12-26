@@ -5,9 +5,9 @@ use super::{
     refresh_credential,
 };
 use crate::{
-    auth::Store,
     diagnostics::Attempts,
     history::{Assistant, ToolCall, ToolResult},
+    runtime::Services,
 };
 
 #[derive(Default)]
@@ -37,16 +37,16 @@ impl Transport {
     pub(crate) async fn stream(
         &self,
         client: &Client,
-        store: &Store,
+        services: &Services,
         request: &Request<'_>,
-        on_delta: impl Observer,
+        mut on_delta: impl Observer,
         attempts: Option<&mut Attempts<'_>>,
     ) -> Result<Assistant, Error> {
         self.send(
             client,
-            store,
+            services,
             request,
-            on_delta,
+            &mut on_delta,
             attempts,
             Scope::Conversation,
         )
@@ -56,14 +56,21 @@ impl Transport {
     pub(crate) async fn isolated(
         &self,
         client: &Client,
-        store: &Store,
+        services: &Services,
         request: &Request<'_>,
-        on_delta: impl Observer,
+        mut on_delta: impl Observer,
         attempts: Option<&mut Attempts<'_>>,
     ) -> Result<Assistant, Error> {
         let transport = self.detached();
         let result = transport
-            .send(client, store, request, on_delta, attempts, Scope::Isolated)
+            .send(
+                client,
+                services,
+                request,
+                &mut on_delta,
+                attempts,
+                Scope::Isolated,
+            )
             .await;
         transport.close().await;
         result
@@ -79,22 +86,22 @@ impl Transport {
     pub(crate) fn background(
         &self,
         client: &Client,
-        store: &Store,
+        services: &Services,
         request: &Request<'_>,
         log: Option<std::sync::Arc<crate::diagnostics::Log>>,
     ) -> impl Future<Output = Result<Assistant, Error>> + use<> {
         let transport = self.detached();
         let client = client.clone();
-        let store = store.clone();
+        let services = services.clone();
         let snapshot = super::prepare::Snapshot::new(request);
         async move {
             let mut attempts = log.as_ref().map(|log| Attempts::new(log, 1));
             let result = transport
                 .send(
                     &client,
-                    &store,
+                    &services,
                     &snapshot.request(),
-                    |_: super::Delta<'_>| {},
+                    &mut |_: super::Delta<'_>| {},
                     attempts.as_mut(),
                     Scope::Isolated,
                 )
@@ -107,9 +114,9 @@ impl Transport {
     async fn send(
         &self,
         client: &Client,
-        store: &Store,
+        services: &Services,
         request: &Request<'_>,
-        mut on_delta: impl Observer,
+        on_delta: &mut dyn Observer,
         mut attempts: Option<&mut Attempts<'_>>,
         scope: Scope,
     ) -> Result<Assistant, Error> {
@@ -118,17 +125,22 @@ impl Transport {
             history: super::History::Shared(&projected),
             ..*request
         };
-        let mut resolved = credential(client, store, request.provider).await?;
+        let mut resolved = credential(client, services, request.provider).await?;
         let mut replay = true;
         loop {
             let credential = resolved.as_ref();
+            let context = http::Context {
+                client,
+                resources: &services.providers,
+                credential,
+            };
             let mut trace = attempts
                 .as_deref_mut()
                 .map(|attempts| attempts.start(request));
             let result = match request.provider.http() {
                 None => {
                     self.claude
-                        .send(request, &mut on_delta, trace.as_mut())
+                        .send(services, request, on_delta, trace.as_mut())
                         .await
                 }
                 Some(endpoint)
@@ -136,14 +148,7 @@ impl Transport {
                 {
                     self.claude.close().await;
                     self.chatgpt
-                        .send(
-                            endpoint,
-                            client,
-                            credential,
-                            request,
-                            &mut on_delta,
-                            trace.as_mut(),
-                        )
+                        .send(endpoint, context, request, on_delta, trace.as_mut())
                         .await
                 }
                 Some(endpoint) => {
@@ -158,23 +163,25 @@ impl Transport {
                     };
                     http::send(
                         endpoint,
-                        client,
-                        credential,
+                        context,
                         request,
                         turn.as_ref(),
-                        &mut on_delta,
+                        on_delta,
                         trace.as_mut(),
                     )
                     .await
                 }
             };
             let result = finish(request, result, trace, credential);
+            if let Some(attempts) = attempts.as_deref() {
+                attempts.drain().await;
+            }
             if let Some(issued) = result
                 .as_ref()
                 .err()
                 .and_then(|error| error.reject_credential(credential))
                 && std::mem::take(&mut replay)
-                && let Some(fresh) = refresh_credential(store, request.provider, issued).await?
+                && let Some(fresh) = refresh_credential(services, request.provider, issued).await?
             {
                 resolved = Some(fresh);
                 continue;
@@ -186,7 +193,7 @@ impl Transport {
     pub(crate) async fn prewarm(
         &self,
         client: &Client,
-        store: &Store,
+        services: &Services,
         request: &Request<'_>,
     ) -> Result<(), Error> {
         let projected = super::media::project(request);
@@ -197,13 +204,21 @@ impl Transport {
         match request.provider.http() {
             None => self
                 .claude
-                .prewarm(request)
+                .prewarm(services, request)
                 .await
                 .map_err(|error| error.sanitized(None)),
             Some(endpoint) if self.persistent(endpoint, request) => {
-                let credential = credential(client, store, request.provider).await?;
+                let credential = credential(client, services, request.provider).await?;
                 self.chatgpt
-                    .prewarm(endpoint, credential.as_ref(), request)
+                    .prewarm(
+                        endpoint,
+                        http::Context {
+                            client,
+                            resources: &services.providers,
+                            credential: credential.as_ref(),
+                        },
+                        request,
+                    )
                     .await
                     .map_err(|error| error.sanitized(credential.as_ref()))
             }
@@ -248,12 +263,12 @@ mod tests;
 
 pub(crate) async fn stream(
     client: &Client,
-    store: &Store,
+    services: &Services,
     request: &Request<'_>,
     on_delta: impl Observer,
     attempts: Option<&mut Attempts<'_>>,
 ) -> Result<Assistant, Error> {
     Transport::default()
-        .isolated(client, store, request, on_delta, attempts)
+        .isolated(client, services, request, on_delta, attempts)
         .await
 }

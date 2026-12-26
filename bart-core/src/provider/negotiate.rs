@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex},
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -73,16 +70,21 @@ impl Profile {
 
 type EndpointKey = (HttpProtocol, String);
 
-static PROFILES: LazyLock<Mutex<HashMap<EndpointKey, HashMap<String, Profile>>>> =
-    LazyLock::new(Mutex::default);
+#[derive(Default)]
+pub(super) struct Profiles(Mutex<HashMap<EndpointKey, HashMap<String, Profile>>>);
 
-pub(super) fn profile(protocol: HttpProtocol, endpoint: &str, model: &str) -> Profile {
-    let profiles = PROFILES.lock().expect(crate::NOT_POISONED);
-    profiles
-        .get(&(protocol, endpoint.to_owned()))
-        .and_then(|models| models.get(model))
-        .copied()
-        .unwrap_or_default()
+impl Profiles {
+    pub(super) fn profile(&self, protocol: HttpProtocol, endpoint: &str, model: &str) -> Profile {
+        let profiles = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        profiles
+            .get(&(protocol, endpoint.to_owned()))
+            .and_then(|models| models.get(model))
+            .copied()
+            .unwrap_or_default()
+    }
 }
 
 pub(super) fn downgrade(status: StatusCode, body: Option<&[u8]>, sent: Sent) -> Option<Profile> {
@@ -117,25 +119,36 @@ pub(super) fn downgrade(status: StatusCode, body: Option<&[u8]>, sent: Sent) -> 
     })
 }
 
-pub(super) fn confirm(protocol: HttpProtocol, endpoint: &str, model: &str, learned: Profile) {
-    if learned == Profile::default() {
-        return;
+impl Profiles {
+    pub(super) fn confirm(
+        &self,
+        protocol: HttpProtocol,
+        endpoint: &str,
+        model: &str,
+        learned: Profile,
+    ) {
+        if learned == Profile::default() {
+            return;
+        }
+        let key = (protocol, endpoint.to_owned());
+        let mut profiles = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let known = profiles
+            .get(&key)
+            .is_some_and(|models| models.contains_key(model));
+        let total: usize = profiles.values().map(HashMap::len).sum();
+        if !known && total >= MAX_PROFILES {
+            profiles.clear();
+        }
+        let entry = profiles
+            .entry(key)
+            .or_default()
+            .entry(model.to_owned())
+            .or_default();
+        *entry = entry.merge(learned);
     }
-    let key = (protocol, endpoint.to_owned());
-    let mut profiles = PROFILES.lock().expect(crate::NOT_POISONED);
-    let known = profiles
-        .get(&key)
-        .is_some_and(|models| models.contains_key(model));
-    let total: usize = profiles.values().map(HashMap::len).sum();
-    if !known && total >= MAX_PROFILES {
-        profiles.clear();
-    }
-    let entry = profiles
-        .entry(key)
-        .or_default()
-        .entry(model.to_owned())
-        .or_default();
-    *entry = entry.merge(learned);
 }
 
 #[derive(Default)]
@@ -449,6 +462,7 @@ mod tests {
     use super::*;
 
     fn retry_success(
+        profiles: &Profiles,
         protocol: HttpProtocol,
         endpoint: &str,
         model: &str,
@@ -456,21 +470,23 @@ mod tests {
         body: Option<&[u8]>,
         sent: Sent,
     ) -> Option<Profile> {
-        let before = profile(protocol, endpoint, model);
+        let before = profiles.profile(protocol, endpoint, model);
         let learned = downgrade(status, body, sent)?;
-        assert_eq!(profile(protocol, endpoint, model), before);
-        confirm(protocol, endpoint, model, learned);
+        assert_eq!(profiles.profile(protocol, endpoint, model), before);
+        profiles.confirm(protocol, endpoint, model, learned);
         Some(learned)
     }
 
     #[test]
     fn openai_verbosity_and_detail_rejections_downgrade_and_cache() {
+        let profiles = Profiles::default();
         let endpoint = "https://negotiate-openai.invalid/v1";
         let model = "legacy-responses";
 
         let verbosity_err = br#"{"error":{"message":"Unsupported value: 'low' is not supported with this model. Supported values are: 'medium'.","type":"invalid_request_error","param":"text.verbosity","code":"unsupported_value"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 endpoint,
                 model,
@@ -485,15 +501,18 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(HttpProtocol::Responses, endpoint, model).verbosity(Some("low")),
+            profiles
+                .profile(HttpProtocol::Responses, endpoint, model)
+                .verbosity(Some("low")),
             None
         );
         assert_eq!(
-            profile(HttpProtocol::Chat, endpoint, model),
+            profiles.profile(HttpProtocol::Chat, endpoint, model),
             Profile::default()
         );
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 endpoint,
                 model,
@@ -511,6 +530,7 @@ mod tests {
         let original_err = br#"{"error":{"message":"Invalid value: 'original'. Supported values are: 'low', 'high', 'auto'.","type":"invalid_request_error","param":"input[0].content[1].detail","code":"invalid_value"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 endpoint,
                 model,
@@ -525,13 +545,16 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(HttpProtocol::Responses, endpoint, model).image_detail(ImageDetail::Original),
+            profiles
+                .profile(HttpProtocol::Responses, endpoint, model)
+                .image_detail(ImageDetail::Original),
             ImageDetail::High
         );
 
         let detail_err = br#"{"error":{"message":"Unknown parameter: 'input[0].content[1].detail'.","type":"invalid_request_error","param":"input[0].content[1].detail","code":"unknown_parameter"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 endpoint,
                 model,
@@ -546,20 +569,26 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(HttpProtocol::Responses, endpoint, model).image_detail(ImageDetail::Original),
+            profiles
+                .profile(HttpProtocol::Responses, endpoint, model)
+                .image_detail(ImageDetail::Original),
             ImageDetail::Omit
         );
         assert_eq!(
-            profile(HttpProtocol::Chat, endpoint, model).image_detail(ImageDetail::High),
+            profiles
+                .profile(HttpProtocol::Chat, endpoint, model)
+                .image_detail(ImageDetail::High),
             ImageDetail::High
         );
     }
 
     #[test]
     fn openrouter_pydantic_and_top_level_text_rejections_downgrade() {
+        let profiles = Profiles::default();
         let openrouter_err = br#"{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"Unsupported parameter: 'text.verbosity'\",\"param\":\"text.verbosity\"}}"}}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 "https://negotiate-or.invalid/v1",
                 "m1",
@@ -574,18 +603,20 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(
-                HttpProtocol::Responses,
-                "https://negotiate-or.invalid/v1",
-                "m1"
-            )
-            .verbosity(Some("low")),
+            profiles
+                .profile(
+                    HttpProtocol::Responses,
+                    "https://negotiate-or.invalid/v1",
+                    "m1"
+                )
+                .verbosity(Some("low")),
             None
         );
 
         let pydantic_err = br#"{"detail":[{"type":"extra_forbidden","loc":["body","text","verbosity"],"msg":"Extra inputs are not permitted"}]}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 "https://negotiate-vllm.invalid/v1",
                 "m2",
@@ -599,7 +630,7 @@ mod tests {
             )
             .is_some()
         );
-        let learned = profile(
+        let learned = profiles.profile(
             HttpProtocol::Responses,
             "https://negotiate-vllm.invalid/v1",
             "m2",
@@ -613,6 +644,7 @@ mod tests {
         let top_level_text_err = br#"{"error":{"message":"Unknown parameter: 'text'.","type":"invalid_request_error","param":"text"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 "https://negotiate-vllm.invalid/v1",
                 "m3",
@@ -627,18 +659,20 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(
-                HttpProtocol::Responses,
-                "https://negotiate-vllm.invalid/v1",
-                "m3"
-            )
-            .verbosity(Some("low")),
+            profiles
+                .profile(
+                    HttpProtocol::Responses,
+                    "https://negotiate-vllm.invalid/v1",
+                    "m3"
+                )
+                .verbosity(Some("low")),
             None
         );
 
         let flattened_literal_err = br#"{"error":{"message":"detail: Input should be 'auto', 'low' or 'high'","type":"invalid_request_error"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Responses,
                 "https://negotiate-vllm.invalid/v1",
                 "m4",
@@ -653,24 +687,27 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(
-                HttpProtocol::Responses,
-                "https://negotiate-vllm.invalid/v1",
-                "m4"
-            )
-            .image_detail(ImageDetail::Original),
+            profiles
+                .profile(
+                    HttpProtocol::Responses,
+                    "https://negotiate-vllm.invalid/v1",
+                    "m4"
+                )
+                .image_detail(ImageDetail::Original),
             ImageDetail::High
         );
     }
 
     #[test]
     fn gemini_array_and_object_media_resolution_rejections_step_down() {
+        let profiles = Profiles::default();
         let endpoint = "https://negotiate-gemini.invalid/v1beta";
         let model = "m-legacy";
 
         let per_part_err = br#"[{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"mediaResolution\" at 'contents[0].parts[0]': Cannot find field.","status":"INVALID_ARGUMENT"}}]"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Gemini,
                 endpoint,
                 model,
@@ -685,13 +722,16 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(HttpProtocol::Gemini, endpoint, model).media_resolution(),
+            profiles
+                .profile(HttpProtocol::Gemini, endpoint, model)
+                .media_resolution(),
             MediaResolution::Global
         );
 
         let global_err = br#"{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"mediaResolution\" at 'generation_config': Cannot find field.","status":"INVALID_ARGUMENT"}}"#;
         assert!(
             retry_success(
+                &profiles,
                 HttpProtocol::Gemini,
                 endpoint,
                 model,
@@ -706,13 +746,16 @@ mod tests {
             .is_some()
         );
         assert_eq!(
-            profile(HttpProtocol::Gemini, endpoint, model).media_resolution(),
+            profiles
+                .profile(HttpProtocol::Gemini, endpoint, model)
+                .media_resolution(),
             MediaResolution::Omit
         );
     }
 
     #[test]
     fn unrelated_400s_are_never_masked_as_downgrades() {
+        let profiles = Profiles::default();
         let endpoint = "https://negotiate-safe.invalid/v1";
         let model = "m-safe";
         let all_sent = Sent {
@@ -734,7 +777,7 @@ mod tests {
             &br#"{"detail":"Not found"}"#[..],
         ] {
             assert!(
-                retry_success(
+                retry_success(&profiles,
                     HttpProtocol::Responses,
                     endpoint,
                     model,
@@ -748,7 +791,7 @@ mod tests {
             );
         }
         assert_eq!(
-            profile(HttpProtocol::Responses, endpoint, model),
+            profiles.profile(HttpProtocol::Responses, endpoint, model),
             Profile::default()
         );
     }

@@ -38,6 +38,7 @@ const STOP: &[u8] =
     b"{\"type\":\"control_request\",\"request_id\":\"bart-stop\",\"request\":{\"subtype\":\"interrupt\"}}\n";
 
 pub(super) struct Peer {
+    pub(super) workers: prepare::Workers,
     child: Child,
     input: ChildStdin,
     output: mpsc::UnboundedReceiver<Result<(Value, usize), Error>>,
@@ -180,7 +181,9 @@ async fn read_frames(
             if frame["type"] == "control_cancel_request"
                 && let Some(id) = frame["request_id"].as_str()
             {
-                let mut cancelled = cancelled.lock().expect(crate::NOT_POISONED);
+                let mut cancelled = cancelled
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if cancelled.control.len() >= MAX_PENDING {
                     return Err(failure("too many Claude Code cancellations"));
                 }
@@ -196,7 +199,9 @@ async fn read_frames(
             {
                 let id = &frame["request"]["message"]["params"]["requestId"];
                 if !id.is_null() {
-                    let mut cancelled = cancelled.lock().expect(crate::NOT_POISONED);
+                    let mut cancelled = cancelled
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if cancelled.rpc.len() >= MAX_PENDING {
                         return Err(failure("too many Claude Code MCP cancellations"));
                     }
@@ -227,7 +232,7 @@ async fn read_frames(
         };
         for token in cancelled
             .lock()
-            .expect(crate::NOT_POISONED)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .controls
             .values()
         {
@@ -242,15 +247,16 @@ async fn read_frames(
 
 impl Peer {
     pub(super) fn spawn(
+        services: &crate::runtime::Services,
         args: &[String],
         cwd: Option<&Path>,
         tools: Vec<Value>,
         max_output: Option<u64>,
     ) -> Result<Self, Error> {
-        let mut command = tokio::process::Command::from(
-            crate::supervise::detached(super::auth::executable())
-                .map_err(|error| failure(error.to_string()))?,
-        );
+        let mut command = tokio::process::Command::from(crate::supervise::detached_via(
+            services.executable(),
+            super::auth::executable(),
+        ));
         command
             .args(args)
             .env_remove("CLAUDECODE")
@@ -301,13 +307,16 @@ impl Peer {
         let drain = tokio::spawn(async move {
             let mut chunk = [0; 1024];
             while let Ok(read @ 1..) = pipe.read(&mut chunk).await {
-                let mut tail = tail.lock().expect(crate::NOT_POISONED);
+                let mut tail = tail
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tail.extend_from_slice(&chunk[..read]);
                 let excess = tail.len().saturating_sub(STDERR_TAIL);
                 tail.drain(..excess);
             }
         });
         Ok(Self {
+            workers: services.providers.workers.clone(),
             child,
             input,
             output,
@@ -328,7 +337,10 @@ impl Peer {
     }
 
     fn annotated(&self, message: &str) -> String {
-        let tail = self.stderr.lock().expect(crate::NOT_POISONED);
+        let tail = self
+            .stderr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match String::from_utf8_lossy(&tail).trim() {
             "" => message.to_owned(),
             text => format!("{message}; Claude Code stderr: {text}"),
@@ -554,7 +566,10 @@ impl Peer {
             .await
             .map_err(|_| failure("Claude Code did not stop after an interrupt"))??;
         self.pending.clear();
-        *self.cancelled.lock().expect(crate::NOT_POISONED) = Cancellations::default();
+        *self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Cancellations::default();
         self.issued.clear();
         self.queued.clear();
         Ok(())
@@ -603,7 +618,7 @@ impl Peer {
                         if self
                             .cancelled
                             .lock()
-                            .expect(crate::NOT_POISONED)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .contains(outer, &rpc["id"])
                         {
                             self.cancelled_reply(outer, &rpc["id"]).await?;
@@ -633,7 +648,7 @@ impl Peer {
                             };
                             let cancellation = CancellationToken::new();
                             {
-                                let mut cancelled = self.cancelled.lock().expect(crate::NOT_POISONED);
+                                let mut cancelled = self.cancelled.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if cancelled.contains(outer, &rpc["id"]) {
                                     cancellation.cancel();
                                 }
@@ -670,7 +685,10 @@ impl Peer {
 
     async fn cancelled_reply(&mut self, outer: &str, inner: &Value) -> Result<(), Error> {
         let reply = {
-            let cancelled = self.cancelled.lock().expect(crate::NOT_POISONED);
+            let cancelled = self
+                .cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             !cancelled.control.contains(outer) && cancelled.rpc.contains(&inner.to_string())
         };
         if reply {
@@ -684,7 +702,10 @@ impl Peer {
     }
 
     pub(super) fn is_pending(&self, id: &str) -> bool {
-        let cancelled = self.cancelled.lock().expect(crate::NOT_POISONED);
+        let cancelled = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.pending
             .iter()
             .any(|pending| pending.call.id == id && !cancelled.control.contains(&pending.outer))
@@ -696,7 +717,10 @@ impl Peer {
         }
         self.pending.clear();
         self.issued.clear();
-        *self.cancelled.lock().expect(crate::NOT_POISONED) = Cancellations::default();
+        *self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Cancellations::default();
         Ok(())
     }
 
@@ -733,7 +757,7 @@ impl Peer {
         let is_error = result.is_error;
         let outer = pending.outer.clone();
         let inner = pending.inner.clone();
-        let line = prepare::run(
+        let line = self.workers.run(
             || result.output.clone(),
             move |output| {
                 let mut content = vec![json!({"type":"text","text":output})];

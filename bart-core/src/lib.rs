@@ -6,22 +6,39 @@ pub mod auth;
 mod child;
 pub mod choice;
 pub mod confinement;
-pub mod conversation;
-pub mod detail_excerpt;
+mod conversation;
+mod detail_excerpt;
 mod diagnostics;
 pub mod history;
 mod http_body;
-pub mod http_client;
+mod http_client;
 pub mod mcp;
-pub mod persist;
+mod persist;
 pub mod preferences;
 pub mod provider;
 mod random;
 pub mod record;
-pub mod shell_quote;
-pub mod signals;
-pub mod supervise;
-pub mod terminal_text;
+pub mod runtime;
+pub mod session;
+mod shell_quote;
+mod supervise;
+mod terminal_text;
 pub mod tool;
 
-pub const NOT_POISONED: &str = "a panic aborts, so no lock is poisoned";
+pub use persist::ReplaceError;
+pub use runtime::Runtime;
+
+pub mod host {
+    pub use crate::shell_quote::quote;
+    pub use crate::supervise::{detached_via, dispatch};
+    pub use crate::terminal_text::{
+        Display, TextMode, plain_lines, printable_ascii, safe_text, unsafe_character,
+    };
+    pub mod excerpt {
+        pub use crate::detail_excerpt::{CODE_BYTES, OUTPUT_BYTES, head, tail};
+    }
+}
+
+fn ready_flush() -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(std::future::poll_fn(|_| std::task::Poll::Ready(())))
+}

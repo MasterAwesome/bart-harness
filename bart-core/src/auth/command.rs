@@ -10,9 +10,9 @@ use std::{
 use tokio::{io::AsyncReadExt as _, sync::watch};
 
 use super::{
-    Binding, Credential, CredentialSource, Credentials, HeaderSource, HeaderValues, Secret, Store,
+    Binding, Credential, CredentialSource, Credentials, HeaderSource, HeaderValues, Secret,
 };
-use crate::{NOT_POISONED, supervise, terminal_text};
+use crate::{runtime::Services, supervise, terminal_text};
 
 const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const MAX_STDOUT: u64 = 64 * 1024;
@@ -25,12 +25,15 @@ impl Cache {
     pub(super) fn retain(&self, credentials: &Credentials) {
         self.0
             .lock()
-            .expect(NOT_POISONED)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|name, slot| matches!(credentials.providers.get(name), Some(Credential::Bound(current)) if current == &slot.binding));
     }
 
     fn slot(&self, name: &str, binding: &Binding) -> Arc<Slot> {
-        let mut slots = self.0.lock().expect(NOT_POISONED);
+        let mut slots = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(slot) = slots.get(name).filter(|slot| slot.binding == *binding) {
             return Arc::clone(slot);
         }
@@ -90,8 +93,41 @@ impl Slot {
         }
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn flight(&self) -> Flight {
+        let mut state = self.state();
+        match &*state {
+            State::Ready(material) => Flight::Ready(Arc::clone(material)),
+            State::Running(receiver) if !receiver.is_closed() => Flight::Wait(receiver.clone()),
+            _ => {
+                let (sender, receiver) = watch::channel(None);
+                *state = State::Running(receiver);
+                Flight::Run(sender)
+            }
+        }
+    }
+
+    async fn run(&self, executable: &Path, current: impl Fn(&Binding) -> bool) -> Outcome {
+        if !current(&self.binding) {
+            return Err(IssueError::StaleBinding);
+        }
+        let result = self.binding.material(executable).await;
+        if !current(&self.binding) {
+            return Err(IssueError::StaleBinding);
+        }
+        result
+            .map(Arc::new)
+            .map_err(|error| IssueError::Resolution(error.into()))
+    }
+
     async fn issue(
         self: &Arc<Self>,
+        executable: &Path,
         current: impl Fn(&Binding) -> bool,
     ) -> Result<Issued, IssueError> {
         let issued = |material| Issued {
@@ -99,48 +135,26 @@ impl Slot {
             slot: Arc::clone(self),
         };
         loop {
-            let flight = {
-                let mut state = self.state.lock().expect(NOT_POISONED);
-                match &*state {
-                    State::Ready(material) => Flight::Ready(Arc::clone(material)),
-                    State::Running(receiver) if !receiver.is_closed() => {
-                        Flight::Wait(receiver.clone())
-                    }
-                    _ => {
-                        let (sender, receiver) = watch::channel(None);
-                        *state = State::Running(receiver);
-                        Flight::Run(sender)
-                    }
-                }
-            };
-            let outcome = match flight {
+            let outcome = match self.flight() {
                 Flight::Ready(material) => Ok(material),
-                Flight::Run(sender) => {
-                    let outcome = if current(&self.binding) {
-                        let result = self.binding.material().await;
-                        if current(&self.binding) {
-                            result
-                                .map(Arc::new)
-                                .map_err(|error| IssueError::Resolution(error.into()))
-                        } else {
-                            Err(IssueError::StaleBinding)
-                        }
-                    } else {
-                        Err(IssueError::StaleBinding)
+                Flight::Wait(mut receiver) => {
+                    if receiver.changed().await.is_err() {
+                        continue;
+                    }
+                    let Some(outcome) = receiver.borrow().clone() else {
+                        continue;
                     };
-                    let mut state = self.state.lock().expect(NOT_POISONED);
+                    outcome
+                }
+                Flight::Run(sender) => {
+                    let outcome = self.run(executable, current).await;
+                    let mut state = self.state();
                     *state = match &outcome {
                         Ok(material) => State::Ready(Arc::clone(material)),
                         Err(_) => State::Idle,
                     };
                     sender.send_replace(Some(outcome.clone()));
                     return outcome.map(issued);
-                }
-                Flight::Wait(mut receiver) => {
-                    let Ok(outcome) = receiver.wait_for(Option::is_some).await else {
-                        continue;
-                    };
-                    outcome.as_ref().expect("completed flight").clone()
                 }
             };
             if !current(&self.binding) {
@@ -171,7 +185,7 @@ impl Issued {
     }
 
     pub(crate) fn reject(&self) {
-        let mut state = self.slot.state.lock().expect(NOT_POISONED);
+        let mut state = self.slot.state();
         if matches!(&*state, State::Ready(material) if Arc::ptr_eq(material, &self.material)) {
             *state = State::Idle;
         }
@@ -179,9 +193,10 @@ impl Issued {
 
     pub(crate) async fn refresh(
         &self,
+        services: &Services,
         current: impl Fn(&Binding) -> bool,
     ) -> Result<Self, IssueError> {
-        self.slot.issue(current).await
+        self.slot.issue(services.executable(), current).await
     }
 }
 
@@ -192,30 +207,38 @@ impl std::fmt::Debug for Issued {
 }
 
 pub(crate) async fn resolve(
-    store: &Store,
+    services: &Services,
     name: &str,
     binding: &Binding,
     current: impl Fn(&Binding) -> bool,
 ) -> Result<Issued, IssueError> {
-    store.bindings.slot(name, binding).issue(current).await
+    services
+        .store()
+        .bindings
+        .slot(name, binding)
+        .issue(services.executable(), current)
+        .await
 }
 
 impl Binding {
-    async fn material(&self) -> Result<Material, String> {
+    async fn material(&self, executable: &Path) -> Result<Material, String> {
         match &self.source {
-            CredentialSource::Command { argv } => argv.key().await.map(Material::Key),
-            CredentialSource::Headers { headers } => {
-                resolve_headers(headers).await.map(Material::Headers)
-            }
+            CredentialSource::Command { argv } => argv.key(executable).await.map(Material::Key),
+            CredentialSource::Headers { headers } => resolve_headers(executable, headers)
+                .await
+                .map(Material::Headers),
         }
     }
 
-    pub async fn verify(&self) -> Result<(), String> {
-        self.material().await.map(drop)
+    pub(crate) async fn verify(&self, services: &Services) -> Result<(), String> {
+        self.material(services.executable()).await.map(drop)
     }
 }
 
-async fn resolve_headers(headers: &super::HeaderSources) -> Result<HeaderValues, String> {
+async fn resolve_headers(
+    executable: &Path,
+    headers: &super::HeaderSources,
+) -> Result<HeaderValues, String> {
     if headers.is_empty() {
         return Err("no credential headers supplied".into());
     }
@@ -229,7 +252,7 @@ async fn resolve_headers(headers: &super::HeaderSources) -> Result<HeaderValues,
             HeaderSource::Literal(secret) => super::header_value(secret.expose())?,
             HeaderSource::Command { command } => {
                 let (program, arguments) = command.parts()?;
-                let output = output(program, arguments).await?;
+                let output = output(executable, program, arguments).await?;
                 let line = output
                     .strip_suffix("\r\n")
                     .or_else(|| output.strip_suffix('\n'))
@@ -282,9 +305,9 @@ impl Helper {
         Ok((program, arguments))
     }
 
-    async fn key(&self) -> Result<Secret, String> {
+    async fn key(&self, executable: &Path) -> Result<Secret, String> {
         let (program, arguments) = self.parts()?;
-        let output = output(program, arguments).await?;
+        let output = output(executable, program, arguments).await?;
         super::api_key(&output).map_err(|_| {
             format!(
                 "credential command `{}` {}",
@@ -299,14 +322,10 @@ impl Helper {
     }
 }
 
-async fn output(program: &str, arguments: &[String]) -> Result<String, String> {
+async fn output(executable: &Path, program: &str, arguments: &[String]) -> Result<String, String> {
     let shown = terminal_text::printable(program, &[]);
     let failed = |problem: &str| format!("credential command `{shown}` {problem}");
-    #[cfg(not(test))]
-    let launcher =
-        supervise::detached(program).map_err(|error| failed(&format!("cannot start: {error}")))?;
-    #[cfg(test)]
-    let launcher = supervise::detached_via(crate::tool::test_support::executable(), program);
+    let launcher = supervise::detached_via(executable, program);
     let mut command = tokio::process::Command::from(launcher);
     let mut child = Group(
         command
@@ -323,8 +342,9 @@ async fn output(program: &str, arguments: &[String]) -> Result<String, String> {
             .spawn()
             .map_err(|error| failed(&format!("cannot start: {error}")))?,
     );
-    let stdout = child.0.stdout.take().expect("piped stdout");
-    let stderr = child.0.stderr.take().expect("piped stderr");
+    let (Some(stdout), Some(stderr)) = (child.0.stdout.take(), child.0.stderr.take()) else {
+        return Err(failed("cannot capture output"));
+    };
     let finished = async {
         let output = async {
             let mut output = Vec::new();

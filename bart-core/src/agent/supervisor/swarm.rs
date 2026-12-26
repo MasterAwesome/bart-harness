@@ -2,10 +2,10 @@ mod store;
 mod team;
 pub(super) use team::Team;
 
-use super::{AgentSupervisor, Assignment, Directory, Phase, Roster, Route, Worker};
+use super::{AgentSupervisor, Assignment, Directory, Notice, Phase, Roster, Route, Worker};
 use crate::{
     history::{AgentOutcome, Usage},
-    tool::{Context, Jobs, SwarmCompletion},
+    tool::{Context, Jobs},
 };
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -21,34 +21,28 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 type Address = (String, String);
 
 #[derive(Default)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     running: usize,
     has_results: bool,
-    usage: Option<Usage>,
+    pub(super) usage: Option<Usage>,
 }
 
 impl Batch {
     pub(super) fn start(&mut self, jobs: &Jobs) {
         if self.running == 0
-            && let Some(SwarmCompletion(usage)) = jobs.take_swarm_finished()
+            && let Some(batch) = jobs.take_swarm_batch()
         {
-            self.has_results = true;
-            self.usage = usage;
+            *self = batch;
         }
         self.running += 1;
     }
 
     pub(super) fn clear(&mut self, jobs: &Jobs) {
         *self = Self::default();
-        jobs.take_swarm_finished();
+        jobs.take_swarm_batch();
     }
 
-    fn finish(
-        &mut self,
-        state: AgentOutcome,
-        usage: Option<Usage>,
-        drained: bool,
-    ) -> Option<SwarmCompletion> {
+    fn finish(&mut self, state: AgentOutcome, usage: Option<Usage>, drained: bool) -> Option<Self> {
         self.has_results |= state != AgentOutcome::Stopped;
         if let Some(next) = usage {
             if let Some(total) = &mut self.usage {
@@ -64,7 +58,7 @@ impl Batch {
             return None;
         }
         let batch = std::mem::take(self);
-        batch.has_results.then_some(SwarmCompletion(batch.usage))
+        batch.has_results.then_some(batch)
     }
 }
 
@@ -205,7 +199,7 @@ impl AgentSupervisor {
         if let Some(completion) = roster.swarm_batch.finish(state, usage, drained)
             && roster.swarm_active()
         {
-            self.jobs.swarm_finished(completion);
+            self.jobs.post(Notice::SwarmFinished(completion));
         }
     }
 
@@ -402,7 +396,11 @@ impl AgentSupervisor {
         if notify_main || !post.to.is_empty() {
             let prompt = board_prompt(id, author, topic, &post.text, post.urgent);
             if notify_main {
-                self.jobs.swarm_tag(author, id, prompt.clone());
+                self.jobs.post(Notice::Tagged {
+                    sender: author.into(),
+                    post: id,
+                    body: prompt.clone(),
+                });
             }
             let route = if post.urgent {
                 Route::Urgent

@@ -4,20 +4,20 @@ use reqwest::Client;
 
 use super::{Session, Settings, journal::Restored};
 use crate::{
-    auth::Store,
     mcp,
-    preferences::{Current, State},
-    record::{Resumed, Sessions},
+    preferences::State,
+    record::{ForkGuard, Resumed, Sessions},
+    runtime::{Services, StartError, check_directory},
     tool::{self, Context},
 };
 
 #[derive(Clone)]
-pub struct Opener {
+pub(crate) struct Opener {
     pub sessions: Sessions,
     pub cwd: PathBuf,
-    pub executable: PathBuf,
     pub client: Client,
-    pub store: Store,
+    pub(crate) services: Services,
+    pub(crate) drivers: crate::session::Drivers,
 }
 
 pub struct SessionPlan {
@@ -33,38 +33,64 @@ pub enum SessionSource {
     Fork(String),
 }
 
+struct LiveFork {
+    source: ForkGuard,
+    _workers: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl Session {
+    pub async fn fork(&mut self, mut plan: SessionPlan) -> Result<Session, StartError> {
+        self.journal.settle_recording().await;
+        if let Some(reason) = self.journal.recording_warning() {
+            return Err(StartError::Failed(format!("cannot fork: {reason}")));
+        }
+        let recorder = self.journal.recorder().ok_or_else(|| {
+            StartError::Failed("cannot fork without an open session record".into())
+        })?;
+        let id = self.id();
+        let source = recorder.fork_guard().await;
+        if self.context.cwd != plan.opener.cwd || !source.locate_in(&mut plan.opener.sessions) {
+            return Err(StartError::Configuration(
+                "cannot fork a session from a different project".into(),
+            ));
+        }
+        let workers = self
+            .context
+            .agents()
+            .map(|agents| agents.guard_fork())
+            .transpose()
+            .map_err(StartError::Busy)?;
+        if self.context.jobs.any() {
+            return Err(StartError::Busy(
+                "wait for background jobs to finish before forking".into(),
+            ));
+        }
+        plan.open_in(
+            SessionSource::Fork(id.to_owned()),
+            None,
+            Some(LiveFork {
+                source,
+                _workers: workers,
+            }),
+        )
+        .await
+    }
+}
+
 impl Opener {
-    pub async fn open(
-        self,
-        settings: Settings,
-        preferences: Current,
-        source: SessionSource,
-    ) -> Result<(Session, String), String> {
-        self.prepare(settings, preferences)
-            .await?
-            .open(source)
-            .await
-    }
-
-    pub async fn prepare(
-        self,
-        settings: Settings,
-        preferences: Current,
-    ) -> Result<SessionPlan, String> {
-        let tier = preferences.effective.service_tier.clone();
-        self.plan(settings, preferences.into(), tier.as_deref())
-            .await
-    }
-
-    async fn plan(
+    pub(crate) async fn plan(
         self,
         settings: Settings,
         preferences: State,
         requested_tier: Option<&str>,
     ) -> Result<SessionPlan, String> {
-        let catalog =
-            super::routing::Catalog::prepare(&self.client, &self.store, &settings, requested_tier)
-                .await?;
+        let catalog = super::routing::Catalog::prepare(
+            &self.client,
+            &self.services,
+            &settings,
+            requested_tier,
+        )
+        .await?;
         Ok(SessionPlan {
             opener: self,
             settings,
@@ -72,63 +98,73 @@ impl Opener {
             catalog,
         })
     }
+}
 
+impl SessionPlan {
     fn construct(
         self,
-        settings: Settings,
-        preferences: State,
         source: SessionSource,
         nested: Option<PathBuf>,
-    ) -> Result<(Session, String, Restored), String> {
-        let root = nested.is_none().then(|| self.clone());
+        active: Option<&LiveFork>,
+    ) -> Result<(Session, Restored), StartError> {
         let Self {
+            opener,
+            settings,
+            preferences,
+            catalog,
+        } = self;
+        let root = nested.is_none().then(|| opener.clone());
+        let Opener {
             sessions,
             cwd,
-            executable,
             client,
-            store,
-        } = self;
-        let confinement = preferences.snapshot().effective.permissions.confinement()?;
-        let config = mcp::Config::load(&mcp::path(store.config_dir()))?;
+            services,
+            drivers,
+        } = opener;
+        let confinement = preferences
+            .snapshot()
+            .effective
+            .permissions
+            .confinement()
+            .map_err(StartError::Configuration)?;
+        let config = mcp::Config::load(&mcp::path(services.config_dir()))
+            .map_err(StartError::Configuration)?;
         let fork = matches!(source, SessionSource::Fork(_));
-        let resumed = match source {
-            SessionSource::New => None,
-            SessionSource::Resume(record) => Some(*record),
-            SessionSource::Fork(id) => Some(
-                sessions
-                    .fork(&id)
-                    .map_err(|error| format!("cannot fork: {error}"))?,
-            ),
+        let fresh = matches!(source, SessionSource::New);
+        let restore = |resumed: Resumed| {
+            let previous = Restored {
+                conversation: resumed.conversation,
+                name: resumed.name,
+                prompt: resumed.prompt,
+            };
+            (resumed.id, resumed.record, previous)
         };
-        let fresh = resumed.is_none();
-        let (id, record, restored) = if let Some(Resumed {
-            id,
-            record,
-            conversation,
-            name,
-            prompt,
-            ..
-        }) = resumed
-        {
-            (
-                id,
-                record,
-                Restored {
-                    conversation,
-                    name,
-                    prompt,
-                },
-            )
-        } else {
-            let (id, record) = sessions
-                .create(&settings.meta(&cwd), &super::prompt::project(&cwd))
-                .map_err(|error| format!("cannot create a session record: {error}"))?;
-            (id, record, Restored::default())
+        let (id, record, restored) = match source {
+            SessionSource::New => {
+                let (id, record) = sessions
+                    .create(&settings.meta(&cwd), &super::prompt::project(&cwd))
+                    .map_err(|error| format!("cannot create a session record: {error}"))?;
+                (id, record, Restored::default())
+            }
+            SessionSource::Resume(record) => restore(*record),
+            SessionSource::Fork(id) => restore(
+                sessions
+                    .fork(&id, active.map(|fork| &fork.source))
+                    .map_err(|error| match StartError::storage(&id, &error) {
+                        StartError::Failed(reason) => {
+                            StartError::Failed(format!("cannot fork: {reason}"))
+                        }
+                        error => error,
+                    })?,
+            ),
         };
         let dir = nested.unwrap_or_else(|| sessions.dir(&id));
         let place = tool::Place {
+            roots: Some(std::sync::Arc::new(crate::runtime::roots(
+                &services, &sessions,
+            ))),
             cwd,
-            executable,
+            executable: services.executable().to_owned(),
             spill_dir: dir.join("output"),
             confinement,
         };
@@ -146,15 +182,14 @@ impl Opener {
             place,
             tool::OUTPUT_BUDGET_BYTES,
             Some(record.weak_writer()),
-            |place| mcp::Registry::start(&config, place.clone(), &client, &store),
+            |place| mcp::Registry::start(&config, place.clone(), &client, &services),
         );
         let mut context = match setup {
             Ok(context) => context,
             Err(error) => {
-                return Err(cleanup_dir(
-                    record,
-                    format!("cannot open saved outputs: {error}"),
-                ));
+                return Err(
+                    cleanup_dir(record, format!("cannot open saved outputs: {error}")).into(),
+                );
             }
         };
         if let Some(opener) = root {
@@ -167,36 +202,25 @@ impl Opener {
                 &restored.conversation,
             ) {
                 Ok(supervisor) => context.supervisor = Some(supervisor),
-                Err(error) => return Err(cleanup_dir(record, error)),
+                Err(error) => return Err(cleanup_dir(record, error).into()),
             }
         } else {
             context.set_turn_mode(tool::TurnMode::Subagent);
         }
-        let session = Session::new(
+        let routing = super::Routing::new(
             client,
-            store,
+            services,
             settings,
             preferences,
-            context,
-            id.clone(),
-            Some(record),
+            context.cwd.clone(),
+            catalog,
         );
-        Ok((session, id, restored))
+        let session = Session::new(routing, context, id, Some(record), Some(drivers));
+        Ok((session, restored))
     }
-}
 
-impl SessionPlan {
-    pub async fn open(self, source: SessionSource) -> Result<(Session, String), String> {
+    pub async fn open(self, source: SessionSource) -> Result<Session, StartError> {
         self.open_in(source, None, None).await
-    }
-
-    pub async fn fork(
-        self,
-        id: String,
-        context: std::sync::Arc<Context>,
-    ) -> Result<(Session, String), String> {
-        self.open_in(SessionSource::Fork(id), None, Some(context))
-            .await
     }
 
     pub(super) async fn worker(
@@ -227,9 +251,10 @@ impl SessionPlan {
             }
             plan = opener.plan(settings, preferences, None) => plan?,
         };
-        let (mut session, _) = plan
+        let mut session = plan
             .open_in(SessionSource::Resume(record), Some(dir), None)
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
         if cancel.is_cancelled() {
             let _ = session.finish_runtime().await;
             return Err("cancelled".into());
@@ -238,33 +263,29 @@ impl SessionPlan {
     }
 
     async fn open_in(
-        self,
+        mut self,
         source: SessionSource,
         nested: Option<PathBuf>,
-        fork: Option<std::sync::Arc<Context>>,
-    ) -> Result<(Session, String), String> {
-        let Self {
-            opener,
-            settings,
-            preferences,
-            catalog,
-        } = self;
-        let meta = (!matches!(source, SessionSource::New)).then(|| settings.meta(&opener.cwd));
-        let (mut session, id, restored) = tokio::task::spawn_blocking(move || {
-            let _guard = fork
-                .as_ref()
-                .and_then(|ctx| ctx.agents())
-                .map(|agents| agents.guard_fork())
-                .transpose()?;
-            if fork.is_some_and(|ctx| ctx.jobs.any()) {
-                return Err("wait for background jobs to finish before forking".into());
+        fork: Option<LiveFork>,
+    ) -> Result<Session, StartError> {
+        if let SessionSource::Resume(resumed) = &source
+            && nested.is_none()
+        {
+            check_directory(&resumed.id, &resumed.previous.cwd, &self.opener.cwd)?;
+            let writer = resumed.record.fork_guard().await;
+            if !writer.locate_in(&mut self.opener.sessions) {
+                return Err(StartError::Configuration(
+                    "cannot resume a session from a different project".into(),
+                ));
             }
-            opener.construct(settings, preferences, source, nested)
-        })
-        .await
-        .map_err(|error| format!("session opening worker failed: {error}"))??;
-        session.routing.catalog = catalog;
+        }
+        let meta =
+            (!matches!(source, SessionSource::New)).then(|| self.settings.meta(&self.opener.cwd));
+        let (mut session, restored) =
+            tokio::task::spawn_blocking(move || self.construct(source, nested, fork.as_ref()))
+                .await
+                .map_err(|error| format!("session opening worker failed: {error}"))??;
         session.resume(meta.as_ref(), restored).await;
-        Ok((session, id))
+        Ok(session)
     }
 }

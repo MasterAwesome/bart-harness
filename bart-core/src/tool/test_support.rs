@@ -8,6 +8,7 @@ pub(crate) fn place(dir: &Path, confinement: crate::tool::Confinement) -> crate:
         cwd: dir.to_path_buf(),
         executable: executable(),
         spill_dir: dir.join("spill"),
+        roots: None,
         confinement,
     }
 }

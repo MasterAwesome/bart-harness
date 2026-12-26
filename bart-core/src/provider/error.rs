@@ -1,5 +1,5 @@
 use std::{
-    fmt::{self, Write as _},
+    fmt::Write as _,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -21,28 +21,38 @@ pub enum Retry {
 const LONGEST_WAIT: Duration = Duration::from_secs(120);
 const MAX_RESET_WAIT: Duration = Duration::from_hours(31 * 24);
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-    Transport(reqwest::Error),
+    #[error("{0}")]
+    Setup(String),
+    #[error("request failed: {0}")]
+    Transport(#[source] reqwest::Error),
+    #[error("HTTP {status}: {message}")]
     Http {
         status: StatusCode,
         message: String,
         retry: Retry,
     },
-    Failed {
-        code: String,
-        message: String,
-    },
+    #[error("response failed ({code}): {message}")]
+    Failed { code: String, message: String },
+    #[error("response incomplete: {0}")]
     Incomplete(String),
+    #[error("response incomplete: {reason}")]
     OutputLimit {
         reason: String,
         partial: Box<crate::history::Assistant>,
     },
+    #[error("invalid provider response: tool call in a request with tools disabled")]
     DisallowedToolCall,
+    #[error("the context window was exceeded: {0}")]
     ContextOverflow(String),
+    #[error("response interrupted: {0}")]
     Interrupted(String),
+    #[error("invalid provider response: {0}")]
     Invalid(String),
+    #[error("response exceeds a safety limit: {0}")]
     Limit(String),
+    #[error("{0}")]
     Credential(String),
 }
 
@@ -106,11 +116,25 @@ impl Error {
         if let Self::Transport(error) = self {
             return Self::Transport(error.without_url());
         }
-        let secret = match credential.map(Resolved::material) {
-            Some(super::MaterialRef::Key(key)) => key.expose(),
-            _ => "",
-        };
-        let clean = |text: &mut String| *text = crate::terminal_text::printable(text, &[secret]);
+        let mut secrets = Vec::new();
+        match credential.map(Resolved::material) {
+            Some(super::MaterialRef::Key(key)) => secrets.push(key.expose()),
+            Some(super::MaterialRef::Headers(headers)) => {
+                for value in headers.values() {
+                    let value = value.expose();
+                    secrets.push(value);
+                    if let Some((scheme, token)) = value.split_once(' ')
+                        && ["Bearer", "Basic", "Token"]
+                            .iter()
+                            .any(|s| scheme.eq_ignore_ascii_case(s))
+                    {
+                        secrets.push(token.trim_ascii());
+                    }
+                }
+            }
+            None => {}
+        }
+        let clean = |text: &mut String| *text = crate::terminal_text::printable(text, &secrets);
         match &mut self {
             Self::Http { message, .. }
             | Self::Incomplete(message)
@@ -127,38 +151,14 @@ impl Error {
                 clean(code);
                 clean(message);
             }
-            Self::Transport(_) | Self::Credential(_) | Self::DisallowedToolCall => {}
+            Self::Setup(_)
+            | Self::Transport(_)
+            | Self::Credential(_)
+            | Self::DisallowedToolCall => {}
         }
         self
     }
-}
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transport(error) => write!(f, "request failed: {error}"),
-            Self::Http {
-                status, message, ..
-            } => write!(f, "HTTP {status}: {message}"),
-            Self::Failed { code, message } => write!(f, "response failed ({code}): {message}"),
-            Self::Incomplete(reason) | Self::OutputLimit { reason, .. } => {
-                write!(f, "response incomplete: {reason}")
-            }
-            Self::DisallowedToolCall => {
-                f.write_str("invalid provider response: tool call in a request with tools disabled")
-            }
-            Self::ContextOverflow(message) => {
-                write!(f, "the context window was exceeded: {message}")
-            }
-            Self::Interrupted(problem) => write!(f, "response interrupted: {problem}"),
-            Self::Invalid(problem) => write!(f, "invalid provider response: {problem}"),
-            Self::Limit(problem) => write!(f, "response exceeds a safety limit: {problem}"),
-            Self::Credential(problem) => f.write_str(problem),
-        }
-    }
-}
-
-impl Error {
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
@@ -189,6 +189,7 @@ impl Error {
             | Self::ContextOverflow(_)
             | Self::Invalid(_)
             | Self::Limit(_)
+            | Self::Setup(_)
             | Self::Credential(_) => Retry::No,
         }
     }
@@ -219,15 +220,6 @@ fn transient(error: &reqwest::Error) -> bool {
         || error.is_request()
         || error.is_body()
         || error.is_decode()
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Transport(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 pub(super) async fn read_http_error(response: reqwest::Response) -> (Rejection, Option<Vec<u8>>) {

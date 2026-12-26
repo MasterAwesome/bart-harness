@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use reqwest::Client;
@@ -12,7 +13,7 @@ use super::{
     ERROR_BODY_TIMEOUT, Error, Protocol, Provider, Resolved, authorize, chatgpt, credential,
     gemini, http_error, messages, refresh_credential,
 };
-use crate::auth::Store;
+use crate::runtime::Services;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
@@ -160,11 +161,16 @@ impl Model {
 const MAX_MODELS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MODEL_PAGES: usize = 16;
 
-static CATALOGS: LazyLock<Mutex<HashMap<String, Arc<Entry>>>> = LazyLock::new(Mutex::default);
+const CATALOG_TTL: Duration = Duration::from_secs(300);
+const MAX_CATALOGS: usize = 16;
+
+#[derive(Default)]
+pub(super) struct Catalogs(Mutex<VecDeque<Arc<Entry>>>);
 
 struct Entry {
     provider: Provider,
     owner: Owner,
+    created: time::Instant,
     models: tokio::sync::Mutex<Option<Vec<Model>>>,
 }
 
@@ -197,20 +203,35 @@ impl Owner {
     }
 }
 
-fn entry(provider: &Provider, credential: Option<&Resolved>) -> Arc<Entry> {
-    let owner = Owner::of(credential);
-    let mut catalogs = CATALOGS.lock().expect(crate::NOT_POISONED);
-    match catalogs.get(provider.name()) {
-        Some(entry) if entry.provider == *provider && entry.owner == owner => Arc::clone(entry),
-        _ => {
-            let entry = Arc::new(Entry {
-                provider: provider.clone(),
-                owner,
-                models: tokio::sync::Mutex::default(),
-            });
-            catalogs.insert(provider.name().to_owned(), Arc::clone(&entry));
-            entry
+impl Catalogs {
+    fn entry(&self, provider: &Provider, credential: Option<&Resolved>) -> Arc<Entry> {
+        let owner = Owner::of(credential);
+        let mut catalogs = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = catalogs
+            .iter()
+            .position(|entry| entry.provider.name() == provider.name())
+            && let Some(entry) = catalogs.remove(index)
+            && entry.provider == *provider
+            && entry.owner == owner
+            && entry.created.elapsed() < CATALOG_TTL
+        {
+            catalogs.push_back(entry.clone());
+            return entry;
         }
+        if catalogs.len() >= MAX_CATALOGS {
+            catalogs.pop_front();
+        }
+        let entry = Arc::new(Entry {
+            created: time::Instant::now(),
+            provider: provider.clone(),
+            owner,
+            models: tokio::sync::Mutex::default(),
+        });
+        catalogs.push_back(entry.clone());
+        entry
     }
 }
 
@@ -218,10 +239,10 @@ fn entry(provider: &Provider, credential: Option<&Resolved>) -> Arc<Entry> {
 /// Returns an error if credentials or the provider catalog cannot be loaded.
 pub async fn models(
     client: &Client,
-    store: &Store,
+    services: &Services,
     provider: &Provider,
 ) -> Result<Vec<Model>, Error> {
-    lookup(client, store, provider, None, async |models| {
+    lookup(client, services, provider, None, async |models| {
         Ok(models.to_vec())
     })
     .await
@@ -232,16 +253,16 @@ pub async fn models(
 /// Code cannot report the selected model’s context window.
 pub async fn model(
     client: &Client,
-    store: &Store,
+    services: &Services,
     provider: &Provider,
     id: &str,
 ) -> Result<Option<Model>, Error> {
-    lookup(client, store, provider, Some(id), async |models| {
+    lookup(client, services, provider, Some(id), async |models| {
         let Some(model) = models.iter_mut().find(|model| model.id == id) else {
             return Ok(None);
         };
         if provider.protocol() == Protocol::Claude && model.context_window.is_none() {
-            let window = super::claude_code::context_window(id).await?;
+            let window = super::claude_code::context_window(services, id).await?;
             model.context_window = Some(window);
             model.max_context_window = Some(window);
         }
@@ -252,11 +273,11 @@ pub async fn model(
 
 pub(super) async fn hosted_controller(
     client: &Client,
-    store: &Store,
+    services: &Services,
     provider: &Provider,
     kind: super::Generation,
 ) -> Result<String, Error> {
-    lookup(client, store, provider, None, async |models| {
+    lookup(client, services, provider, None, async |models| {
         models
             .iter()
             .find(|model| {
@@ -279,53 +300,65 @@ pub(super) async fn hosted_controller(
 
 async fn lookup<T>(
     client: &Client,
-    store: &Store,
+    services: &Services,
     provider: &Provider,
     selected: Option<&str>,
     project: impl AsyncFnOnce(&mut [Model]) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut resolved = credential(client, store, provider).await?;
+    let mut resolved = credential(client, services, provider).await?;
     let mut replay = true;
     loop {
         let credential = resolved.as_ref();
-        let entry = entry(provider, credential);
+        let entry = services.providers.catalogs.entry(provider, credential);
         let mut models = entry.models.lock().await;
-        if models.is_none() {
-            let result = match provider.http() {
-                None => super::claude_code::models(selected).await,
-                Some(endpoint) => catalog(client, endpoint, credential).await,
-            };
-            match result {
-                Ok(mut listed) => {
-                    for model in &mut listed {
-                        if let Some(efforts) = &mut model.efforts {
-                            if !provider.capabilities().persistent_reasoning {
-                                efforts.retain(|effort| effort != super::PERSISTENT);
-                            }
-                            sort_efforts(efforts);
-                            efforts.dedup();
+        if let Some(listed) = models.as_mut() {
+            return project(listed).await;
+        }
+        let result = match provider.http() {
+            None => super::claude_code::models(services, selected).await,
+            Some(endpoint) if endpoint.codex() => {
+                chatgpt::catalog::list(
+                    client,
+                    endpoint,
+                    credential,
+                    &services.providers.cookies,
+                    services.providers.version.get(),
+                )
+                .await
+            }
+            Some(endpoint) => {
+                catalog(client, endpoint, credential, &services.providers.cookies).await
+            }
+        };
+        match result {
+            Ok(mut listed) => {
+                for model in &mut listed {
+                    if let Some(efforts) = &mut model.efforts {
+                        if !provider.capabilities().persistent_reasoning {
+                            efforts.retain(|effort| effort != super::PERSISTENT);
                         }
-                        if model.default_effort.as_deref() == Some(super::PERSISTENT) {
-                            model.default_effort = None;
-                        }
+                        sort_efforts(efforts);
+                        efforts.dedup();
                     }
-                    *models = Some(listed);
-                }
-                Err(error) => {
-                    if let Some(issued) = error.reject_credential(credential)
-                        && std::mem::take(&mut replay)
-                    {
-                        drop(models);
-                        if let Some(fresh) = refresh_credential(store, provider, issued).await? {
-                            resolved = Some(fresh);
-                            continue;
-                        }
+                    if model.default_effort.as_deref() == Some(super::PERSISTENT) {
+                        model.default_effort = None;
                     }
-                    return Err(error.sanitized(credential));
                 }
+                return project(models.insert(listed)).await;
+            }
+            Err(error) => {
+                if let Some(issued) = error.reject_credential(credential)
+                    && std::mem::take(&mut replay)
+                {
+                    drop(models);
+                    if let Some(fresh) = refresh_credential(services, provider, issued).await? {
+                        resolved = Some(fresh);
+                        continue;
+                    }
+                }
+                return Err(error.sanitized(credential));
             }
         }
-        return project(models.as_mut().expect("the catalog was just loaded")).await;
     }
 }
 
@@ -371,18 +404,17 @@ async fn catalog(
     client: &Client,
     endpoint: super::HttpEndpoint<'_>,
     credential: Option<&Resolved>,
+    cookies: &crate::http_client::Cookies,
 ) -> Result<Vec<Model>, Error> {
-    if endpoint.codex() {
-        return chatgpt::catalog::list(client, endpoint, credential).await;
-    }
     let mut url = endpoint.url("/models");
     let paging = match endpoint.protocol() {
         super::HttpProtocol::Messages => messages::PAGING,
         super::HttpProtocol::Gemini => gemini::PAGING,
         super::HttpProtocol::Responses | super::HttpProtocol::Chat => {
             let fetch = |url: reqwest::Url| async move {
-                let request = authorize(client.get(url.clone()), &url, endpoint, credential)?;
-                model_page(request, credential).await
+                let request =
+                    authorize(client.get(url.clone()), &url, endpoint, credential, cookies)?;
+                model_page(request, credential, cookies).await
             };
             let mut expanded = url.clone();
             expanded
@@ -410,8 +442,15 @@ async fn catalog(
             page.query_pairs_mut().append_pair(paging.cursor, cursor);
         }
         let list = model_page(
-            authorize(client.get(page.clone()), &page, endpoint, credential)?,
+            authorize(
+                client.get(page.clone()),
+                &page,
+                endpoint,
+                credential,
+                cookies,
+            )?,
             credential,
+            cookies,
         )
         .await?;
         let Page {
@@ -485,13 +524,14 @@ pub(super) fn data_models(list: &Value) -> Result<impl Iterator<Item = (&Value, 
 pub(super) async fn model_page(
     builder: reqwest::RequestBuilder,
     credential: Option<&Resolved>,
+    cookies: &crate::http_client::Cookies,
 ) -> Result<Value, Error> {
     let deadline = time::Instant::now() + ERROR_BODY_TIMEOUT;
     let response = time::timeout_at(deadline, builder.send())
         .await
         .map_err(|_| Error::Interrupted("no response for the model list".into()))?
         .map_err(Error::Transport)?;
-    super::http::store_cookies(response.url(), credential, response.headers());
+    super::http::store_cookies(response.url(), credential, response.headers(), cookies);
     if !response.status().is_success() {
         return Err(http_error(response).await);
     }
@@ -563,9 +603,10 @@ mod tests {
             key: crate::auth::api_key(key).unwrap(),
         };
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("auth.json"));
+        let services = Services::new(dir.path().join("auth.json"));
         let save = async |value| {
-            store
+            services
+                .store()
                 .update(async |credentials| {
                     credentials
                         .providers
@@ -586,17 +627,17 @@ mod tests {
 
         let cancelled = time::timeout(
             std::time::Duration::from_millis(20),
-            models(&client, &store, &provider),
+            models(&client, &services, &provider),
         )
         .await;
         assert!(cancelled.is_err());
-        let loads = (0..8).map(|_| models(&client, &store, &provider));
+        let loads = (0..8).map(|_| models(&client, &services, &provider));
         for listed in futures_util::future::join_all(loads).await {
             assert_eq!(ids(listed), ["a"]);
         }
         assert_eq!(gets.load(Ordering::SeqCst), 2);
         save("key-b").await;
-        assert_eq!(ids(models(&client, &store, &provider).await), ["b"]);
+        assert_eq!(ids(models(&client, &services, &provider).await), ["b"]);
         assert_eq!(gets.load(Ordering::SeqCst), 3);
         let alternate = Provider::custom(
             "catalog-owner",
@@ -606,10 +647,22 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ids(models(&client, &store, &alternate).await), ["b"]);
+        assert_eq!(ids(models(&client, &services, &alternate).await), ["b"]);
         assert_eq!(gets.load(Ordering::SeqCst), 4);
-        assert_eq!(ids(models(&client, &store, &provider).await), ["b"]);
+        assert_eq!(ids(models(&client, &services, &provider).await), ["b"]);
         assert_eq!(gets.load(Ordering::SeqCst), 5);
+        let other = Services::new(dir.path().join("auth.json"));
+        assert_eq!(ids(models(&client, &other, &provider).await), ["b"]);
+        assert_eq!(
+            ids(models(&client, &services.clone(), &provider).await),
+            ["b"]
+        );
+        assert_eq!(gets.load(Ordering::SeqCst), 6);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::time::resume();
+        assert_eq!(ids(models(&client, &services, &provider).await), ["b"]);
+        assert_eq!(gets.load(Ordering::SeqCst), 7);
     }
 
     #[tokio::test]
@@ -686,7 +739,7 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("auth.json"));
+        let services = Services::new(dir.path().join("auth.json"));
         let name = "catalog-rotation";
         super::super::CustomUpdate::prepare(
             dir.path(),
@@ -711,7 +764,8 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
-        store
+        services
+            .store()
             .update(async |credentials| {
                 credentials.providers.insert(
                     provider.name().into(),
@@ -728,13 +782,13 @@ mod tests {
             .unwrap();
 
         let client = crate::http_client::new().unwrap();
-        let selected = model(&client, &store, &provider, "selected")
+        let selected = model(&client, &services, &provider, "selected")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(selected.id, "selected");
         server.await.unwrap();
-        let listed = models(&client, &store, &provider).await.unwrap();
+        let listed = models(&client, &services, &provider).await.unwrap();
         assert_eq!(
             listed.into_iter().map(|model| model.id).collect::<Vec<_>>(),
             ["fresh", "selected"]
@@ -843,7 +897,9 @@ mod tests {
         let provider = Provider::builtin().unwrap();
         let capabilities = |slug: &str| {
             let model = codex.iter().find(|row| row.id == slug).unwrap();
-            crate::preferences::Preferences::default().modalities(&provider, slug, Some(model))
+            crate::preferences::Preferences::default()
+                .capabilities(&provider, slug, Some(model))
+                .modalities(crate::confinement::Network::On)
         };
         assert_eq!(capabilities("c-unknown").get(Image), Some(true));
         assert_eq!(capabilities("c-text").get(Image), Some(false));

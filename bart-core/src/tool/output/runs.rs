@@ -250,8 +250,14 @@ fn length(path: &Path) -> io::Result<u64> {
 impl super::Storage {
     pub(super) fn save_run(&self, key: Key, views: [Option<&[u8]>; 4]) -> io::Result<()> {
         let path = self.dir.join(DATABASE);
-        let mut store = self.runs.lock().expect(crate::NOT_POISONED);
-        let mut usage = self.usage.lock().expect(crate::NOT_POISONED);
+        let mut store = self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = length(&path)?.saturating_add(length(&self.dir.join(JOURNAL))?);
         let limit = super::MAX_SESSION_BYTES
             .saturating_sub(usage.saturating_sub(before))
@@ -271,7 +277,10 @@ impl super::Storage {
     }
 
     fn with_runs<T>(&self, f: impl FnOnce(Option<&Connection>) -> io::Result<T>) -> io::Result<T> {
-        let store = self.runs.lock().expect(crate::NOT_POISONED);
+        let store = self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(store) = store.as_ref() {
             f(Some(&store.0))
         } else {

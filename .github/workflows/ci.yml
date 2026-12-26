@@ -33,6 +33,17 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Check and exercise the headless host
+        run: |
+          frontend=$(mktemp -d)
+          mv bart/src/tui bart/src/tui.rs "$frontend/"
+          trap 'mv "$frontend"/tui "$frontend"/tui.rs bart/src/' EXIT
+          tree=$(cargo tree --locked -p bart --no-default-features -e normal,build --prefix none)
+          if grep -E '^(ratatui|crossterm|termina|syntect|pulldown-cmark) ' <<< "$tree"; then
+            exit 1
+          fi
+          cargo clippy --locked -p bart --no-default-features --all-targets -- -D warnings
+          cargo test --locked -p bart --no-default-features
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
       - if: runner.os == 'macOS'
@@ -62,7 +73,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - run: cargo build --locked -p bart --release --target ${{ matrix.target }}
+      - run: cargo build --locked -p bart --bin bart --release --target ${{ matrix.target }}
         env:
           CARGO_PROFILE_RELEASE_LTO: fat
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"

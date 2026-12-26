@@ -162,16 +162,17 @@ fn refresh_keeps_what_the_server_does_not_reissue() {
 
 #[tokio::test]
 async fn dropped_refresh_saves_rotation_and_drain_excludes_lock_waiters() {
-    use super::super::{Credential, Store, refresh};
+    use super::super::{Credential, refresh};
+    use crate::runtime::Services;
     use std::sync::atomic::Ordering;
-    let _serial = refresh::mock::SERIAL.lock().await;
     let server = refresh::mock::Server::new(
         r#"{"access_token":"access-B","refresh_token":"B","expires_in":3600}"#,
     )
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    store
+    let services = Services::new(dir.path().join("auth.json"));
+    services
+        .store()
         .update(async |all| {
             all.providers.insert(
                 "chatgpt".into(),
@@ -189,10 +190,10 @@ async fn dropped_refresh_saves_rotation_and_drain_excludes_lock_waiters() {
         .await
         .unwrap();
     let request = || {
-        let (store, endpoint) = (store.clone(), server.url.clone());
+        let (services, endpoint) = (services.clone(), server.url.clone());
         tokio::spawn(async move {
             credential_at(
-                &store,
+                &services,
                 &Client::new(),
                 "chatgpt",
                 "missing".into(),
@@ -210,23 +211,30 @@ async fn dropped_refresh_saves_rotation_and_drain_excludes_lock_waiters() {
     tokio::task::yield_now().await;
     waiting.abort();
     assert!(waiting.await.unwrap_err().is_cancelled());
-    let draining = tokio::spawn(refresh::drain());
+    let draining = {
+        let services = services.clone();
+        tokio::spawn(async move { services.drain().await })
+    };
     tokio::task::yield_now().await;
     assert!(!draining.is_finished());
+    let other = Services::new(dir.path().join("other.json"));
+    tokio::time::timeout(Duration::from_secs(1), other.drain())
+        .await
+        .unwrap();
     server.release.notify_one();
     let tokens = competing.await.unwrap().unwrap();
     assert_eq!(tokens.access.expose(), "access-B");
     draining.await.unwrap();
-    let Credential::Chatgpt(saved) = &store.load().unwrap().providers["chatgpt"] else {
+    let Credential::Chatgpt(saved) = &services.store().load().unwrap().providers["chatgpt"] else {
         panic!()
     };
     assert_eq!(saved.refresh.expose(), "B");
     assert_eq!(saved.installation_id, tokens.installation_id);
     assert_eq!(server.requests.load(Ordering::SeqCst), 1);
-    let lock = store.lock().await.unwrap();
+    let lock = services.store().lock().await.unwrap();
     let pending = request();
     tokio::task::yield_now().await;
-    tokio::time::timeout(Duration::from_secs(1), refresh::drain())
+    tokio::time::timeout(Duration::from_secs(1), services.drain())
         .await
         .unwrap();
     assert!(!pending.is_finished());
@@ -238,8 +246,8 @@ async fn dropped_refresh_saves_rotation_and_drain_excludes_lock_waiters() {
 
 #[tokio::test]
 async fn detached_exchange_and_save_failures_settle_without_releasing_the_lock_early() {
-    use super::super::{Credential, Store, refresh};
-    let _serial = refresh::mock::SERIAL.lock().await;
+    use super::super::{Credential, refresh};
+    use crate::runtime::Services;
     for fail_save in [false, true] {
         let response = if fail_save {
             r#"{"access_token":"access-B","refresh_token":"B","expires_in":3600}"#
@@ -249,8 +257,9 @@ async fn detached_exchange_and_save_failures_settle_without_releasing_the_lock_e
         let server = refresh::mock::Server::new(response).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
-        let store = Store::new(path.clone());
-        store
+        let services = Services::new(path.clone());
+        services
+            .store()
             .update(async |all| {
                 all.providers.insert(
                     "chatgpt".into(),
@@ -268,10 +277,10 @@ async fn detached_exchange_and_save_failures_settle_without_releasing_the_lock_e
             .await
             .unwrap();
         let caller = {
-            let (store, endpoint) = (store.clone(), server.url.clone());
+            let (services, endpoint) = (services.clone(), server.url.clone());
             tokio::spawn(async move {
                 credential_at(
-                    &store,
+                    &services,
                     &Client::new(),
                     "chatgpt",
                     "missing".into(),
@@ -288,19 +297,20 @@ async fn detached_exchange_and_save_failures_settle_without_releasing_the_lock_e
             std::fs::create_dir(&path).unwrap();
         }
         let waiting = {
-            let store = store.clone();
-            tokio::spawn(async move { store.lock().await })
+            let services = services.clone();
+            tokio::spawn(async move { services.store().lock().await })
         };
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
         server.release.notify_one();
-        refresh::drain().await;
+        services.drain().await;
         drop(waiting.await.unwrap().unwrap());
         if fail_save {
             std::fs::remove_dir(&path).unwrap();
             std::fs::rename(dir.path().join("original.json"), &path).unwrap();
         }
-        let Credential::Chatgpt(saved) = &store.load().unwrap().providers["chatgpt"] else {
+        let Credential::Chatgpt(saved) = &services.store().load().unwrap().providers["chatgpt"]
+        else {
             panic!()
         };
         assert_eq!(saved.refresh.expose(), "A");

@@ -9,27 +9,25 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-test-support = []
+supervisor = []
+test-support = ["supervisor"]
 
 [lib]
-path = "src/lib.rs"
 test = false
 
 [[bin]]
 name = "bart-supervisor"
-path = "src/bin/bart-supervisor.rs"
+required-features = ["supervisor"]
 test = false
-
-[[test]]
-name = "unit"
-path = "tests/unit.rs"
+bench = false
+doc = false
 
 [lints]
 workspace = true
 
 [dependencies]
 async-trait = "0.1"
-base64 = "0.23.1"
+base64.workspace = true
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
@@ -37,26 +35,27 @@ http = "1.6.0"
 httpdate = "1.0.4"
 httparse = "1.10.1"
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
-memchr = "2.8.4"
+memchr.workspace = true
 oauth2 = { version = "5.0", default-features = false }
 percent-encoding = "2.3.2"
 regex = "1.13.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "form", "json", "cookies"] }
+reqwest = { workspace = true, features = ["form", "json", "cookies"] }
 rmcp = { version = "3.17.0", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "auth"] }
 rusqlite = { version = "0.44", default-features = false, features = ["backup", "blob", "bundled"] }
-rustix = { version = "1.1.7", features = ["event", "fs", "process", "net", "stdio"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "stdio"] }
 rustls = { version = "0.23.49", default-features = false }
 rustls-platform-verifier = "0.7.1"
 scopeguard = { version = "1.2.0", default-features = false }
-serde = { version = "1.0.230", features = ["derive", "rc"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde.workspace = true
+serde_json.workspace = true
 sha1 = { version = "0.11.0", default-features = false }
-sha2 = { version = "0.11.3", default-features = false }
+sha2.workspace = true
 signal-hook = { version = "0.4.6", default-features = false }
 similar = "3.3"
 tar = { version = "0.4", default-features = false }
-tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["process", "time", "net", "io-util", "macros", "rt", "signal", "sync"] }
+tempfile.workspace = true
+thiserror = "2.0.24"
+tokio.workspace = true
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio-util = "0.7.20"
@@ -64,4 +63,5 @@ uuid = "1.30.0"
 file-format = { version = "0.29", features = ["reader-id3v2", "reader-zip", "reader-ebml", "reader-mp4"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["test-util"] }
+bart-core = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

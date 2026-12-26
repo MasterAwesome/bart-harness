@@ -66,7 +66,7 @@ async fn a_jail_without_network_reaches_no_host_service_and_no_web_search() {
         let context = session(dir.path(), Confinement::Jailed(network), 10_000);
         context.route_web(Some(crate::tool::WebRoute {
             client: reqwest::Client::new(),
-            store: crate::auth::Store::new(dir.path().join("auth.json")),
+            services: crate::runtime::Services::new(dir.path().join("auth.json")),
             provider: crate::provider::Provider::named("chatgpt", dir.path()).unwrap(),
             model: "m".into(),
             effort: None,

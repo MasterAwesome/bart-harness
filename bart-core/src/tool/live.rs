@@ -17,7 +17,7 @@ use crate::detail_excerpt::{self, CODE_BYTES as MAX_CODE_BYTES, OUTPUT_BYTES as 
 #[derive(Clone)]
 pub struct Summary {
     pub id: u64,
-    pub title: String,
+    pub title: Arc<str>,
     pub job: Option<u32>,
     pub order: u64,
     pub state: State,
@@ -59,7 +59,9 @@ impl Live {
     }
 
     fn state(&self) -> MutexGuard<'_, Entries> {
-        self.0.lock().expect(crate::NOT_POISONED)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn start(self: &Arc<Self>, title: &str, code: &str, job: Option<u32>) -> Run {
@@ -86,13 +88,13 @@ impl Live {
             .unwrap_or_default()
             .chars()
             .take(80)
-            .collect();
+            .collect::<String>();
         state.entries.insert(
             id,
             Entry {
                 summary: Summary {
                     id,
-                    title,
+                    title: title.into(),
                     job,
                     order: id,
                     state: State::Running,
@@ -123,6 +125,14 @@ impl Live {
             rows: entry.activities.clone(),
             omitted: entry.omitted_activities,
         })
+    }
+
+    pub fn job_order(&self, job: u32) -> Option<u64> {
+        self.state()
+            .entries
+            .values()
+            .find(|entry| entry.summary.job == Some(job))
+            .map(|entry| entry.summary.order)
     }
 
     pub fn jobs(&self) -> Vec<Summary> {

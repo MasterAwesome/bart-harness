@@ -78,15 +78,16 @@ fn media_settings_are_scoped_to_the_route_and_respect_adapter_limits() {
     let other = endpoint("two", HttpProtocol::Chat);
     let messages = endpoint("one", HttpProtocol::Messages);
     let mut prefs = Preferences::default();
-    let set = |provider: &Provider, enabled: Option<bool>| Change::Media {
-        provider: provider.name().to_owned(),
-        model: "m".into(),
-        scope: provider.media_scope(),
-        key: Capability::Audio,
-        setting: enabled,
+    let set = |provider: &Provider, enabled: Option<bool>| {
+        Preferences::default()
+            .capabilities(provider, "m", None)
+            .change(Capability::Audio, enabled)
     };
-    let audio =
-        |p: &Preferences, route: &Provider| p.modalities(route, "m", None).get(Capability::Audio);
+    let audio = |p: &Preferences, route: &Provider| {
+        p.capabilities(route, "m", None)
+            .get(Capability::Audio)
+            .effective()
+    };
     assert_eq!(audio(&prefs, &chat), None);
     set(&chat, Some(true)).apply(&mut prefs).unwrap();
     set(&messages, Some(true)).apply(&mut prefs).unwrap();
@@ -94,6 +95,13 @@ fn media_settings_are_scoped_to_the_route_and_respect_adapter_limits() {
     prefs.save(dir.path()).unwrap();
     let mut loaded = Preferences::load(dir.path()).unwrap();
     assert_eq!(audio(&loaded, &chat), Some(true));
+    assert_eq!(audio(&loaded, &messages), Some(false));
+    let stale = loaded
+        .capabilities(&messages, "m", None)
+        .get(Capability::Audio);
+    assert_eq!(stale.setting, Some(true));
+    assert!(!stale.editable());
+    set(&messages, None).apply(&mut loaded).unwrap();
     assert_eq!(audio(&loaded, &messages), Some(false));
     assert_eq!(audio(&loaded, &other), None);
     set(&chat, Some(false)).apply(&mut loaded).unwrap();

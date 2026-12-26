@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
 };
-use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 
 use super::{Cache, Error, Provider, Request, Tools};
 use crate::history::{Message, Notification, NotificationKind, ToolDefinition as Definition};
@@ -55,29 +56,46 @@ pub(super) fn input_text(history: &[Message], at: usize) -> Option<Cow<'_, str>>
     Some(Cow::Owned(parts.join("\n")))
 }
 
-pub(super) async fn run<I: Send + 'static, T: Send + 'static>(
-    snapshot: impl FnOnce() -> I,
-    encode: impl FnOnce(I) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    static WORKER: Mutex<()> = Mutex::const_new(());
-    let guard = WORKER.lock().await;
-    let input = snapshot();
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        encode(input)
-    })
-    .await
-    .map_err(|error| Error::Failed {
-        code: "request_body_worker".into(),
-        message: format!("cannot prepare request body: {error}"),
-    })?
+#[derive(Clone)]
+pub(super) struct Workers(Arc<Semaphore>);
+
+impl Default for Workers {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(2)))
+    }
 }
 
-pub(super) async fn encode<T: Send + 'static>(
-    request: &Request<'_>,
-    encode: impl FnOnce(Snapshot) -> Result<T, Error> + Send + 'static,
-) -> Result<T, Error> {
-    run(|| Snapshot::new(request), encode).await
+impl Workers {
+    pub(super) async fn run<I: Send + 'static, T: Send + 'static>(
+        &self,
+        snapshot: impl FnOnce() -> I,
+        encode: impl FnOnce(I) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let guard = self
+            .0
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| Error::Interrupted(error.to_string()))?;
+        let input = snapshot();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            encode(input)
+        })
+        .await
+        .map_err(|error| Error::Failed {
+            code: "request_body_worker".into(),
+            message: format!("cannot prepare request body: {error}"),
+        })?
+    }
+
+    pub(super) async fn encode<T: Send + 'static>(
+        &self,
+        request: &Request<'_>,
+        encode: impl FnOnce(Snapshot) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        self.run(|| Snapshot::new(request), encode).await
+    }
 }
 
 pub(super) fn json_body(body: &impl serde::Serialize) -> Result<Vec<u8>, Error> {

@@ -6,7 +6,6 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     sync::Notify,
 };
-pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) struct Server {
     pub(crate) url: String,
     pub(crate) started: Arc<Notify>,

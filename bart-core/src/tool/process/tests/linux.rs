@@ -44,7 +44,8 @@ async fn the_jail_can_read_but_not_write_git_metadata() {
             live.progress(),
             std::time::Duration::from_secs(10),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(output.code, 0, "{output:?}");
         assert!(
             fs::read_to_string(&output.stdout_file.path)
@@ -93,7 +94,8 @@ async fn retention_child(root: &Path) {
         live.progress(),
         std::time::Duration::from_secs(10),
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(output.code, 0, "{output:?}");
     let retained_pid = fs::read_to_string(&output.stdout_file.path)
         .unwrap()

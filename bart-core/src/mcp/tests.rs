@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 use crate::tool::test_support::{TempDir, wait_until_dead};
@@ -18,7 +18,7 @@ fn registry(dir: &Path, env: &Value) -> Arc<Registry> {
         &config,
         crate::tool::test_support::place(dir, crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.join("auth.json")),
+        &Services::new(dir.join("auth.json")),
     )
 }
 
@@ -65,15 +65,16 @@ async fn a_missing_stdio_program_can_be_enabled_after_installation() {
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     tokio::time::timeout(Duration::from_secs(10), async {
         let error = mcp.find(Some("fx"), None).await.unwrap_err();
         assert!(error.contains("cannot run"), "{error}");
         std::fs::write(&program, format!("#!/usr/bin/env python3\n{FIXTURE}")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!toggle("fx", dir.path(), &mcp).await.unwrap().0);
-        assert!(toggle("fx", dir.path(), &mcp).await.unwrap().0);
+        assert!(toggle("fx", dir.path(), &mcp).await.unwrap().is_none());
+        assert!(mcp.names().is_empty());
+        assert!(toggle("fx", dir.path(), &mcp).await.unwrap().is_none());
         assert!(mcp.find(Some("fx"), None).await.unwrap().contains("echo"));
         mcp.close().await.unwrap();
     })
@@ -92,7 +93,7 @@ async fn an_unconfirmed_monitor_handshake_blocks_replacement_and_close_reports_i
         &config,
         place,
         &Client::new(),
-        &Store::new(dir.path().join("auth")),
+        &Services::new(dir.path().join("auth")),
     );
     let error = mcp.find(Some("fx"), None).await.unwrap_err();
     assert!(error.contains("process monitor exited"), "{error}");
@@ -161,7 +162,7 @@ fn dropping_stdio_outside_tokio_reaps_the_server() {
             },
             &crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
             &Client::new(),
-            &Store::new(dir.path().join("auth.json")),
+            &Services::new(dir.path().join("auth.json")),
             Arc::default(),
             &mut io,
         ))
@@ -190,7 +191,7 @@ async fn cancelled_stdio_connect_does_not_spawn_a_monitor() {
         },
         &crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
         Arc::default(),
         &mut io,
     )
@@ -292,8 +293,9 @@ async fn a_stdio_server_is_listed_described_called_and_stopped() {
 #[tokio::test]
 async fn errors_never_repeat_configured_secrets_or_reach_the_terminal_raw() {
     let dir = TempDir::new("mcp-secrets");
-    let store = Store::new(dir.path().join("auth.json"));
-    store
+    let services = Services::new(dir.path().join("auth.json"));
+    services
+        .store()
         .update(async |credentials| {
             let token = json!({
                 "access_token": "synthetic-oauth-access-token",
@@ -320,7 +322,7 @@ async fn errors_never_repeat_configured_secrets_or_reach_the_terminal_raw() {
         &secrets(
             "docs",
             Some(&config::resolve(&config::Entry::new(entry)).unwrap()),
-            &store,
+            &services,
         ),
     );
     assert!(
@@ -331,7 +333,7 @@ async fn errors_never_repeat_configured_secrets_or_reach_the_terminal_raw() {
         shown.contains("denied") && !shown.contains("abc123"),
         "{shown}"
     );
-    let huge = clean(&format!("cause: {}", "é".repeat(10_000)), &[]);
+    let huge = clean(&format!("cause: {}", "é".repeat(10_000)), &[] as &[&str]);
     assert!(huge.len() <= 4096 && huge.starts_with("<head>cause:") && huge.ends_with("é</tail>"));
     assert!(shown.ends_with("last diagnostic</tail>"));
     let multiline = clean(
@@ -409,7 +411,7 @@ async fn status_is_immediate_and_discovery_shares_a_deadline_without_stopping_qu
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     assert!(
         mcp.states()
@@ -595,7 +597,7 @@ async fn toggling_a_server_stops_or_starts_it_and_persists() {
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     let grandchild = mcp
         .call("fx", "spawn", Map::new())
@@ -621,9 +623,11 @@ async fn toggling_a_server_stops_or_starts_it_and_persists() {
             .disabled()
     );
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
-    let (enabled, warning) = toggle("fx", dir.path(), &mcp).await.unwrap();
-    assert!(!enabled);
-    assert!(warning.is_some(), "directory could not be opened for sync");
+    let warning = toggle("fx", dir.path(), &mcp).await.unwrap().unwrap();
+    assert!(
+        warning.contains("fx disabled") && warning.contains("durability"),
+        "{warning}"
+    );
     wait_until_dead(grandchild.as_str().unwrap()).await;
     assert!(mcp.names().is_empty(), "new sessions leave it out");
     assert!(mcp.catalog("fx").is_none());
@@ -632,10 +636,13 @@ async fn toggling_a_server_stops_or_starts_it_and_persists() {
     let saved = Config::load(&path(dir.path())).unwrap();
     assert!(saved.entries().next().unwrap().1.disabled());
 
-    let (enabled, warning) = toggle("fx", dir.path(), &mcp).await.unwrap();
+    let warning = toggle("fx", dir.path(), &mcp).await.unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(enabled);
-    assert!(warning.is_some());
+    let warning = warning.unwrap();
+    assert!(
+        warning.contains("fx enabled") && warning.contains("durability"),
+        "{warning}"
+    );
     assert!(mcp.call("fx", "echo", Map::new()).await.is_ok());
     assert!(
         !Config::load(&path(dir.path()))
@@ -676,7 +683,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             &config,
             crate::tool::test_support::place(&project, Confinement::Jailed(network)),
             &Client::new(),
-            &Store::new(dir.path().join("auth.json")),
+            &Services::new(dir.path().join("auth.json")),
         );
         let env = mcp
             .call("fx", "env", Map::new())
@@ -735,7 +742,7 @@ async fn jailed_stdio_servers_run_confined_with_their_environment() {
             &config,
             crate::tool::test_support::place(&project, Confinement::Unrestricted),
             &Client::new(),
-            &Store::new(dir.path().join("auth.json")),
+            &Services::new(dir.path().join("auth.json")),
         );
         context
             .reconfine(Confinement::Unrestricted, || Arc::clone(&replacement))
@@ -797,7 +804,7 @@ async fn network_off_disables_remote_servers_before_resolution_or_connection() {
         &config,
         crate::tool::test_support::place(dir.path(), Confinement::Jailed(Network::Off)),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     assert!(mcp.names().is_empty());
     let records = mcp.states();
@@ -893,7 +900,7 @@ async fn discovery_reports_a_server_that_failed_while_it_waited() {
         &config,
         crate::tool::test_support::place(dir.path(), crate::tool::Confinement::Unrestricted),
         &Client::new(),
-        &Store::new(dir.path().join("auth.json")),
+        &Services::new(dir.path().join("auth.json")),
     );
     mcp.find(Some("fx"), None).await.unwrap();
     let pid = std::fs::read_to_string(dir.path().join("pid"))
@@ -923,7 +930,7 @@ async fn discovery_reports_a_server_that_failed_while_it_waited() {
 #[tokio::test]
 async fn mcp_add_command_validates_without_panicking() {
     let dir = TempDir::new("mcp-add-validate");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let error = command(
         Command::Add(Add::Stdio {
             name: "empty".into(),
@@ -931,8 +938,9 @@ async fn mcp_add_command_validates_without_panicking() {
             args: Vec::new(),
             env: Vec::new(),
         }),
-        dir.path(),
-        &store,
+        &services,
+        || Ok(dir.path().to_owned()),
+        |_| {},
     )
     .await
     .unwrap_err();
@@ -945,8 +953,9 @@ async fn mcp_add_command_validates_without_panicking() {
             header: Vec::new(),
             bearer_token_env: None,
         }),
-        dir.path(),
-        &store,
+        &services,
+        || Ok(dir.path().to_owned()),
+        |_| {},
     )
     .await
     .unwrap_err();
@@ -959,8 +968,9 @@ async fn mcp_add_command_validates_without_panicking() {
             args: vec!["-V".into()],
             env: vec!["A=1".into()],
         }),
-        dir.path(),
-        &store,
+        &services,
+        || Ok(dir.path().to_owned()),
+        |_| {},
     )
     .await
     .unwrap();
@@ -971,12 +981,27 @@ async fn mcp_add_command_validates_without_panicking() {
             header: vec!["X-Test: ok".into()],
             bearer_token_env: Some("MCP_TOKEN".into()),
         }),
-        dir.path(),
-        &store,
+        &services,
+        || Ok(dir.path().to_owned()),
+        |_| {},
     )
     .await
     .unwrap();
-    let loaded = Config::load(&path(dir.path())).unwrap();
-    let names: Vec<&str> = loaded.entries().map(|(name, _)| name).collect();
-    assert_eq!(names, vec!["local", "remote"]);
+    let mut outputs = Vec::new();
+    command(
+        Command::List,
+        &services,
+        || panic!(),
+        |report| {
+            let Report::Output(text) = report else {
+                panic!("expected a listing")
+            };
+            outputs.push(text);
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs[0].starts_with("local: python3 -V"));
+    assert!(outputs[1].starts_with("remote: https://example.test/mcp"));
 }

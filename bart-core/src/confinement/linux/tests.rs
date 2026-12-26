@@ -138,16 +138,45 @@ async fn jail_launch_uses_path_tools_outside_the_project() {
 #[test]
 fn jail_rejects_ancestors_of_protected_credentials_before_launch() {
     let home = std::env::home_dir().unwrap();
-    assert!(super::super::check_jail(&home).is_err());
-    for (path, _) in protected_paths().unwrap() {
+    assert!(super::super::check_jail(&home, None).is_err());
+    for (path, _) in protected_paths(None).unwrap() {
         if let Some(parent) = path.ancestors().find(|path| path.is_dir()) {
             assert!(
-                super::super::check_jail(parent).is_err(),
+                super::super::check_jail(parent, None).is_err(),
                 "{}",
                 parent.display()
             );
         }
     }
+}
+
+#[test]
+fn explicit_runtime_roots_are_protected_through_symlinks() {
+    let dir = TempDir::new("runtime-roots");
+    let cwd = dir.path().canonicalize().unwrap();
+    let permanent = cwd.join("permanent");
+    let roots = super::super::Roots {
+        config: cwd.join("config"),
+        state: cwd.join("state"),
+        permanent: Some(permanent.clone()),
+    };
+    let confinement = super::super::Confinement::Jailed(Network::Off);
+    for (root, target) in [
+        (&roots.config, "settings"),
+        (&roots.state, "records"),
+        (&permanent, "retained"),
+    ] {
+        let target = cwd.join(target);
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root).unwrap();
+        let error = roots.check(&target, confinement).unwrap_err();
+        assert!(
+            error.contains("protected path") || error.contains("credential directory"),
+            "{error}"
+        );
+    }
+    let error = roots.check(&cwd, confinement).unwrap_err();
+    assert!(error.contains("protected path"), "{error}");
 }
 
 #[test]

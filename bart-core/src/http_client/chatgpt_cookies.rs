@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 use reqwest::{
@@ -9,47 +9,53 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, SET_COOKIE},
 };
 
-static JARS: LazyLock<RwLock<HashMap<String, Arc<Jar>>>> = LazyLock::new(RwLock::default);
+#[derive(Default)]
+pub(crate) struct Cookies(RwLock<HashMap<String, Arc<Jar>>>);
 
-pub(crate) fn header(account_id: &str, url: &Url) -> Option<HeaderValue> {
-    if !is_chatgpt_cookie_url(url) {
-        return None;
+impl Cookies {
+    pub(crate) fn header(&self, account_id: &str, url: &Url) -> Option<HeaderValue> {
+        if !is_chatgpt_cookie_url(url) {
+            return None;
+        }
+        let jar = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(account_id)
+            .cloned()?;
+        let mut cookies = jar.cookies(url)?;
+        cookies.set_sensitive(true);
+        Some(cookies)
     }
-    let jar = JARS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(account_id)
-        .cloned()?;
-    let mut cookies = jar.cookies(url)?;
-    cookies.set_sensitive(true);
-    Some(cookies)
-}
 
-pub(crate) fn store(account_id: &str, url: &Url, headers: &HeaderMap) {
-    if !is_chatgpt_cookie_url(url) {
-        return;
+    pub(crate) fn store(&self, account_id: &str, url: &Url, headers: &HeaderMap) {
+        if !is_chatgpt_cookie_url(url) {
+            return;
+        }
+        let allowed: Vec<&HeaderValue> = headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter(|header| is_allowed_set_cookie(header))
+            .collect();
+        if allowed.is_empty() {
+            return;
+        }
+        let jar = {
+            let mut jars = self
+                .0
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(jars.entry(account_id.to_owned()).or_default())
+        };
+        jar.set_cookies(&mut allowed.into_iter(), url);
     }
-    let allowed: Vec<&HeaderValue> = headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .filter(|header| is_allowed_set_cookie(header))
-        .collect();
-    if allowed.is_empty() {
-        return;
-    }
-    let jar = {
-        let mut jars = JARS
+
+    pub(crate) fn remove(&self, account_id: &str) {
+        self.0
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(jars.entry(account_id.to_owned()).or_default())
-    };
-    jar.set_cookies(&mut allowed.into_iter(), url);
-}
-
-pub(crate) fn remove(account_id: &str) {
-    JARS.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(account_id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(account_id);
+    }
 }
 
 fn is_chatgpt_cookie_url(url: &Url) -> bool {
@@ -93,6 +99,7 @@ mod tests {
 
     #[test]
     fn allowlists_and_isolates_infrastructure_cookies_per_account() {
+        let cookies = Cookies::default();
         let provider =
             crate::provider::Provider::named("chatgpt", std::path::Path::new("")).unwrap();
         let url = provider.endpoint().unwrap();
@@ -109,26 +116,27 @@ mod tests {
             SET_COOKIE,
             HeaderValue::from_static("__Secure-next-auth.session-token=secret; Path=/; Secure"),
         );
-        store("acct-cookie-a", url, &headers);
+        cookies.store("acct-cookie-a", url, &headers);
 
-        let value = header("acct-cookie-a", url).unwrap();
+        let value = cookies.header("acct-cookie-a", url).unwrap();
         assert!(value.is_sensitive());
+        assert!(Cookies::default().header("acct-cookie-a", url).is_none());
         let mut pairs: Vec<_> = value.to_str().unwrap().split("; ").collect();
         pairs.sort_unstable();
         assert_eq!(pairs, ["__cflb=edge1", "__oailb=route1"]);
 
-        assert_eq!(header("acct-cookie-b", url), None);
+        assert_eq!(cookies.header("acct-cookie-b", url), None);
 
         let mut insecure = url.clone();
         insecure.set_scheme("http").unwrap();
-        assert_eq!(header("acct-cookie-a", &insecure), None);
+        assert_eq!(cookies.header("acct-cookie-a", &insecure), None);
         let mut unrelated = url.clone();
         for host in [
             "fixture.invalid".into(),
             format!("unrelated{}", url.host_str().unwrap()),
         ] {
             unrelated.set_host(Some(&host)).unwrap();
-            assert_eq!(header("acct-cookie-a", &unrelated), None);
+            assert_eq!(cookies.header("acct-cookie-a", &unrelated), None);
         }
 
         let mut clear = HeaderMap::new();
@@ -136,13 +144,13 @@ mod tests {
             SET_COOKIE,
             HeaderValue::from_static("__oailb=; Path=/backend-api; Max-Age=0; Secure"),
         );
-        store("acct-cookie-a", url, &clear);
+        cookies.store("acct-cookie-a", url, &clear);
         assert_eq!(
-            header("acct-cookie-a", url),
+            cookies.header("acct-cookie-a", url),
             Some(HeaderValue::from_static("__cflb=edge1"))
         );
 
-        remove("acct-cookie-a");
-        assert_eq!(header("acct-cookie-a", url), None);
+        cookies.remove("acct-cookie-a");
+        assert_eq!(cookies.header("acct-cookie-a", url), None);
     }
 }

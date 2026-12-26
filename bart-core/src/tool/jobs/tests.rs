@@ -1,4 +1,5 @@
 use super::*;
+use crate::history::AgentOutcome;
 
 #[tokio::test(start_paused = true)]
 async fn cleanup_deadline_does_not_claim_reserved_scopes_stopped() {
@@ -37,10 +38,11 @@ async fn finished_jobs_keep_their_result_when_background_jobs_are_released() {
         .unwrap();
     assert_eq!(context.jobs.settled().await, Cleanup::Settled);
     context.jobs.keep_background().await.unwrap();
-    assert_eq!(
-        context.jobs.snapshot(started.id, &context).await.unwrap()["returncode"],
-        7
-    );
+    let Snapshot::Finished(result) = context.jobs.snapshot(started.id, &context).await.unwrap()
+    else {
+        panic!("job still running");
+    };
+    assert_eq!(result.code, 7);
     let notices = context.jobs.take_notifications();
     assert!(notices.iter().any(|notice| matches!(notice.kind,
         NotificationKind::JobFinished { id, .. } if id == started.id)));
@@ -207,14 +209,14 @@ fn match_excerpt_preserves_late_and_oversized_matches_within_200_bytes() {
 async fn agent_results_arrive_in_full_without_using_process_slots() {
     let jobs = Jobs::after(0);
     for id in 1..=4 {
-        jobs.agent_event(
+        jobs.post(Notice::reply(
             ("tester", "generation"),
             id,
             AgentOutcome::Completed,
             None,
             &"界".repeat(2000),
             id == 4,
-        );
+        ));
     }
     assert_eq!(jobs.running_count(), 0);
     jobs.dismiss_finished(&[1, 2, 3, 4]);
@@ -255,14 +257,14 @@ async fn mixed_batch_shares_one_budget_and_preserves_unrecoverable_output() {
     context.artifacts.exhaust_quota();
     let unsaved = start_script(&context, "printf '%03072dANSWER\\n' 0", None).await;
     assert_eq!(context.jobs.settled().await, Cleanup::Settled);
-    context.jobs.agent_event(
+    context.jobs.post(Notice::reply(
         ("review", "gen"),
         1,
         AgentOutcome::Completed,
         None,
         "reviewed",
         false,
-    );
+    ));
     assert!(context.jobs.agent_wake());
     let mut notes = context.jobs.take_notifications();
     assert!(notes.pop().unwrap().text.contains("reviewed"));
@@ -344,7 +346,8 @@ async fn adopted_command_retains_the_real_tail_across_exit_and_descendant_output
             live.progress(),
             std::time::Duration::from_secs(10),
         )
-        .await;
+        .await
+        .unwrap();
     let job_id = result.adopted.expect("adopted job");
     std::fs::write(dir.path().join("release"), "").unwrap();
     assert_eq!(context.jobs.settled().await, Cleanup::Settled);
@@ -413,10 +416,12 @@ async fn a_failed_raw_stream_preserves_program_diagnostics_and_the_saved_log() {
     assert!(!note.text.contains("stdout incomplete"));
     assert!(!note.text.contains("log unavailable"));
     assert!(!note.text.contains("cannot save stream"));
-    let snapshot = context.jobs.snapshot(id, &context).await.unwrap();
-    assert_eq!(snapshot["returncode"], 4);
-    assert!(snapshot["stderr_file"]["incomplete"].is_string());
-    assert_eq!(snapshot["output_file"]["completeness"], "complete");
+    let Snapshot::Finished(result) = context.jobs.snapshot(id, &context).await.unwrap() else {
+        panic!("job still running");
+    };
+    assert_eq!(result.code, 4);
+    assert!(result.stderr_file.incomplete.is_some());
+    assert!(result.output_file.is_complete());
 }
 
 #[tokio::test]

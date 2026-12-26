@@ -12,14 +12,14 @@ fn sh(script: &str, dir: &Path) -> Vec<String> {
 const ENDPOINT: &str = "https://fixture.invalid/v1";
 
 async fn resolve(
-    store: &Store,
+    services: &Services,
     name: &str,
     endpoint: &str,
     argv: &[String],
     current: impl Fn(&Binding) -> bool,
 ) -> Result<Issued, IssueError> {
     super::resolve(
-        store,
+        services,
         name,
         &Binding {
             endpoint: endpoint.into(),
@@ -39,12 +39,13 @@ async fn verify(argv: &[String]) -> Result<(), String> {
             argv: argv.to_vec().try_into()?,
         },
     }
-    .verify()
+    .material(&crate::tool::test_support::executable())
     .await
+    .map(drop)
 }
 
-async fn issue(store: &Store, argv: &[String]) -> Result<Issued, IssueError> {
-    resolve(store, "test", ENDPOINT, argv, |_| true).await
+async fn issue(services: &Services, argv: &[String]) -> Result<Issued, IssueError> {
+    resolve(services, "test", ENDPOINT, argv, |_| true).await
 }
 
 fn runs(dir: &Path) -> usize {
@@ -54,8 +55,9 @@ fn runs(dir: &Path) -> usize {
         .count()
 }
 
-async fn save(store: &Store, credential: Credential) {
-    store
+async fn save(services: &Services, credential: Credential) {
+    services
+        .store()
         .update(async |credentials| {
             credentials.providers.insert("test".into(), credential);
             Ok(())
@@ -67,13 +69,13 @@ async fn save(store: &Store, credential: Credential) {
 #[tokio::test]
 async fn shared_cache_rejects_only_the_issued_generation_even_for_identical_keys() {
     let dir = TempDir::new("key-command-cache");
-    let store = Store::new(dir.path().join("auth.json"));
-    let clone = store.clone();
+    let services = Services::new(dir.path().join("auth.json"));
+    let clone = services.clone();
     let argv = sh(
         r#"echo run >> "$1/runs"; printf '  same-key\n'"#,
         dir.path(),
     );
-    let (first, old) = tokio::try_join!(issue(&store, &argv), issue(&clone, &argv)).unwrap();
+    let (first, old) = tokio::try_join!(issue(&services, &argv), issue(&clone, &argv)).unwrap();
     assert_eq!(first.material(), &Material::Key(Secret("same-key".into())));
     assert_eq!(old.material(), first.material());
     assert_eq!(runs(dir.path()), 1);
@@ -84,7 +86,7 @@ async fn shared_cache_rejects_only_the_issued_generation_even_for_identical_keys
     assert_eq!(runs(dir.path()), 2);
     old.reject();
     assert_eq!(
-        issue(&store, &argv).await.unwrap().material(),
+        issue(&services, &argv).await.unwrap().material(),
         fresh.material()
     );
     assert_eq!(runs(dir.path()), 2);
@@ -93,9 +95,9 @@ async fn shared_cache_rejects_only_the_issued_generation_even_for_identical_keys
 #[tokio::test]
 async fn concurrent_resolvers_share_one_failure_but_a_later_call_runs_again() {
     let dir = TempDir::new("key-command-shared-failure");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let argv = sh(r#"echo run >> "$1/runs"; exit 3"#, dir.path());
-    let outcomes = futures_util::future::join_all((0..6).map(|_| issue(&store, &argv))).await;
+    let outcomes = futures_util::future::join_all((0..6).map(|_| issue(&services, &argv))).await;
     assert_eq!(runs(dir.path()), 1);
     for outcome in outcomes {
         assert_eq!(
@@ -103,14 +105,14 @@ async fn concurrent_resolvers_share_one_failure_but_a_later_call_runs_again() {
             "credential command `sh` exited with status 3"
         );
     }
-    assert!(issue(&store, &argv).await.is_err());
+    assert!(issue(&services, &argv).await.is_err());
     assert_eq!(runs(dir.path()), 2);
 }
 
 #[tokio::test]
 async fn a_stale_flight_never_publishes_or_caches_the_key() {
     let dir = TempDir::new("key-command-stale-flight");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let argv = sh(
         r#"echo run >> "$1/runs"
         touch "$1/started"
@@ -119,8 +121,8 @@ async fn a_stale_flight_never_publishes_or_caches_the_key() {
         dir.path(),
     );
     let current = std::cell::Cell::new(true);
-    let leader = resolve(&store, "test", ENDPOINT, &argv, |_| current.get());
-    let waiter = issue(&store, &argv);
+    let leader = resolve(&services, "test", ENDPOINT, &argv, |_| current.get());
+    let waiter = issue(&services, &argv);
     let change = async {
         let started = dir.path().join("started");
         let key = dir.path().join("key");
@@ -143,10 +145,10 @@ async fn a_stale_flight_never_publishes_or_caches_the_key() {
 
     fs::write(dir.path().join("key"), "fresh-key").unwrap();
     assert_eq!(
-        issue(&store, &argv).await.unwrap().material(),
+        issue(&services, &argv).await.unwrap().material(),
         &Material::Key(Secret("fresh-key".into()))
     );
-    let cached = resolve(&store, "test", ENDPOINT, &argv, |_| current.get()).await;
+    let cached = resolve(&services, "test", ENDPOINT, &argv, |_| current.get()).await;
     assert!(matches!(cached, Err(IssueError::StaleBinding)));
     assert_eq!(runs(dir.path()), 2);
 }
@@ -155,8 +157,8 @@ async fn a_stale_flight_never_publishes_or_caches_the_key() {
 async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot() {
     let dir = TempDir::new("key-command-replaced");
     let path = dir.path().join("auth.json");
-    let store = Store::new(path.clone());
-    let writer = Store::new(path);
+    let services = Services::new(path.clone());
+    let writer = Services::new(path);
     let argv = sh(r#"echo run >> "$1/runs"; echo key"#, dir.path());
     let command = Credential::Bound(Binding {
         endpoint: ENDPOINT.into(),
@@ -165,8 +167,8 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
         },
     });
     save(&writer, command.clone()).await;
-    store.load().unwrap();
-    issue(&store, &argv).await.unwrap();
+    services.store().load().unwrap();
+    issue(&services, &argv).await.unwrap();
     save(
         &writer,
         Credential::ApiKey {
@@ -175,11 +177,11 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
     )
     .await;
     assert!(matches!(
-        store.load().unwrap().providers["test"],
+        services.store().load().unwrap().providers["test"],
         Credential::ApiKey { .. }
     ));
     save(&writer, command).await;
-    issue(&store, &argv).await.unwrap();
+    issue(&services, &argv).await.unwrap();
     assert_eq!(runs(dir.path()), 2);
 
     let changed = sh("echo different-key", dir.path());
@@ -193,9 +195,9 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
         }),
     )
     .await;
-    store.load().unwrap();
+    services.store().load().unwrap();
     assert_eq!(
-        issue(&store, &changed).await.unwrap().material(),
+        issue(&services, &changed).await.unwrap().material(),
         &Material::Key(Secret("different-key".into()))
     );
 }
@@ -203,8 +205,8 @@ async fn store_read_forgets_a_replaced_command_and_argv_changes_start_a_new_slot
 #[tokio::test]
 async fn saving_a_different_endpoint_evicts_the_cached_key_without_a_read() {
     let dir = TempDir::new("key-command-saved");
-    let store = Store::new(dir.path().join("auth.json"));
-    let writer = store.clone();
+    let services = Services::new(dir.path().join("auth.json"));
+    let writer = services.store().clone();
     let argv = sh(r#"echo run >> "$1/runs"; echo key"#, dir.path());
     let mut credentials = Credentials::default();
     let command = Credential::Bound(Binding {
@@ -215,7 +217,7 @@ async fn saving_a_different_endpoint_evicts_the_cached_key_without_a_read() {
     });
     credentials.providers.insert("test".into(), command.clone());
     writer.lock().await.unwrap().save(&credentials).unwrap();
-    issue(&store, &argv).await.unwrap();
+    issue(&services, &argv).await.unwrap();
     assert_eq!(runs(dir.path()), 1);
 
     credentials.providers.insert(
@@ -230,14 +232,14 @@ async fn saving_a_different_endpoint_evicts_the_cached_key_without_a_read() {
     writer.lock().await.unwrap().save(&credentials).unwrap();
     credentials.providers.insert("test".into(), command);
     writer.lock().await.unwrap().save(&credentials).unwrap();
-    issue(&store, &argv).await.unwrap();
+    issue(&services, &argv).await.unwrap();
     assert_eq!(runs(dir.path()), 2);
 }
 
 #[tokio::test]
 async fn neither_login_nor_resolution_discloses_child_diagnostics() {
     let dir = TempDir::new("key-command-diagnostics");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let argv = sh(
         r#"if [ -f "$1/ready" ]; then echo key; exit; fi
         echo stdout-secret
@@ -248,11 +250,11 @@ async fn neither_login_nor_resolution_discloses_child_diagnostics() {
     );
     let login = verify(&argv).await.unwrap_err().to_string();
     assert_eq!(login, "credential command `sh` exited with status 3");
-    let runtime = issue(&store, &argv).await.unwrap_err().to_string();
+    let runtime = issue(&services, &argv).await.unwrap_err().to_string();
     assert_eq!(runtime, "credential command `sh` exited with status 3");
     fs::write(dir.path().join("ready"), "").unwrap();
     assert_eq!(
-        issue(&store, &argv).await.unwrap().material(),
+        issue(&services, &argv).await.unwrap().material(),
         &Material::Key(Secret("key".into()))
     );
 }
@@ -273,7 +275,12 @@ async fn login_rejects_invalid_commands_and_reports_why_a_helper_produced_no_key
             let Credential::Bound(binding) = serde_json::from_value(wire).unwrap() else {
                 panic!("expected a bound credential");
             };
-            assert!(binding.verify().await.is_err());
+            assert!(
+                binding
+                    .material(&crate::tool::test_support::executable())
+                    .await
+                    .is_err()
+            );
         }
     }
     let output = verify(&sh("echo empty-vault >&2", dir.path()))
@@ -293,14 +300,14 @@ async fn runtime_reports_only_known_exec_diagnostics() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = TempDir::new("key-command-exec");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let path = dir.path().join("key-command");
     let argv = [path.to_str().unwrap().to_owned()];
-    let missing = issue(&store, &argv).await.unwrap_err().to_string();
+    let missing = issue(&services, &argv).await.unwrap_err().to_string();
     assert!(missing.ends_with("cannot run: not found"), "{missing}");
     fs::write(&path, "#!/bin/sh\necho key").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    let denied = issue(&store, &argv).await.unwrap_err().to_string();
+    let denied = issue(&services, &argv).await.unwrap_err().to_string();
     assert!(
         denied.ends_with("cannot run: permission denied"),
         "{denied}"
@@ -310,7 +317,7 @@ async fn runtime_reports_only_known_exec_diagnostics() {
         "echo 'bart: cannot execute detached process: private detail' >&2; exit 127",
         dir.path(),
     );
-    let err = issue(&store, &spoofed).await.unwrap_err().to_string();
+    let err = issue(&services, &spoofed).await.unwrap_err().to_string();
     assert_eq!(err, "credential command `sh` exited with status 127");
 }
 
@@ -370,17 +377,17 @@ async fn timeout_and_oversized_stdout_kill_the_group() {
 #[tokio::test]
 async fn cancelling_a_resolution_kills_the_group_and_allows_another_run() {
     let dir = TempDir::new("key-command-cancel");
-    let store = Store::new(dir.path().join("auth.json"));
+    let services = Services::new(dir.path().join("auth.json"));
     let argv = sh(
         r#"if [ -f "$1/pid" ]; then echo key; exit; fi; sleep 60 & echo $! > "$1/pid"; wait"#,
         dir.path(),
     );
     let running = {
-        let (store, argv) = (store.clone(), argv.clone());
-        tokio::spawn(async move { issue(&store, &argv).await })
+        let (services, argv) = (services.clone(), argv.clone());
+        tokio::spawn(async move { issue(&services, &argv).await })
     };
     let pid = descendant(dir.path()).await;
-    let (issued, ()) = tokio::join!(issue(&store, &argv), async {
+    let (issued, ()) = tokio::join!(issue(&services, &argv), async {
         running.abort();
         assert!(running.await.unwrap_err().is_cancelled());
     },);

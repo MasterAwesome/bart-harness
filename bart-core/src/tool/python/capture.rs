@@ -20,8 +20,8 @@ pub(super) struct Earlier {
 }
 
 pub(super) struct EarlierNotes {
-    pub(super) cell: u64,
-    pub(super) notes: String,
+    cell: u64,
+    notes: String,
 }
 
 pub(super) struct Capture {
@@ -43,6 +43,22 @@ impl Capture {
             effects,
             stream: live.progress().stream(),
         })
+    }
+
+    pub(super) fn inherit(&mut self, earlier: Earlier) -> EarlierNotes {
+        self.collector.line(earlier.prefix().trim_end_matches('\n'));
+        self.collector
+            .line(&format!(r#"<cell id="{}" part="result"/>"#, self.cell));
+        let output = *earlier.output;
+        self.effects.jobs = output.jobs;
+        self.effects.waited_jobs = output.waited_jobs;
+        self.effects.media = output.media;
+        self.effects.generated = output.generated;
+        self.effects.diffs = output.diffs;
+        EarlierNotes {
+            cell: earlier.cell,
+            notes: output.notes,
+        }
     }
 
     pub(super) fn continuation(files: CellFiles, processes: u32, live: &Run) -> Box<Self> {
@@ -237,7 +253,7 @@ fn result_notes(
 }
 
 impl Earlier {
-    pub(super) fn prefix(&self) -> String {
+    fn prefix(&self) -> String {
         let prefix = &self.output.text[..self.output.prefix_len.unwrap_or(self.output.text.len())];
         if self.continued {
             return prefix.to_owned();
@@ -294,13 +310,16 @@ impl ProcessSummaries {
         }
     }
 
-    pub(super) fn push(
-        &mut self,
-        summary: serde_json::Value,
-        reference: CommandName,
-        result: &crate::tool::process::ProgramResult,
-    ) {
-        self.record.write(&summary);
+    fn push(&mut self, reference: CommandName, result: &crate::tool::process::ProgramResult) {
+        match reference {
+            CommandName::Job(_) => {
+                if result.code != 0 {
+                    self.note(reference, &reference.attributes(result.outcome), None);
+                }
+                return;
+            }
+            CommandName::Process { call, .. } => self.record.write(call, result),
+        }
         let details = result.details();
         if result.outcome != crate::history::JobOutcome::Exit(0)
             || result.timed_out
@@ -321,12 +340,7 @@ impl ProcessSummaries {
         }
     }
 
-    pub(super) fn note(
-        &mut self,
-        reference: CommandName,
-        attributes: &str,
-        details: Option<String>,
-    ) {
+    fn note(&mut self, reference: CommandName, attributes: &str, details: Option<String>) {
         let tag = match reference {
             CommandName::Process { .. } => "run",
             CommandName::Job(_) => "job",
@@ -380,16 +394,34 @@ impl ProcessSummaries {
 pub(super) struct Effects {
     pub(super) process_summaries: ProcessSummaries,
     pub(super) processes: u32,
-    pub(super) jobs: Vec<u32>,
-    pub(super) launched: Vec<u32>,
-    pub(super) waited_jobs: Vec<u32>,
-    pub(super) media: Vec<InlineMedia>,
+    jobs: Vec<u32>,
+    launched: Vec<u32>,
+    waited_jobs: Vec<u32>,
+    media: Vec<InlineMedia>,
     pub(super) generated: Vec<crate::history::Media>,
     pub(super) changed: Vec<String>,
     pub(super) diffs: Vec<Diff>,
 }
 
 impl Effects {
+    pub(super) fn launched(&mut self, id: u32) {
+        self.jobs.push(id);
+        self.launched.push(id);
+    }
+
+    pub(super) fn command(
+        &mut self,
+        name: CommandName,
+        result: &crate::tool::process::ProgramResult,
+    ) {
+        match name {
+            CommandName::Process { .. } => self.jobs.extend(result.adopted),
+            CommandName::Job(id) if self.waited_jobs.contains(&id) => return,
+            CommandName::Job(id) => self.waited_jobs.push(id),
+        }
+        self.process_summaries.push(name, result);
+    }
+
     pub(super) fn attach(&mut self, file: InlineMedia) -> Result<(), String> {
         let bytes = self
             .media

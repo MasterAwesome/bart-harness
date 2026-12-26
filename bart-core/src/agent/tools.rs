@@ -2,32 +2,18 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{Error, Event, Reporter, ReviewReporter, Session};
+use super::{Error, Event, Reporter, Session};
 use crate::{
     approval::Mode,
     history::{Message, ToolCall, ToolResult},
     tool::{self, Output},
 };
 
-pub(super) struct Receipt {
-    call: ToolCall,
-    result: Arc<ToolResult>,
-}
-
-impl Receipt {
-    pub(super) fn event(&self) -> Event<'_> {
-        Event::ToolFinished {
-            call: &self.call,
-            result: &self.result,
-        }
-    }
-}
-
 impl Session {
     pub(super) async fn run_calls(
         &mut self,
         require_receipts: bool,
-        on_event: &mut impl Reporter,
+        on_event: &mut dyn Reporter,
     ) -> Result<(), Error> {
         let settings = self.routing.settings();
         let route = settings.provider.media_route(&settings.model);
@@ -44,7 +30,7 @@ impl Session {
                     if !skipped.is_empty() {
                         self.publish(skipped, None, on_event).await;
                     }
-                    return Err(Error::Model(error));
+                    return Err(error);
                 }
             }
         }
@@ -66,8 +52,9 @@ impl Session {
         call: ToolCall,
         route: [u8; 32],
         stopped: bool,
-        on_event: &mut impl Reporter,
-    ) -> Result<bool, crate::provider::Error> {
+        on_event: &mut dyn Reporter,
+    ) -> Result<bool, Error> {
+        on_event.check()?;
         let cancellation = self.routing.transport.admit(&call).await?;
         let code = call.arguments.get("code").and_then(Value::as_str);
         let mut live = self
@@ -79,6 +66,7 @@ impl Session {
             live: live.id(),
         });
         on_event.flush().await;
+        on_event.check()?;
         let (mut output, stop) = {
             let execute = self.execute(&call, &live, stopped, on_event);
             if let Some(cancellation) = cancellation {
@@ -121,15 +109,12 @@ impl Session {
             cell: output.cell,
             notes: output.notes,
         });
-        let completed = Receipt {
-            call,
-            result: Arc::clone(&result),
-        };
         let mut messages = Vec::with_capacity(1 + attachments.len());
         messages.push(Message::ToolResult(Arc::clone(&result)));
         messages.extend(attachments.into_iter().map(Message::Media));
-        self.publish(messages, Some(completed), on_event).await;
+        self.publish(messages, Some(call), on_event).await;
         on_event.flush().await;
+        on_event.check()?;
         self.routing.transport.answer(&result).await?;
         Ok(stop)
     }
@@ -139,7 +124,7 @@ impl Session {
         call: &ToolCall,
         live: &tool::Run,
         stopped: bool,
-        on_event: &mut impl Reporter,
+        on_event: &mut dyn Reporter,
     ) -> (Output, bool) {
         if let Err(error) = Self::check_history_size(self.journal.bytes()) {
             return (
@@ -166,7 +151,7 @@ impl Session {
         let mut report = ReviewReporter { reporter: on_event };
         let mut gate = crate::approval::Gate {
             client: &self.routing.client,
-            store: &self.routing.store,
+            services: &self.routing.services,
             state: &mut self.reviewer,
             record: &mut self.journal,
             interactive: self.interactive_approvals,
@@ -176,5 +161,25 @@ impl Session {
         };
         let output = tool::run(call, &self.context, live, needs_gate.then_some(&mut gate)).await;
         (output, gate.stopped)
+    }
+}
+
+struct ReviewReporter<'a> {
+    reporter: &'a mut dyn Reporter,
+}
+impl crate::approval::Report for ReviewReporter<'_> {
+    fn failed(&self) -> bool {
+        self.reporter.failed()
+    }
+
+    fn notice(&mut self, notice: crate::approval::Notice<'_>) {
+        self.reporter.event(match notice {
+            crate::approval::Notice::Review(review) => Event::Review(review),
+            crate::approval::Notice::Ask(answer) => Event::Approval(answer),
+            crate::approval::Notice::RecordingStopped(reason) => Event::RecordingStopped(reason),
+        });
+    }
+    fn flush(&mut self) -> futures_util::future::BoxFuture<'_, ()> {
+        self.reporter.flush()
     }
 }

@@ -11,7 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{Address, Directory, Post, Result, Worker};
-use crate::agent::supervisor::{BoardCursor, BoardPage, BoardPost, BoardTask};
+use crate::agent::supervisor::{BoardCursor, BoardPage, BoardPost, BoardTask, BoardTaskState};
 
 const FILE: &str = "swarm.sqlite3";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -598,6 +598,22 @@ pub(super) fn read(db: &Connection, after: i64, limit: u8, topic: Option<&str>) 
     Ok(Value::Array(result))
 }
 
+impl rusqlite::types::FromSql for BoardTaskState {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let label = value.as_str()?;
+        [
+            Self::Queued,
+            Self::Running,
+            Self::Completed,
+            Self::Failed,
+            Self::Stopped,
+        ]
+        .into_iter()
+        .find(|state| state.label() == label)
+        .ok_or_else(|| rusqlite::types::FromSqlError::Other("unknown board task state".into()))
+    }
+}
+
 fn task_query(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
     db.prepare("SELECT id,agent,state,urgent FROM tasks WHERE message=? ORDER BY id")
 }
@@ -655,7 +671,7 @@ pub(super) fn tasks(
             "id":r.get::<_,i64>(0)?,
             "message":r.get::<_,i64>(1)?,
             "agent":r.get::<_,Option<String>>(2)?,
-            "state":r.get::<_,String>(3)?,
+            "state":r.get::<_,BoardTaskState>(3)?,
             "urgent":r.get::<_,bool>(4)?,
             "result":r.get::<_,Option<String>>(5)?,
         }))

@@ -15,9 +15,10 @@ use tokio_tungstenite::{
 
 use super::super::{Cache, Kind, Provider, Request, Tools, Transport, mock::completed, responses};
 use crate::{
-    auth::{Credential, Store},
+    auth::Credential,
     history::{Assistant, Media, Message, ToolResult},
     preferences::InputMode,
+    runtime::Services,
 };
 
 type Frames = Arc<Mutex<Vec<(usize, Value)>>>;
@@ -28,13 +29,14 @@ fn provider(origin: &str) -> Provider {
     }
 }
 
-async fn save_account(store: &Store, account: &str) {
+async fn save_account(services: &Services, account: &str) {
     let credential: Credential =
         serde_json::from_value(json!({"type":"chatgpt", "access":"local-test-access",
         "refresh":"local-test-refresh", "expires_at":i64::MAX, "account_id":account,
         "residency":null, "installation_id":"5b0f3c1e-7a2d-4e8b-9c61-2f4d8a7e9b13"}))
         .unwrap();
-    store
+    services
+        .store()
         .update(async |credentials| {
             credentials.providers.insert("chatgpt".into(), credential);
             Ok(())
@@ -307,8 +309,8 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account-A").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account-A").await;
     let path = dir.path().join("image.png");
     std::fs::write(&path, crate::history::test_support::PNG).unwrap();
     let image = Message::Media(Media {
@@ -331,7 +333,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
         let mut request = request(&provider, history);
         request.reasoning_effort = effort;
         transport
-            .stream(&client, &store, &request, |_: super::Delta<'_>| {}, None)
+            .stream(&client, &services, &request, |_: super::Delta<'_>| {}, None)
             .await
             .unwrap()
     };
@@ -347,7 +349,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     transport.begin_turn().await.unwrap();
     let mut history = vec![user("tool")];
     transport
-        .prewarm(&client, &store, &request(&provider, &history))
+        .prewarm(&client, &services, &request(&provider, &history))
         .await
         .unwrap();
     let called = stream(&history, None).await;
@@ -409,7 +411,7 @@ async fn continuation_sends_only_appended_input_and_resets_on_any_doubt() {
     }
 
     rewritten.extend([Message::Assistant(again), user("switched")]);
-    save_account(&store, "account-B").await;
+    save_account(&services, "account-B").await;
     stream(&rewritten, Some("high")).await;
     let frames = frames.lock().unwrap();
     let connections: Vec<_> = frames.iter().map(|(connection, _)| *connection).collect();
@@ -516,13 +518,13 @@ async fn proxy_child() {
     let history = [Message::User("hello".into())];
     let request = request(&provider, &history);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
     let transport = Transport::default();
     let client = crate::http_client::new().unwrap();
-    let _ = transport.prewarm(&client, &store, &request).await;
+    let _ = transport.prewarm(&client, &services, &request).await;
     let _ = transport
-        .stream(&client, &store, &request, |_: super::Delta<'_>| {}, None)
+        .stream(&client, &services, &request, |_: super::Delta<'_>| {}, None)
         .await;
 }
 
@@ -569,13 +571,13 @@ async fn websocket_error_event_with_context_overflow_classifies_as_overflow() {
     let history = [Message::User("hello".into())];
     let request = request(&provider, &history);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
     let transport = Transport::default();
     let error = transport
         .stream(
             &crate::http_client::new().unwrap(),
-            &store,
+            &services,
             &request,
             |_: super::Delta<'_>| {},
             None,
@@ -623,13 +625,13 @@ async fn websocket_upgrade_refusal_without_content_length_and_many_headers_prese
     let history = [Message::User("hello".into())];
     let request = request(&provider, &history);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
     let transport = Transport::default();
     let error = transport
         .stream(
             &crate::http_client::new().unwrap(),
-            &store,
+            &services,
             &request,
             |_: super::Delta<'_>| {},
             None,
@@ -683,13 +685,13 @@ async fn truncated_websocket_upgrade_refusal_does_not_trigger_context_overflow()
     let history = [Message::User("hello".into())];
     let request = request(&provider, &history);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
     let transport = Transport::default();
     let error = transport
         .stream(
             &crate::http_client::new().unwrap(),
-            &store,
+            &services,
             &request,
             |_: super::Delta<'_>| {},
             None,
@@ -760,13 +762,13 @@ async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode()
     let history = [Message::User("hello".into())];
     let request = request(&provider, &history);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
     let transport = Transport::default();
     let error = transport
         .stream(
             &crate::http_client::new().unwrap(),
-            &store,
+            &services,
             &request,
             |_: super::Delta<'_>| {},
             None,
@@ -906,12 +908,12 @@ async fn startup_prewarm_turn_state_survives_first_turn_and_resets_next_turn() {
     let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account-prewarm").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account-prewarm").await;
 
     let prewarm_req = request(&provider, &[]);
     transport
-        .prewarm(&client, &store, &prewarm_req)
+        .prewarm(&client, &services, &prewarm_req)
         .await
         .unwrap();
     transport.begin_turn().await.unwrap();
@@ -919,7 +921,7 @@ async fn startup_prewarm_turn_state_survives_first_turn_and_resets_next_turn() {
     transport
         .stream(
             &client,
-            &store,
+            &services,
             &request(&provider, &history),
             |_: super::Delta<'_>| {},
             None,
@@ -931,7 +933,7 @@ async fn startup_prewarm_turn_state_survives_first_turn_and_resets_next_turn() {
     transport
         .stream(
             &client,
-            &store,
+            &services,
             &request(&provider, &history2),
             |_: super::Delta<'_>| {},
             None,
@@ -1026,8 +1028,8 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
     let client = crate::http_client::new().unwrap();
     let transport = Transport::default();
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::new(dir.path().join("auth.json"));
-    save_account(&store, "account-http").await;
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account-http").await;
 
     let history = [Message::User("hello".into())];
     let mut req = request(&provider, &history);
@@ -1036,16 +1038,16 @@ async fn http_fallback_replays_turn_state_header_and_resets_between_turns() {
 
     transport.begin_turn().await.unwrap();
     transport
-        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .stream(&client, &services, &req, |_: super::Delta<'_>| {}, None)
         .await
         .unwrap();
     transport
-        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .stream(&client, &services, &req, |_: super::Delta<'_>| {}, None)
         .await
         .unwrap();
     transport.begin_turn().await.unwrap();
     transport
-        .stream(&client, &store, &req, |_: super::Delta<'_>| {}, None)
+        .stream(&client, &services, &req, |_: super::Delta<'_>| {}, None)
         .await
         .unwrap();
 
@@ -1369,27 +1371,18 @@ async fn websocket_downgrades_and_caches_unsupported_quality_options() {
         }))
         .unwrap(),
     );
+    let context = crate::provider::http::Context {
+        client: &client,
+        resources: &crate::provider::Resources::default(),
+        credential: Some(&cred),
+    };
     let mut ignore = |_: super::Delta<'_>| {};
     route
-        .send(
-            provider.http().unwrap(),
-            &client,
-            Some(&cred),
-            &req,
-            &mut ignore,
-            None,
-        )
+        .send(provider.http().unwrap(), context, &req, &mut ignore, None)
         .await
         .unwrap();
     route
-        .send(
-            provider.http().unwrap(),
-            &client,
-            Some(&cred),
-            &req,
-            &mut ignore,
-            None,
-        )
+        .send(provider.http().unwrap(), context, &req, &mut ignore, None)
         .await
         .unwrap();
 
