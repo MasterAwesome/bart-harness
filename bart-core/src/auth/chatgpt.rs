@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url};
@@ -7,7 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, time};
 
-use super::{Error, Secret, callback};
+use super::{Error, Secret, callback, jwt};
 
 const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_mins(15);
@@ -37,7 +37,7 @@ pub struct Tokens {
 impl Tokens {
     #[must_use]
     pub fn needs_refresh(&self) -> bool {
-        self.expires_at.saturating_sub(now()) < REFRESH_MARGIN_SECS
+        self.expires_at.saturating_sub(jwt::now()) < REFRESH_MARGIN_SECS
     }
 }
 
@@ -355,7 +355,7 @@ async fn finish_exchange(
     }
     let tokens: TokenResponse = serde_json::from_slice(&body)
         .map_err(|_| Error::Login("the token response was not in the expected form".into()))?;
-    tokens_from(tokens, previous, now())
+    tokens_from(tokens, previous, jwt::now())
 }
 
 fn tokens_from(
@@ -363,8 +363,8 @@ fn tokens_from(
     previous: Option<&Tokens>,
     now: i64,
 ) -> Result<Tokens, Error> {
-    let access_claims = claims(&tokens.access_token);
-    let id_claims = tokens.id_token.as_deref().and_then(claims);
+    let access_claims = jwt::claims(&tokens.access_token);
+    let id_claims = tokens.id_token.as_deref().and_then(jwt::claims);
     let account_id = id_claims
         .as_ref()
         .and_then(account_id)
@@ -373,7 +373,7 @@ fn tokens_from(
         .ok_or_else(|| Error::Login("the tokens name no ChatGPT account".into()))?;
     let expires_at = access_claims
         .as_ref()
-        .and_then(|claims| claims["exp"].as_i64())
+        .and_then(jwt::expiry)
         .or_else(|| tokens.expires_in.map(|seconds| now.saturating_add(seconds)))
         .ok_or_else(|| Error::Login("the access token has no expiry".into()))?;
     let refresh = match (tokens.refresh_token, previous) {
@@ -403,11 +403,6 @@ fn tokens_from(
     })
 }
 
-fn claims(jwt: &str) -> Option<Value> {
-    let payload = jwt.split('.').nth(1)?;
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?).ok()
-}
-
 fn account_id(claims: &Value) -> Option<String> {
     claims["chatgpt_account_id"]
         .as_str()
@@ -432,12 +427,6 @@ fn residency(claims: &Value) -> Residency {
         Some("no_constraint") => Residency::Unconstrained,
         Some(region) => Residency::In(region.to_owned()),
     }
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs().cast_signed())
 }
 
 #[cfg(test)]

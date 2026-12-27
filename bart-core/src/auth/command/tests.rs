@@ -66,6 +66,70 @@ async fn save(services: &Services, credential: Credential) {
         .unwrap();
 }
 
+fn token_with_expiry(exp: i64) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"exp": exp}).to_string());
+    format!("e30.{payload}.sig")
+}
+
+#[tokio::test]
+async fn expiring_key_refreshes_once_for_concurrent_requests_without_rejection() {
+    let dir = TempDir::new("key-command-expiry");
+    let services = Services::new(dir.path().join("auth.json"));
+    let argv = sh(r#"echo run >> "$1/runs"; cat "$1/token""#, dir.path());
+    let token = dir.path().join("token");
+    fs::write(&token, token_with_expiry(jwt::now() + 30)).unwrap();
+    let old = issue(&services, &argv).await.unwrap();
+    let fresh = token_with_expiry(jwt::now() + 3600);
+    fs::write(token, &fresh).unwrap();
+    let (a, b) = tokio::try_join!(issue(&services, &argv), issue(&services, &argv)).unwrap();
+    assert_eq!(a.material(), &Material::Key(Secret(fresh)));
+    assert_eq!(a.material(), b.material());
+    old.reject();
+    assert_eq!(
+        issue(&services, &argv).await.unwrap().material(),
+        a.material()
+    );
+    assert_eq!(runs(dir.path()), 2);
+}
+
+#[tokio::test]
+async fn earliest_command_header_expiry_refreshes_the_set_but_literals_do_not() {
+    let dir = TempDir::new("header-command-expiry");
+    let services = Services::new(dir.path().join("auth.json"));
+    let command = |script: &str| HeaderSource::Command {
+        command: sh(script, dir.path()).try_into().unwrap(),
+    };
+    let token = dir.path().join("token");
+    fs::write(&token, token_with_expiry(jwt::now() + 30)).unwrap();
+    let binding = Binding {
+        endpoint: ENDPOINT.into(),
+        source: CredentialSource::Headers {
+            headers: [
+                (
+                    "authorization".into(),
+                    command(r#"echo run >> "$1/runs"; echo "Bearer $(cat "$1/token")""#),
+                ),
+                (
+                    "x-key".into(),
+                    command(&format!("echo {}", token_with_expiry(jwt::now() + 3600))),
+                ),
+                (
+                    "x-static".into(),
+                    HeaderSource::Literal(Secret(token_with_expiry(1))),
+                ),
+            ]
+            .into(),
+        },
+    };
+    let resolve = || super::resolve(&services, "test", &binding, |_| true);
+    resolve().await.unwrap();
+    fs::write(token, "opaque").unwrap();
+    resolve().await.unwrap();
+    resolve().await.unwrap();
+    assert_eq!(runs(dir.path()), 2);
+}
+
 #[tokio::test]
 async fn shared_cache_rejects_only_the_issued_generation_even_for_identical_keys() {
     let dir = TempDir::new("key-command-cache");

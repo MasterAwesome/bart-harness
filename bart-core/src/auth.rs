@@ -13,6 +13,7 @@ use crate::persist::{self, Lock};
 pub(crate) mod callback;
 pub mod chatgpt;
 pub mod command;
+mod jwt;
 pub(crate) mod refresh;
 
 const GROUP_OR_OTHER_BITS: u32 = 0o077;

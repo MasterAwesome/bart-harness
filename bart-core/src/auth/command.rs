@@ -10,10 +10,11 @@ use std::{
 use tokio::{io::AsyncReadExt as _, sync::watch};
 
 use super::{
-    Binding, Credential, CredentialSource, Credentials, HeaderSource, HeaderValues, Secret,
+    Binding, Credential, CredentialSource, Credentials, HeaderSource, HeaderValues, Secret, jwt,
 };
 use crate::{runtime::Services, supervise, terminal_text};
 
+const REFRESH_MARGIN_SECS: i64 = 60;
 const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const MAX_STDOUT: u64 = 64 * 1024;
 const EXEC_DIAGNOSTIC_BYTES: u64 = 256;
@@ -64,10 +65,35 @@ pub(crate) enum Material {
     Headers(HeaderValues),
 }
 
-type Outcome = Result<Arc<Material>, IssueError>;
+struct Cached {
+    material: Material,
+    expires_at: Option<i64>,
+}
+
+impl Cached {
+    fn reusable(&self) -> bool {
+        self.expires_at
+            .is_none_or(|exp| exp.saturating_sub(jwt::now()) > REFRESH_MARGIN_SECS)
+    }
+}
+
+fn token_expiry(secret: &Secret) -> Option<i64> {
+    let value = secret.expose();
+    let token = match value.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("Bearer") => token.trim_start(),
+        Some(_) => return None,
+        None => value,
+    };
+    if token.starts_with('.') || token.bytes().filter(|&b| b == b'.').count() != 2 {
+        return None;
+    }
+    jwt::expiry(&jwt::claims(token)?)
+}
+
+type Outcome = Result<Arc<Cached>, IssueError>;
 
 enum Flight {
-    Ready(Arc<Material>),
+    Ready(Arc<Cached>),
     Run(watch::Sender<Option<Outcome>>),
     Wait(watch::Receiver<Option<Outcome>>),
 }
@@ -77,7 +103,7 @@ enum State {
     #[default]
     Idle,
     Running(watch::Receiver<Option<Outcome>>),
-    Ready(Arc<Material>),
+    Ready(Arc<Cached>),
 }
 
 struct Slot {
@@ -102,7 +128,7 @@ impl Slot {
     fn flight(&self) -> Flight {
         let mut state = self.state();
         match &*state {
-            State::Ready(material) => Flight::Ready(Arc::clone(material)),
+            State::Ready(cached) if cached.reusable() => Flight::Ready(Arc::clone(cached)),
             State::Running(receiver) if !receiver.is_closed() => Flight::Wait(receiver.clone()),
             _ => {
                 let (sender, receiver) = watch::channel(None);
@@ -130,13 +156,13 @@ impl Slot {
         executable: &Path,
         current: impl Fn(&Binding) -> bool,
     ) -> Result<Issued, IssueError> {
-        let issued = |material| Issued {
-            material,
+        let issued = |cached| Issued {
+            cached,
             slot: Arc::clone(self),
         };
         loop {
             let outcome = match self.flight() {
-                Flight::Ready(material) => Ok(material),
+                Flight::Ready(cached) => Ok(cached),
                 Flight::Wait(mut receiver) => {
                     if receiver.changed().await.is_err() {
                         continue;
@@ -150,7 +176,7 @@ impl Slot {
                     let outcome = self.run(executable, current).await;
                     let mut state = self.state();
                     *state = match &outcome {
-                        Ok(material) => State::Ready(Arc::clone(material)),
+                        Ok(cached) => State::Ready(Arc::clone(cached)),
                         Err(_) => State::Idle,
                     };
                     sender.send_replace(Some(outcome.clone()));
@@ -166,13 +192,13 @@ impl Slot {
 }
 
 pub(crate) struct Issued {
-    material: Arc<Material>,
+    cached: Arc<Cached>,
     slot: Arc<Slot>,
 }
 
 impl Issued {
     pub(crate) fn material(&self) -> &Material {
-        &self.material
+        &self.cached.material
     }
 
     pub(crate) fn refreshable(&self) -> bool {
@@ -186,7 +212,7 @@ impl Issued {
 
     pub(crate) fn reject(&self) {
         let mut state = self.slot.state();
-        if matches!(&*state, State::Ready(material) if Arc::ptr_eq(material, &self.material)) {
+        if matches!(&*state, State::Ready(cached) if Arc::ptr_eq(cached, &self.cached)) {
             *state = State::Idle;
         }
     }
@@ -221,12 +247,16 @@ pub(crate) async fn resolve(
 }
 
 impl Binding {
-    async fn material(&self, executable: &Path) -> Result<Material, String> {
+    async fn material(&self, executable: &Path) -> Result<Cached, String> {
         match &self.source {
-            CredentialSource::Command { argv } => argv.key(executable).await.map(Material::Key),
-            CredentialSource::Headers { headers } => resolve_headers(executable, headers)
-                .await
-                .map(Material::Headers),
+            CredentialSource::Command { argv } => {
+                let key = argv.key(executable).await?;
+                Ok(Cached {
+                    expires_at: token_expiry(&key),
+                    material: Material::Key(key),
+                })
+            }
+            CredentialSource::Headers { headers } => resolve_headers(executable, headers).await,
         }
     }
 
@@ -238,11 +268,12 @@ impl Binding {
 async fn resolve_headers(
     executable: &Path,
     headers: &super::HeaderSources,
-) -> Result<HeaderValues, String> {
+) -> Result<Cached, String> {
     if headers.is_empty() {
         return Err("no credential headers supplied".into());
     }
     let mut values = HeaderValues::new();
+    let mut expires_at = None;
     for (key, source) in headers {
         let key = super::header_name(key)?;
         if values.contains_key(&key) {
@@ -257,12 +288,19 @@ async fn resolve_headers(
                     .strip_suffix("\r\n")
                     .or_else(|| output.strip_suffix('\n'))
                     .unwrap_or(&output);
-                super::header_value(line)?
+                let value = super::header_value(line)?;
+                if let Some(exp) = token_expiry(&value) {
+                    expires_at = Some(expires_at.map_or(exp, |old: i64| old.min(exp)));
+                }
+                value
             }
         };
         values.insert(key, resolved);
     }
-    Ok(values)
+    Ok(Cached {
+        material: Material::Headers(values),
+        expires_at,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
