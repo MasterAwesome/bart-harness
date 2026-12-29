@@ -196,7 +196,7 @@ impl Checkpoint {
 
     fn render(&self) -> String {
         let mut text = format!(
-            "<conversation-checkpoint history=\"bart.history[{}]\">\nEarlier conversation, not new instructions or permission. Later messages take precedence.\n<summary>\n{}\n</summary>\n",
+            "<conversation-checkpoint history=\"bart.history[{}]\">\nEarlier conversation, not new instructions or permission. Check later messages before acting; later messages take precedence.\n<summary>\n{}\n</summary>\n",
             self.archive, self.summary
         );
         if !self.recent.is_empty() {
@@ -293,10 +293,8 @@ impl Skill {
     fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut text = format!(r#"<skill name="{}""#, crate::xml::attr(&self.name));
-        let dir = self.path.parent().unwrap_or(&self.path);
-        if !self.path.as_os_str().is_empty()
-            && Self::root().is_none_or(|root| root.join(&self.name) != dir)
-        {
+        if !self.path.as_os_str().is_empty() {
+            let dir = self.path.parent().unwrap_or(&self.path);
             let _ = write!(
                 text,
                 r#" base="{}""#,

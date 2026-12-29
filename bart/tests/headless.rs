@@ -430,13 +430,17 @@ async fn skill_commands_attach_only_at_the_prefix_and_errors_send_no_request() {
         "{stderr}"
     );
     let messages = chat.requests.lock().unwrap()[0]["messages"].clone();
+    let header = format!(
+        r#"<skill name="fixture-skill" base="{}">"#,
+        folder.display()
+    );
     assert!(
         messages
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|m| m["content"].as_str())
-            .any(|text| text.starts_with("<skill name=\"fixture-skill\">")
+            .any(|text| text.starts_with(&header)
                 && text.contains(body)
                 && text.ends_with("</skill>"))
     );
@@ -499,6 +503,7 @@ async fn skill_contents_count_toward_the_attachment_budget_before_a_turn_starts(
     session.eof().await;
     let seen = chat.requests.lock().unwrap();
     assert_eq!(seen.len(), 1);
+    let header = format!(r#"<skill name="fixture-skill" base="{}">"#, skill.display());
     assert!(
         seen[0]["messages"]
             .as_array()
@@ -507,7 +512,7 @@ async fn skill_contents_count_toward_the_attachment_budget_before_a_turn_starts(
             .any(|message| {
                 message["content"]
                     .as_str()
-                    .is_some_and(|body| body.starts_with("<skill name=\"fixture-skill\">"))
+                    .is_some_and(|body| body.starts_with(&header))
             })
     );
 }
@@ -620,10 +625,11 @@ async fn invalid_steering_preserves_the_turn_and_accepted_skills_keep_their_cont
             .iter()
             .any(|m| m["role"] == "user" && m["content"] == "/broken valid")
     );
+    let header = format!(r#"<skill name="broken" base="{}">"#, broken.display());
     let bodies: Vec<_> = messages
         .iter()
         .filter_map(|m| m["content"].as_str())
-        .filter(|text| text.starts_with("<skill name=\"broken\">"))
+        .filter(|text| text.starts_with(&header))
         .collect();
     assert_eq!(bodies.len(), 1);
     assert!(bodies[0].contains("original skill body"));

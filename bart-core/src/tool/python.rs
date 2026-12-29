@@ -143,22 +143,22 @@ fn header(surface: &Surface) -> String {
         None => "Your only tool is",
     };
     format!(
-        r#"{intro} a persistent Python 3 interpreter. Cells run sequentially and share a namespace until restart. Errors don't roll back changes.
+        r#"{intro} a persistent Python 3 interpreter with Bart built-ins. Cells run sequentially and share a namespace until restart. Errors don't roll back changes.
 
-Group independent checks. End the cell when results determine the next step. Call helpers directly for previews, even in loops:
+Group independent checks. End the cell when results determine the next step. Direct helper calls show their results without print() (source, command output and exit status), even in loops:
 
     read("src/main.rs")
     read("tests/main.rs")
     run(["cargo", "test"], check=True, tail=20)
 
-Bart shows source, command output and exit status without print(). Assign only when Python parses, filters, or branches on the result (skips the preview); print computed values. head and tail limit the preview, not the saved result.
+Assign a helper's return value only when Python parses, filters, or loops over it (skips the preview); print computed values.
 
 Check callers and tests before editing. Verify repairs through the public API on the failing case and a nearby unaffected case. Reload edited modules or test in a fresh process. Sample unfamiliar data and cross-check independently.
 
 Synchronous, no IPython or top-level await. The {cell_secs}s cell timer pauses during run(){wait_note} until timeout.
-Use Bart's built-in run() and bg_run() instead of subprocess for commands. Processes started directly by Python belong to the interpreter.
+Use Bart's built-in run() and bg_run() instead of subprocess for commands. Processes started directly by Python belong to the interpreter and exit with it.
 Preloaded: Path, collections, importlib, json, math, os, pathlib, re, shutil, sys, time. Check dependencies with shutil.which or importlib.util.find_spec.
-bart is a built-in, not an import. bart.pastes[N] and bart.history[N] are paths to user text and prior JSON messages. bart.whoami() returns the current provider, model and reasoning_effort.
+bart is a built-in, not an import (bart.cells, bart.jobs, bart.media, bart.whoami()).
 
 ```python
 "#,
@@ -214,7 +214,7 @@ fn commands(escape: bool, autonomous: bool) -> String {
     };
     format!(
         r#"def run(argv, *, check: bool, timeout={default}, cwd=None, env=None, head=None, tail=None, input=None{options}) -> Result:
-    """head/tail limit preview lines, not saved output. Long logs default to both ends.
+    """Shows command output and exit status without print(); head/tail limit preview lines, not saved output. Long logs default to both ends.
     Literal argv, no shell/glob. Use cwd/env, not os.chdir/os.environ. input: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
     Required check: False allows nonzero (127 missing, 126 not executable); True raises RunError (a BartError with .result) on failure.
     Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Survivors: bart.jobs[r.retained_job].{approval}"""
@@ -260,7 +260,7 @@ For clipped cells, filter bart.cells[N].output.read_text() or call the offered b
 
 const WEB_SEARCH: &str = r#"
 def web_search(*queries: str) -> list[str]:
-    """Results follow query order. Failures are independent. Assign to skip the preview."""
+    """Shows results in query order without print(). Failures are independent."""
 "#;
 
 const SUBAGENTS: &str = r#"
@@ -328,9 +328,8 @@ fn mcp(display: bool) -> String {
     format!(
         r#"
 """mcp.find(scope=None, *, query=None) prints tool signatures.
-mcp("server/tool", {{}}) raises BartError on tool error.
-mcp.batch([("server/a", {{}}), ("server/b", {{}})]) runs independent calls concurrently. Check each status before retrying.
-Standalone calls and batches show compact JSON{media}. Assign to skip the preview."""
+mcp("server/tool", {{}}) shows compact JSON{media} without print(). Raises BartError on tool error.
+mcp.batch([("server/a", {{}}), ("server/b", {{}})]) runs independent calls concurrently and shows them the same way. Check each status before retrying."""
 "#
     )
 }

@@ -65,3 +65,23 @@ fn explicit_prefix_loads_bounded_text_without_interpreting_metadata() {
     std::os::unix::fs::symlink("/dev/null", &file).unwrap();
     assert!(load(dir.path(), "fixture-skill").is_err());
 }
+
+#[test]
+fn file_backed_skills_always_render_base_and_builtin_skills_omit_it() {
+    if let Some(root) = crate::history::Skill::root() {
+        let dir = root.join("default-root-skill");
+        let skill = crate::history::Skill {
+            name: "default-root-skill".into(),
+            path: dir.join("SKILL.md"),
+            text: "Follow the steps.".into(),
+        };
+        let message = crate::history::Message::Skill(skill);
+        assert!(message.model_text().contains(&format!(
+            r#"base="{}""#,
+            crate::xml::attr(&dir.to_string_lossy())
+        )));
+    }
+    let builtin =
+        crate::history::Message::Skill(crate::history::Skill::swarm("Coordinate.".into()));
+    assert!(builtin.model_text().starts_with(r#"<skill name="swarm">"#));
+}
