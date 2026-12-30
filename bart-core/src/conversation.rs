@@ -71,6 +71,7 @@ pub(crate) enum Anchor {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ModelContext<'a> {
+    pub(crate) original: &'a Arc<Vec<Message>>,
     messages: &'a Arc<Vec<Message>>,
     anchor: Anchor,
     reports: &'a [(usize, Usage)],
@@ -330,6 +331,7 @@ impl Conversation {
             (None, None) => (Anchor::Unmeasured, &[][..]),
         };
         ModelContext {
+            original: &self.history,
             messages,
             anchor,
             reports: &reports.valid,

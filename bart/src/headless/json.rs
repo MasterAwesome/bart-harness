@@ -202,9 +202,11 @@ impl Writer<'_> {
                 }),
                 "media",
             ),
-            Event::Compacted { report, .. } => {
-                self.output.emit(json!({"report": report}), "compacted")
-            }
+            Event::Compacting => self.output.emit(json!({}), "compacting"),
+            Event::CompactionNoop => self.output.emit(json!({}), "compaction_noop"),
+            Event::Compacted { report, summary } => self
+                .output
+                .emit(json!({"report": report, "summary": summary}), "compacted"),
             Event::Retrying {
                 error,
                 delay,

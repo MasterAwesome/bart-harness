@@ -177,6 +177,7 @@ impl Session {
         let use_local_estimate =
             overflow || matches!(context.anchor(), crate::conversation::Anchor::Unmeasured);
         let history = Arc::clone(context.shared());
+        let original = Arc::clone(context.original);
         let measurements: Vec<_> = context.measurements().collect();
         let instructions = self.instructions.as_str().to_owned();
         let definitions = tool::definitions(&self.context);
@@ -191,6 +192,7 @@ impl Session {
             let archive = artifacts.reserve_history().map_err(archive_error)?;
             let (plan, input) = handoff::Plan::prepare(handoff::PlanInput {
                 history: Arc::clone(&history),
+                original: &original,
                 measurements: &measurements,
                 max_output_tokens,
                 instructions: &instructions,

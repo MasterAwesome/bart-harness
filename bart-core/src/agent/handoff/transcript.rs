@@ -2,7 +2,8 @@ use std::{borrow::Cow, fmt::Write as _, ops::Range};
 
 use crate::history::{Checkpoint, Content, Media, Message, ToolResult};
 
-pub(super) const KEEP: u64 = 15_000;
+const KEEP: u64 = 8192;
+const USERS: u64 = 1536;
 const OUTPUT: usize = 1_250;
 const CLIP: usize = 2_000;
 
@@ -64,12 +65,12 @@ fn output(text: &mut String, result: &ToolResult, form: Form) {
         Form::NoOutputs => 0,
         _ => usize::MAX,
     };
-    let cut = if body.len() > limit {
-        body.char_indices().nth(limit)
+    let excerpt = if limit == 0 {
+        Cow::Borrowed("")
     } else {
-        None
+        clip(body, limit)
     };
-    if cut.is_some() {
+    if excerpt.len() < body.len() {
         if !result.jobs.is_empty() {
             text.push_str(r#" jobs=""#);
             for (index, job) in result.jobs.iter().enumerate() {
@@ -82,21 +83,13 @@ fn output(text: &mut String, result: &ToolResult, form: Form) {
         }
         if limit == 0 {
             text.push_str(r#" omitted="true""#);
-        } else if form == Form::Recent && !result.is_error {
-            let _ = write!(text, r#" head-chars="{limit}""#);
         }
     }
-    if body.is_empty() || limit == 0 {
+    if excerpt.is_empty() {
         text.push_str("/>\n");
     } else {
         text.push('>');
-        match cut {
-            Some((end, _)) if form == Form::Recent && !result.is_error => {
-                text.push_str(&body[..end]);
-            }
-            Some(_) => text.push_str(&clip(body, limit)),
-            None => text.push_str(body),
-        }
+        text.push_str(&excerpt);
         text.push_str("</result>\n");
     }
     for file in &result.generated {
@@ -131,7 +124,7 @@ fn render(messages: &[Message], form: Form) -> String {
                         }
                         Content::ToolCall(call) => {
                             let args = call.arguments.wire();
-                            let body = if form == Form::NoOutputs {
+                            let body = if matches!(form, Form::Recent | Form::NoOutputs) {
                                 clip(args, CLIP)
                             } else {
                                 args.into()
@@ -185,65 +178,129 @@ fn steps(history: &[Message]) -> impl DoubleEndedIterator<Item = &[Message]> {
 pub(super) struct Recent {
     pub(super) start: usize,
     parts: Vec<String>,
+    required: usize,
+    full: Option<(usize, Range<usize>)>,
+    tokens: u64,
 }
 
 impl Recent {
-    pub(super) fn fit(self, room: u64, optional: bool) -> Option<String> {
+    pub(super) fn fit(mut self, history: &[Message], room: u64, optional: bool) -> Option<String> {
         let mut left =
             room.saturating_sub(cost(Checkpoint::RECENT_OPEN) + cost(Checkpoint::RECENT_CLOSE));
-        let mut start = self.parts.len();
-        while start > 0 {
-            let Some(next) = left.checked_sub(cost(&self.parts[start - 1])) else {
+        if self.tokens > left
+            && let Some((index, span)) = self.full
+        {
+            self.parts[index] = render(&history[span], Form::Recent);
+        }
+        let mut count = 0;
+        for part in &self.parts {
+            let Some(next) = left.checked_sub(cost(part)) else {
                 break;
             };
             left = next;
-            start -= 1;
+            count += 1;
         }
-        (optional || start == 0).then(|| self.parts[start..].join("\n\n"))
+        if !optional && count < self.required {
+            return None;
+        }
+        self.parts.truncate(count);
+        self.parts.reverse();
+        Some(self.parts.join("\n\n"))
     }
 }
 
-pub(super) fn recent(history: &[Message], budget: u64) -> Recent {
+pub(super) fn recent(history: &[Message], original: &[Message], budget: u64) -> Recent {
     let mut room = budget.min(KEEP);
     let mut parts = Vec::new();
-    let mut end = history.len();
-    let mut latest = None;
-    let mut older = false;
-    let mut updating = false;
-    for group in steps(history).rev() {
-        let at = end - group.len();
-        if let Message::Checkpoint(c) = &group[0] {
-            updating = !c.recent.is_empty();
+    let mut start = history.len();
+    let mut latest_tool = true;
+    let mut full = None;
+    let mut users = Vec::new();
+    for group in steps(history).rev().take(3) {
+        if matches!(group[0], Message::Checkpoint(_)) {
             break;
         }
-        let entry = render(group, Form::Recent);
+        let entry = if latest_tool && group.iter().any(|m| matches!(m, Message::ToolResult(_))) {
+            latest_tool = false;
+            let entry = render(group, Form::Full);
+            if cost(&entry) <= room {
+                full = Some((parts.len(), start - group.len()..start));
+                entry
+            } else {
+                render(group, Form::Recent)
+            }
+        } else {
+            render(group, Form::Recent)
+        };
         let Some(left) = room.checked_sub(cost(&entry)) else {
-            older = true;
             break;
         };
         room = left;
-        end = at;
+        start -= group.len();
         if !entry.is_empty() {
             parts.push(entry);
-            if matches!(group[0], Message::User(_)) {
-                latest.get_or_insert((end, parts.len()));
-            }
+        }
+        if matches!(group[0], Message::User(_)) {
+            users.push(group);
+            break;
         }
     }
-    if !older {
-        if let Some((index, count)) = latest
-            && count < parts.len()
-        {
-            parts.truncate(count);
-            end = index;
-        } else if !updating {
-            parts.clear();
+    let required = parts.len();
+    let mut tokens = budget.min(KEEP) - room;
+    let mut spare = USERS.min(budget - tokens);
+    let mut current = history
+        .iter()
+        .filter(|m| matches!(m, Message::User(_)))
+        .count()
+        .max(1);
+    let completed = super::boundary(original).unwrap_or_default();
+    for group in steps(&original[..completed]).rev() {
+        let Message::User(user) = &group[0] else {
+            continue;
+        };
+        if current == 0 {
+            spare = spare.min(512);
+        } else {
+            current -= 1;
         }
+        if users.contains(&group) {
+            continue;
+        }
+        let media = render(&group[1..], Form::Full);
+        let allowance = spare.saturating_sub(cost(&media) + 16);
+        if allowance < 32 {
+            break;
+        }
+        let body = if user.len() as u64 <= allowance * 4 && cost(user) <= allowance {
+            Cow::Borrowed(user.as_ref())
+        } else {
+            clip(user, usize::try_from(allowance).unwrap_or(CLIP))
+        };
+        let excerpt = format!("<historical-user>{body}{media}</historical-user>");
+        let size = cost(&excerpt);
+        let Some(left) = spare.checked_sub(size) else {
+            break;
+        };
+        spare = left;
+        tokens += size;
+        parts.push(excerpt);
+        if matches!(body, Cow::Owned(_)) {
+            break;
+        }
+        users.push(group);
     }
-    parts.reverse();
+    if !history[..start]
+        .iter()
+        .any(|m| matches!(m, Message::Assistant(_) | Message::Checkpoint(_)))
+    {
+        start = history.len();
+    }
     Recent {
-        start: if parts.is_empty() { history.len() } else { end },
+        start,
         parts,
+        required,
+        full,
+        tokens,
     }
 }
 
@@ -339,7 +396,10 @@ impl Transcript {
     }
 
     pub(super) fn fit(&mut self, history: &[Message], room: u64) -> Option<String> {
-        let last = self.steps.last()?.span.end;
+        if self.tokens == 0 {
+            return None;
+        }
+        let last = self.steps.last().map_or(0, |s| s.span.end);
         let note = |n| format!("<omitted sections=\"{n}\"/>\n");
         let count = self.steps.len();
         for form in [Form::Clipped, Form::NoOutputs, Form::UserOnly, Form::Omit] {

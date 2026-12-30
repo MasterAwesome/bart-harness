@@ -285,7 +285,7 @@ async fn mid_turn_summary_preserves_the_task_and_live_python_state() {
         );
         let body = messages[1]["content"].as_str().unwrap();
         assert!(body.contains("Finish this task."));
-        assert!(body.contains(&"y".repeat(1000)));
+        assert_eq!(body.matches(&"y".repeat(600)).count(), 2);
         assert!(!body.contains(&"y".repeat(1300)));
         assert!(body.contains("saved:int"));
         assert_eq!(

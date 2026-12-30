@@ -338,6 +338,7 @@ impl Session {
                 {
                     break at;
                 }
+                recovered = false;
                 self.report_jobs(on_event).await;
             }
         };

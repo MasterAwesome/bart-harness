@@ -4,6 +4,7 @@ use crate::history::{Assistant, Part, ToolCall, ToolResult};
 fn plan(history: &[Message], window: u64) -> Result<(Plan, Input), Error> {
     Plan::prepare(PlanInput {
         history: Arc::new(history.to_vec()),
+        original: history,
         measurements: &[],
         max_output_tokens: None,
         instructions: "system",
@@ -110,7 +111,10 @@ fn only_settled_exchanges_are_folded_into_a_checkpoint() {
         panic!()
     };
     assert_eq!(pending, &history[5]);
-    assert_eq!(c.recent.matches('🍎').count(), 1250);
+    assert_eq!(
+        c.recent.matches('🍎').count(),
+        1250 - crate::xml::EXCERPT_OVERHEAD
+    );
     assert!(c.recent.contains("inspect") && c.recent.contains("python"));
     assert!(!c.recent.contains("reasoning"));
     assert!(boundary(&installed.window).is_none());
