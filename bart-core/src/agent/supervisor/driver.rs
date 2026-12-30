@@ -257,7 +257,8 @@ impl Runtime {
                         .directory
                         .invalidate(Some(format!("Could not claim topic work: {error}")));
                 }
-                supervisor.swarm_finished(&mut roster, state, usage, next.is_none());
+                let report = (!cancelled).then_some((worker.as_str(), text.as_str()));
+                supervisor.swarm_finished(&mut roster, done, report, usage, next.is_none());
                 Ok(next)
             })
             .await;
@@ -274,16 +275,12 @@ impl Runtime {
             roster
                 .directory
                 .invalidate(Some(format!("Could not save task result: {error}")));
-            owner.swarm_finished(&mut roster, AgentOutcome::Failed, usage, true);
-            roster.advance(
-                &self.name,
-                &self.generation,
-                Completion {
-                    state: AgentOutcome::Failed,
-                    ..done
-                },
-                true,
-            )
+            let failed = Completion {
+                state: AgentOutcome::Failed,
+                ..done
+            };
+            owner.swarm_finished(&mut roster, failed, None, usage, true);
+            roster.advance(&self.name, &self.generation, failed, true)
         })
     }
 
@@ -298,7 +295,7 @@ impl Runtime {
             })
     }
 
-    fn report(&self, id: u64, event: Event<'_>, introduction: Option<&Arc<str>>) {
+    fn report(&self, id: u64, event: Event<'_>, briefing: Option<&super::swarm::Briefing>) {
         if !matches!(
             event,
             Event::Approval(_)
@@ -321,9 +318,9 @@ impl Runtime {
         }
         worker.revision += 1;
         if matches!(event, Event::InputAccepted(_))
-            && let Some(intro) = introduction
+            && let Some(brief) = briefing
         {
-            worker.introduction = Some(intro.clone());
+            worker.briefed_on = Some(brief.objective.clone());
         }
         if let Event::Approval(answer) = event {
             roster
@@ -380,7 +377,7 @@ impl Runtime {
         route: Route,
         usage: &mut Option<Usage>,
     ) -> Result<String, String> {
-        let introduction = if route.board() {
+        let briefing = if route.board() {
             if child.context.jobs.any() {
                 child.report_board_jobs(&mut |_: Event<'_>| {}).await;
             }
@@ -389,8 +386,8 @@ impl Runtime {
         } else {
             None
         };
-        let input = match &introduction {
-            Some(team) => format!("{team}\n{prompt}"),
+        let input = match &briefing {
+            Some(brief) => format!("{}\n{prompt}", brief.text),
             None => Arc::unwrap_or_clone(prompt),
         };
         let mut collect = |event: Event<'_>| {
@@ -401,7 +398,7 @@ impl Runtime {
                     *usage = Some(next);
                 }
             }
-            self.report(id, event, introduction.as_ref());
+            self.report(id, event, briefing.as_ref());
         };
         let reply = child
             .turn(Input::from(input), &mut collect)

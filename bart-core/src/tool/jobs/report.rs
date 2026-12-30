@@ -49,7 +49,12 @@ pub(super) fn render_batch(pending: Vec<Pending>) -> Vec<Notification> {
     for (index, item) in pending.iter().enumerate() {
         match item {
             Pending::Agent(Notice::Tagged { body, .. }) => priority.push((body.len(), index)),
-            Pending::Plain(_) | Pending::Agent(_) => (),
+            Pending::Agent(Notice::SwarmFinished(batch)) => {
+                if let Some(reports) = &batch.reports {
+                    priority.push((reports.len(), index));
+                }
+            }
+            Pending::Plain(_) | Pending::Agent(Notice::Reply(_)) => (),
             Pending::Matched { body, .. } => priority.push((body.len(), index)),
             Pending::Finished(job) => {
                 let group = if job.report.priority || job.result_problem.is_some() {

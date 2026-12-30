@@ -117,6 +117,15 @@ impl Content {
                 t.style(Ink::Success),
             ));
         }
+        if item.pinned {
+            header.push(Span::styled(" pinned", t.style(Ink::BrandAlt)));
+        }
+        if let Some(parent) = item.reply_to {
+            header.push(Span::styled(
+                format!(" ↳ {parent}"),
+                t.style(Ink::Secondary),
+            ));
+        }
         let (state, ink) = status(&item.tasks);
         let number = format!("  · {}", item.id);
         let used: usize = header.iter().map(|s| text::width(&s.content)).sum();

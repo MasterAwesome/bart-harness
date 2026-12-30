@@ -188,6 +188,8 @@ pub struct BoardPost {
     pub sender: String,
     pub text: String,
     pub topic: Option<String>,
+    pub reply_to: Option<i64>,
+    pub pinned: bool,
     pub to: Vec<String>,
     pub tasks: Vec<BoardTask>,
 }

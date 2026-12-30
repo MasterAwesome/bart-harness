@@ -150,6 +150,7 @@ impl Capture {
                 prefix_len,
                 text,
                 status,
+                yield_swarm: self.effects.yield_swarm,
                 jobs: self.effects.jobs,
                 waited_jobs: self.effects.waited_jobs,
                 media: self.effects.media,
@@ -394,6 +395,7 @@ impl ProcessSummaries {
 pub(super) struct Effects {
     pub(super) process_summaries: ProcessSummaries,
     pub(super) processes: u32,
+    pub(super) yield_swarm: bool,
     jobs: Vec<u32>,
     launched: Vec<u32>,
     waited_jobs: Vec<u32>,
@@ -439,6 +441,7 @@ impl Effects {
         Self {
             process_summaries: ProcessSummaries::new(status, budget),
             processes: 0,
+            yield_swarm: false,
             jobs: Vec::new(),
             launched: Vec::new(),
             waited_jobs: Vec::new(),

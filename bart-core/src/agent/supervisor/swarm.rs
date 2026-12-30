@@ -2,9 +2,12 @@ mod store;
 mod team;
 pub(super) use team::Team;
 
-use super::{AgentSupervisor, Assignment, Directory, Notice, Phase, Roster, Route, Worker};
+use super::{
+    AgentSupervisor, Assignment, Completion, Directory, Notice, Phase, Roster, Route, Worker,
+};
 use crate::{
-    history::{AgentOutcome, Usage},
+    agent::prompt::SWARM_REVIEW,
+    history::{AgentOutcome, Notification, NotificationKind, Usage},
     tool::{Context, Jobs},
 };
 use rusqlite::Connection;
@@ -20,19 +23,30 @@ pub(super) use store::{Store, finish, stop_queued};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Address = (String, String);
 
+struct Author<'a> {
+    name: &'a str,
+    task: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     running: usize,
-    has_results: bool,
+    first_task: Option<u64>,
+    pub(crate) reports: Option<String>,
     pub(super) usage: Option<Usage>,
 }
 
 impl Batch {
+    pub(super) fn after(&self) -> u64 {
+        self.first_task.unwrap_or_default().saturating_sub(1)
+    }
+
     pub(super) fn start(&mut self, jobs: &Jobs) {
-        if self.running == 0
-            && let Some(batch) = jobs.take_swarm_batch()
-        {
-            *self = batch;
+        if self.running == 0 {
+            *self = jobs.take_swarm_batch().unwrap_or_else(|| Self {
+                reports: Some(String::new()),
+                ..Self::default()
+            });
         }
         self.running += 1;
     }
@@ -42,8 +56,34 @@ impl Batch {
         jobs.take_swarm_batch();
     }
 
-    fn finish(&mut self, state: AgentOutcome, usage: Option<Usage>, drained: bool) -> Option<Self> {
-        self.has_results |= state != AgentOutcome::Stopped;
+    fn finish(
+        &mut self,
+        done: Completion,
+        report: Option<(&str, &str)>,
+        usage: Option<Usage>,
+        drained: bool,
+    ) -> Option<Self> {
+        let Completion { id, state, .. } = done;
+        self.reports = self.reports.take().and_then(|mut reports| {
+            use std::fmt::Write as _;
+            const MAX_BYTES: usize = 2048;
+            let (name, text) = report?;
+            if state != AgentOutcome::Completed
+                || reports.len() + name.len() + text.len() > MAX_BYTES
+            {
+                return None;
+            }
+            let _ = write!(
+                reports,
+                "\n<result task=\"{id}\" agent=\"{}\">{}</result>",
+                crate::xml::attr(name),
+                crate::xml::text(text)
+            );
+            (reports.len() <= MAX_BYTES).then_some(reports)
+        });
+        if state != AgentOutcome::Stopped {
+            self.first_task = Some(self.first_task.map_or(id, |first| first.min(id)));
+        }
         if let Some(next) = usage {
             if let Some(total) = &mut self.usage {
                 total.accumulate(next);
@@ -58,8 +98,14 @@ impl Batch {
             return None;
         }
         let batch = std::mem::take(self);
-        batch.has_results.then_some(batch)
+        batch.first_task?;
+        Some(batch)
     }
+}
+
+pub(super) struct Briefing {
+    pub(super) objective: Arc<str>,
+    pub(super) text: String,
 }
 
 pub(crate) struct Peer {
@@ -73,6 +119,29 @@ impl Peer {
             owner,
             address: (name, generation),
         }
+    }
+
+    pub(crate) async fn preview(&self) -> Option<Notification> {
+        let owner = self.owner.upgrade()?;
+        let task = owner.roster().author(Some(&self.address)).ok()?.task?;
+        let admission = owner.admit().ok()?;
+        let name = self.address.0.clone();
+        let text = owner
+            .boards
+            .run(move |db| {
+                let _guard = admission;
+                store::preview(db, &name, task)
+            })
+            .await
+            .ok()??;
+        Some(Notification {
+            text: text.into(),
+            kind: NotificationKind::Swarm {
+                sender: None,
+                woke: false,
+                usage: None,
+            },
+        })
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -100,7 +169,10 @@ pub(crate) enum Request {
     Identity,
     Objective,
     SetObjective {
-        text: Option<String>,
+        text: String,
+    },
+    Finish {
+        reason: String,
     },
     Find {
         query: String,
@@ -120,6 +192,13 @@ pub(crate) enum Request {
         after: i64,
         limit: u8,
         topic: Option<String>,
+        thread: Option<i64>,
+        #[serde(default)]
+        pinned: bool,
+    },
+    Pin {
+        message: i64,
+        pinned: bool,
     },
     Tasks {
         after: i64,
@@ -135,7 +214,7 @@ enum List {
     Owners(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Post {
     text: String,
@@ -143,6 +222,7 @@ pub(crate) struct Post {
     topic: Option<String>,
     queue: bool,
     urgent: bool,
+    reply_to: Option<i64>,
 }
 
 pub(crate) async fn call(
@@ -163,7 +243,7 @@ pub(crate) async fn call(
     let owner = owner.ok_or("swarm access is disabled")?;
     let admission = owner.admit()?;
     match &request {
-        Request::Identity => return Ok(json!(owner.roster().author(sender.as_ref())?)),
+        Request::Identity => return Ok(json!(owner.roster().author(sender.as_ref())?.name)),
         Request::Find {
             query,
             after,
@@ -192,15 +272,45 @@ impl AgentSupervisor {
     pub(super) fn swarm_finished(
         &self,
         roster: &mut Roster,
-        state: AgentOutcome,
+        done: Completion,
+        report: Option<(&str, &str)>,
         usage: Option<Usage>,
         drained: bool,
     ) {
-        if let Some(completion) = roster.swarm_batch.finish(state, usage, drained)
+        if let Some(completion) = roster.swarm_batch.finish(done, report, usage, drained)
             && roster.swarm_active()
         {
+            roster.review_due = true;
             self.jobs.post(Notice::SwarmFinished(completion));
         }
+    }
+
+    pub(in crate::agent) async fn take_swarm_review(
+        &self,
+    ) -> std::result::Result<Option<Notification>, String> {
+        {
+            let mut roster = self.roster();
+            if !roster.review_due || roster.active != 0 || self.jobs.any() {
+                return Ok(None);
+            }
+            roster.review_due = false;
+        }
+        let Some(goal) = self.boards.run(|db| store::objective(db)).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Notification {
+            text: format!("The team is idle with an open objective: {goal}\n\n{SWARM_REVIEW}")
+                .into(),
+            kind: NotificationKind::Swarm {
+                sender: None,
+                woke: false,
+                usage: None,
+            },
+        }))
+    }
+
+    pub(in crate::agent) fn swarm_busy(&self) -> bool {
+        self.roster().swarm_batch.running != 0
     }
 
     pub fn has_swarm_members(&self) -> bool {
@@ -211,17 +321,34 @@ impl AgentSupervisor {
         &self,
         id: u64,
         name: &str,
-    ) -> std::result::Result<Option<Arc<str>>, String> {
-        let (topic, brief) = self.boards.run(move |db| store::start(db, id)).await?;
+    ) -> std::result::Result<Option<Briefing>, String> {
+        let (topic, objective) = self.boards.run(move |db| store::start(db, id)).await?;
         let mut roster = self.roster();
         roster.directory.update(topic.as_deref(), 0);
         self.changed.notify_one();
-        let intro = roster.directory.team.introduction(name, &brief);
         let previous = roster
             .workers
             .get(name)
-            .and_then(|worker| worker.introduction.as_deref());
-        Ok((previous != Some(&intro)).then(|| Arc::from(intro)))
+            .and_then(|worker| worker.briefed_on.as_deref());
+        let objective = objective.unwrap_or_default();
+        if previous == Some(&objective) {
+            return Ok(None);
+        }
+        let mut text = if previous.is_none() {
+            roster.directory.team.introduction(name)
+        } else {
+            String::from("Swarm update")
+        };
+        if !objective.is_empty() {
+            text.push_str("\nObjective: ");
+            text.push_str(&objective);
+        } else if previous.is_some() {
+            text.push_str(": shared objective cleared");
+        }
+        Ok(Some(Briefing {
+            objective: objective.into(),
+            text,
+        }))
     }
 
     fn handle(
@@ -257,8 +384,16 @@ impl AgentSupervisor {
             }
             Request::Objective => Ok(json!(store::objective(db)?)),
             Request::SetObjective { text } if sender.is_none() => {
-                store::set_objective(db, text.as_deref())?;
+                store::set_objective(db, &text)?;
                 Ok(Value::Null)
+            }
+            Request::Finish { reason } if sender.is_none() => {
+                let id = store::conclude(db, &reason)?;
+                let mut roster = self.roster();
+                roster.review_due = false;
+                roster.directory.posted(None);
+                self.changed.notify_one();
+                Ok(json!(id))
             }
             Request::Topics { after, limit } => store::names(db, List::Topics, &after, limit),
             Request::Owners {
@@ -270,14 +405,27 @@ impl AgentSupervisor {
                 after,
                 limit,
                 topic,
-            } => store::read(db, after, limit, topic.as_deref()),
+                thread,
+                pinned,
+            } => store::read(db, after, limit, topic.as_deref(), thread, pinned),
+            Request::Pin { message, pinned } => {
+                let topic = store::pin(
+                    db,
+                    message,
+                    sender.map(|(_, generation)| generation.as_str()),
+                    pinned,
+                )?;
+                self.roster().directory.update(topic.as_deref(), 0);
+                self.changed.notify_one();
+                Ok(Value::Null)
+            }
             Request::Tasks {
                 after,
                 limit,
                 pending,
                 message,
             } if sender.is_none() => store::tasks(db, after, limit, pending, message),
-            Request::Post(post) if !post.urgent || sender.is_none() => self.post(db, author, post),
+            Request::Post(post) if !post.urgent || sender.is_none() => self.post(db, &author, post),
             _ => Err("only main can manage the swarm, inspect results or prioritize work".into()),
         }
     }
@@ -294,30 +442,14 @@ impl AgentSupervisor {
         }
         if let Some(topic) = topic {
             validate_topic(topic)?;
-            let mut roster = self.roster();
-            for (name, generation) in members {
-                if !roster.worker(name, generation)?.member {
-                    return Err(format!("'{name}' is not a swarm member").into());
-                }
-            }
-            store::ownership(db, topic, members, remove)?;
-            roster.directory.update(Some(topic), 0);
-            if remove {
-                self.reconcile_waiting(db, &mut roster, Some(topic))?;
-            } else if store::has_waiting(db, topic)? {
-                for (name, _) in members {
-                    self.take_waiting(db, &mut roster, name)?;
-                }
-            }
-            self.changed.notify_one();
-            return Ok(Value::Null);
         }
+        let leaving = remove && topic.is_none();
         {
             let mut roster = self.roster();
             for (name, generation) in members {
                 let worker = roster.worker(name, generation)?;
                 if worker.ephemeral
-                    || (!matches!(worker.phase, Phase::Idle(_)) && (remove || !worker.member))
+                    || (!matches!(worker.phase, Phase::Idle(_)) && (leaving || !worker.member))
                 {
                     return Err(format!("expected an idle reusable agent: '{name}'").into());
                 }
@@ -339,27 +471,55 @@ impl AgentSupervisor {
                 }
             }
         }
-        store::membership(db, members, remove)?;
+        store::membership(db, members, topic, remove)?;
         let mut roster = self.roster();
         roster.directory.topic(None, 0);
         for (name, generation) in members {
             let worker = roster.worker(name, generation)?;
-            if worker.member == remove {
-                worker.member = !remove;
-                worker.introduction = None;
+            if worker.member == leaving {
+                worker.member = !leaving;
+                worker.briefed_on = None;
                 let role = worker.role.clone();
-                roster.directory.remove(remove, name);
-                roster.directory.add(!remove, name, role);
+                roster.directory.remove(leaving, name);
+                roster.directory.add(!leaving, name, role);
+            }
+        }
+        if let Some(topic) = topic {
+            roster.directory.update(Some(topic), 0);
+            if remove {
+                self.reconcile_waiting(db, &mut roster, Some(topic))?;
+            } else if store::has_waiting(db, topic)? {
+                for (name, _) in members {
+                    self.take_waiting(db, &mut roster, name)?;
+                }
             }
         }
         self.changed.notify_one();
         Ok(Value::Null)
     }
 
-    fn post(self: &Arc<Self>, db: &mut Connection, author: &str, mut post: Post) -> Result<Value> {
+    fn post(
+        self: &Arc<Self>,
+        db: &mut Connection,
+        sender: &Author<'_>,
+        mut post: Post,
+    ) -> Result<Value> {
+        let author = sender.name;
         super::validate_prompt(&post.text)?;
         if post.text.len() > 64 * 1024 {
             return Err("swarm post exceeds 64 KiB".into());
+        }
+        if let Some(parent) = post.reply_to {
+            let topic = store::message_topic(db, parent)?;
+            if post.queue || !post.to.is_empty() || (post.topic.is_some() && post.topic != topic) {
+                return Err("a reply inherits the parent topic and cannot assign work".into());
+            }
+            post.topic = topic;
+        } else if post.topic.is_none()
+            && !post.queue
+            && let Some(task) = sender.task
+        {
+            post.topic = store::task_topic(db, task)?;
         }
         let topic = post.topic.as_deref();
         if let Some(topic) = topic {
@@ -390,7 +550,9 @@ impl AgentSupervisor {
             roster.validate_recipients(author, &post.to)?;
             roster.reserve_tasks(u64::try_from(assignments)?)?
         };
-        let id = store::append(db, author, &post, first, notify_main)?;
+        let tx = db.transaction()?;
+        let id = store::append(&tx, author, &post, first, notify_main)?;
+        tx.commit()?;
         self.roster().directory.posted(topic);
         self.changed.notify_one();
         if notify_main || !post.to.is_empty() {
@@ -529,21 +691,28 @@ impl Roster {
         )
     }
 
-    fn author<'a>(&mut self, sender: Option<&'a Address>) -> std::result::Result<&'a str, String> {
+    fn author<'a>(
+        &mut self,
+        sender: Option<&'a Address>,
+    ) -> std::result::Result<Author<'a>, String> {
         if !self.swarm_active() {
             return Err("swarm access is disabled".into());
         }
         let Some((name, generation)) = sender else {
-            return Ok("main");
+            return Ok(Author {
+                name: "main",
+                task: None,
+            });
         };
         let worker = self.worker(name, generation)?;
         if !worker.member {
             return Err("not a swarm member".into());
         }
-        if worker.working_task().is_none() {
-            return Err("not an active swarm member".into());
-        }
-        Ok(name)
+        let task = worker.working_task().ok_or("not an active swarm member")?;
+        Ok(Author {
+            name,
+            task: Some(task),
+        })
     }
 
     fn validate_recipients(

@@ -192,6 +192,10 @@ pub(super) async fn finish(
     };
     let answer = match helped {
         Ok(Helped::Value(value)) => Ok(value),
+        Ok(Helped::SwarmYield) => {
+            effects.yield_swarm = true;
+            Ok(Value::Null)
+        }
         Ok(Helped::Command(name, result)) => {
             effects.command(name, &result);
             Ok(payload(name, &result))
@@ -258,6 +262,7 @@ fn decode(data: &str, mime: Option<&str>, label: String) -> Result<InlineMedia, 
 
 enum Helped {
     Value(Value),
+    SwarmYield,
     Command(CommandName, Box<ProgramResult>),
     Job(crate::tool::jobs::Started),
     Media(InlineMedia),
@@ -471,6 +476,12 @@ async fn helper(call: Helper, context: &Arc<Context>, live: &Progress) -> Result
                 save_mcp_media(context, &mut outcome, &label).await;
             }
             Ok(Helped::Mcp(outcome, label))
+        }
+        Helper::SwarmYield {} => {
+            if !context.swarm_active() {
+                return Err("only the swarm coordinator can yield the turn".into());
+            }
+            Ok(Helped::SwarmYield)
         }
         Helper::Swarm(value) => {
             let request: crate::agent::supervisor::swarm::Request =

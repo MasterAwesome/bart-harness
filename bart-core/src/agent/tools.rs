@@ -9,20 +9,29 @@ use crate::{
     tool::{self, Output},
 };
 
+enum AfterCall {
+    Continue,
+    YieldSwarm,
+    Stop,
+}
+
 impl Session {
     pub(super) async fn run_calls(
         &mut self,
         require_receipts: bool,
         on_event: &mut dyn Reporter,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let settings = self.routing.settings();
         let route = settings.provider.media_route(&settings.model);
         let mut stopped = false;
+        let mut yield_swarm = false;
         while (!require_receipts || self.journal.recording_warning().is_none())
             && let Some(call) = self.journal.dispatch()
         {
             match self.run_call(call, route, stopped, on_event).await {
-                Ok(stop) => stopped |= stop,
+                Ok(AfterCall::Stop) => stopped = true,
+                Ok(AfterCall::YieldSwarm) => yield_swarm = true,
+                Ok(AfterCall::Continue) => {}
                 Err(error) => {
                     let skipped = self
                         .journal
@@ -44,7 +53,7 @@ impl Session {
             self.wakes_paused = true;
             return Err(Error::NotApproved);
         }
-        Ok(())
+        Ok(yield_swarm)
     }
 
     async fn run_call(
@@ -53,7 +62,7 @@ impl Session {
         route: [u8; 32],
         stopped: bool,
         on_event: &mut dyn Reporter,
-    ) -> Result<bool, Error> {
+    ) -> Result<AfterCall, Error> {
         on_event.check()?;
         let cancellation = self.routing.transport.admit(&call).await?;
         let code = call.arguments.get("code").and_then(Value::as_str);
@@ -116,7 +125,13 @@ impl Session {
         on_event.flush().await;
         on_event.check()?;
         self.routing.transport.answer(&result).await?;
-        Ok(stop)
+        Ok(if stop {
+            AfterCall::Stop
+        } else if output.yield_swarm && !result.is_error {
+            AfterCall::YieldSwarm
+        } else {
+            AfterCall::Continue
+        })
     }
 
     async fn execute(

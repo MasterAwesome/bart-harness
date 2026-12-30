@@ -1020,7 +1020,7 @@ async fn swarm_attaches_the_skill_on_each_command_without_changing_the_cached_pr
 }
 
 #[tokio::test]
-async fn swarm_introduces_roles_only_on_assignment_and_refreshes_the_team() {
+async fn swarm_introduces_the_team_once_and_refreshes_the_objective() {
     let dir = TempDir::new("swarm-introductions");
     let check = "assert swarm.me == 'api'
 assert swarm.objective == 'Deliver the protocol'
@@ -1073,7 +1073,7 @@ swarm.submit('next',to='api')",
     idle(&root).await;
     run(
         &root,
-        "swarm.remove(c)\nswarm.add(d)\nswarm.add(d, topic='界'*2800)\nswarm.objective = 'Verify the rollout'",
+        "swarm.remove(c)\nswarm.add(d)\nswarm.objective = 'Verify the rollout'",
     )
     .await;
     assert_eq!(requests.lock().unwrap().len(), 4);
@@ -1093,7 +1093,6 @@ swarm.submit('next',to='api')",
         "api",
         "Build protocol",
         "Deliver the protocol",
-        "Topics: checks",
         "qa",
         "Verify protocol",
         "Verify storage",
@@ -1108,9 +1107,7 @@ swarm.submit('next',to='api')",
     );
     assert!(!delivery(3).contains("Verify protocol"));
     assert!(delivery(4).contains("Verify the rollout"));
-    assert!(delivery(4).contains("2 owned") && delivery(4).contains("swarm.topics()"));
-    assert!(!delivery(4).contains('界'));
-    assert!(delivery(4).contains("Unrelated work") && !delivery(4).contains("Verify storage"));
+    assert!(!delivery(4).contains("Verify protocol") && !delivery(4).contains("Unrelated work"));
     assert!(first.find("Build protocol").unwrap() < first.find("first").unwrap());
     assert!(
         !messages(1)[0]["content"]
@@ -1124,7 +1121,7 @@ swarm.submit('next',to='api')",
 }
 
 #[tokio::test]
-async fn swarm_introduces_the_full_team_or_directory_after_resume() {
+async fn swarm_uses_the_directory_for_large_teams_and_delivers_peer_notes_after_resume() {
     let dir = TempDir::new("large-swarm");
     let runtime = delegation_runtime(&dir);
     let (provider, requests) = serve(dir.path(), vec![
@@ -1182,30 +1179,22 @@ swarm.submit('check again',to='qa')",
     idle(&root).await;
     run(
         &root,
-        "swarm.objective = None\nassert swarm.objective is None",
+        "outcome = swarm.finish('The data passed independent verification.')\nassert swarm.objective is None\nassert 'independent verification' in swarm.read(after=outcome-1)[0]['text']",
     )
     .await;
     assert_eq!(root.finish().await, Finish::default());
     let captured = requests.lock().unwrap();
     assert_eq!(captured.len(), 5);
-    let delivery = |i: usize| {
-        captured[i]["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-    };
-    for i in [1, 3] {
-        let message = delivery(i);
-        assert!(
-            message.contains("Lunar dynamics") && message.contains("Verify data"),
-            "{message}"
-        );
-        assert!(message.contains("Unrelated math") && message.contains("Check the lunar dataset"));
+    for (i, role) in [(1, "Lunar dynamics"), (3, "Verify data")] {
+        let message = captured[i]["messages"].to_string();
+        assert!(message.contains(role) && message.contains("Check the lunar dataset"));
+        assert!(message.contains("34 workers") && message.contains("swarm.find()"));
+        assert!(!message.contains("Unrelated math"));
     }
-    let fallback = delivery(4);
-    assert!(fallback.contains("Updated goal") && fallback.contains("Verify data"));
-    assert!(fallback.contains("Topics: review"));
-    assert!(fallback.contains("34 workers") && fallback.contains("swarm.find()"));
-    assert!(!fallback.contains("Unrelated math") && !fallback.contains("Lunar dynamics"));
+    let messages = captured[4]["messages"].to_string();
+    assert!(messages.contains("Updated goal"));
+    assert_eq!(messages.matches("34 workers").count(), 1);
+    assert_eq!(messages.matches("orbit: checked").count(), 1);
 }
 
 #[tokio::test]
@@ -1344,7 +1333,6 @@ assert not any(hasattr(swarm, m) for m in ('spawn','members','topic'))
 for bad in (
     lambda: subagents.create('bad', 'work'),
     lambda: subagents.create('bad', ephemeral=True),
-    lambda: swarm.add(qa,topic='review'),
     lambda: swarm.submit('work',topic='missing'),
     lambda: swarm.submit('work',topic='missing',to='missing'),
     lambda: swarm.post('work',topic='#invalid'),
@@ -1353,12 +1341,11 @@ for bad in (
     except (BartError,TypeError): pass
     else: raise AssertionError('unexpected success')
 assert swarm.topics() == [] and subagents.get('bad') is None
-swarm.add(qa, fixer)
+swarm.add(qa)
 note = swarm.post('@qa silent', topic='notes')
 assert swarm.topics() == ['notes'] and swarm.owners('notes') == []
 assert not swarm.tasks(message=note) and not swarm.tasks()
-swarm.add(qa, topic='review')
-swarm.add(fixer, topic='review')
+swarm.add(qa, fixer, topic='review')
 swarm.add(fixer, topic='patch')
 assert swarm.owners('review') == ['fixer','qa']
 swarm.remove(fixer, topic='review')

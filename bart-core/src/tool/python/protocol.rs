@@ -123,6 +123,8 @@ pub(super) enum Helper {
         inline_media: bool,
     },
     Swarm(Value),
+    #[serde(rename = "swarm_yield")]
+    SwarmYield {},
     #[serde(rename = "subagent_create")]
     SubagentCreate {
         name: String,

@@ -148,7 +148,7 @@ struct Completion {
 struct Worker {
     generation: String,
     role: Option<Arc<str>>,
-    introduction: Option<Arc<str>>,
+    briefed_on: Option<Arc<str>>,
     settings: Settings,
     ephemeral: bool,
     member: bool,
@@ -164,7 +164,7 @@ impl Worker {
         Self {
             generation,
             role: role.map(Arc::from),
-            introduction: None,
+            briefed_on: None,
             settings,
             ephemeral,
             member: false,
@@ -272,6 +272,7 @@ struct Roster {
     active: usize,
     pending_replies: usize,
     swarm_batch: swarm::Batch,
+    review_due: bool,
     forward_approvals: bool,
     approvals: VecDeque<(String, Answer)>,
     closed: bool,
@@ -312,6 +313,7 @@ impl Roster {
         if matches!(worker.phase, Phase::Idle(_)) {
             worker.start(owner, name, self.forward_approvals, task)?;
             if worker.member {
+                self.review_due = false;
                 self.swarm_batch.start(&owner.jobs);
             } else {
                 self.pending_replies += 1;
@@ -484,6 +486,7 @@ impl AgentSupervisor {
                 active: 0,
                 pending_replies: 0,
                 swarm_batch: swarm::Batch::default(),
+                review_due: false,
                 forward_approvals: false,
                 approvals: VecDeque::new(),
                 closed: false,
@@ -515,7 +518,9 @@ impl AgentSupervisor {
     }
 
     pub(super) fn suspend_swarm_delegation(&self) {
-        if let SwarmAccess::Active { session_subagents } = &mut self.roster().swarm {
+        let mut roster = self.roster();
+        roster.review_due = false;
+        if let SwarmAccess::Active { session_subagents } = &mut roster.swarm {
             *session_subagents = false;
         }
     }
@@ -527,6 +532,7 @@ impl AgentSupervisor {
         {
             let mut roster = self.roster();
             if !active {
+                roster.review_due = false;
                 roster.swarm = SwarmAccess::Inactive;
             } else if !roster.swarm_active() {
                 roster.swarm = SwarmAccess::Active {
@@ -547,6 +553,7 @@ impl AgentSupervisor {
     }
 
     pub(super) fn user_input(&self, text: &Arc<str>) {
+        self.roster().review_due = false;
         self.authority.send_modify(|users| users.push(text.clone()));
     }
 
@@ -942,7 +949,9 @@ impl AgentSupervisor {
     pub(super) async fn reset(&self) -> Result<(), String> {
         let _guard = self.admission.write().await;
         let result = self.stop_drivers().await;
-        self.roster().swarm_batch.clear(&self.jobs);
+        let mut roster = self.roster();
+        roster.review_due = false;
+        roster.swarm_batch.clear(&self.jobs);
         result
     }
 

@@ -1,41 +1,10 @@
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
     ops::Bound::{Excluded, Unbounded},
     sync::Arc,
 };
-
-const INTRO_BYTES: usize = 8 * 1024;
-
-pub(super) struct Brief {
-    objective: Option<String>,
-    topics: Option<String>,
-    count: usize,
-}
-
-impl Brief {
-    pub(super) fn new(objective: Option<String>) -> Self {
-        Self {
-            objective,
-            topics: Some(String::new()),
-            count: 0,
-        }
-    }
-
-    pub(super) fn add_topic(&mut self, topic: &str) {
-        self.count += 1;
-        if let Some(names) = &mut self.topics {
-            if !names.is_empty() {
-                names.push_str(", ");
-            }
-            if names.len() + topic.len() > INTRO_BYTES {
-                self.topics = None;
-            } else {
-                names.push_str(topic);
-            }
-        }
-    }
-}
 
 fn append_profile(text: &mut String, name: &str, role: Option<&str>) {
     text.push_str(name);
@@ -118,50 +87,41 @@ impl Team {
         }
     }
 
-    pub(super) fn introduction(&self, name: &str, brief: &Brief) -> String {
-        let mut intro = String::from("Swarm");
-        if let Some(goal) = &brief.objective {
-            intro.push_str("\nObjective: ");
-            intro.push_str(goal);
-        }
+    pub(super) fn introduction(&self, name: &str) -> String {
+        const PROFILE_BYTES: usize = 1536;
+        let mut text = String::from("Swarm\nYou: ");
         let role = self.profiles.get(name).and_then(Option::as_deref);
-        let team_hint = format!("\nTeam: {} workers (swarm.find())", self.profiles.len());
-        let topic_hint = format!("\nTopics: {} owned (swarm.topics())", brief.count);
-        intro.push_str("\nYou: ");
-        let reserved = role.map_or(0, |r| r.len() + 2) + team_hint.len() + topic_hint.len();
-        let identity = if intro.len() + name.len() + reserved <= INTRO_BYTES {
-            name
-        } else {
-            "swarm.me"
-        };
-        append_profile(&mut intro, identity, role);
-        if brief.count > 0 {
-            if let Some(topics) = &brief.topics
-                && intro.len() + "\nTopics: ".len() + topics.len() + team_hint.len() <= INTRO_BYTES
-            {
-                intro.push_str("\nTopics: ");
-                intro.push_str(topics);
+        append_profile(
+            &mut text,
+            if name.len() <= PROFILE_BYTES {
+                name
             } else {
-                intro.push_str(&topic_hint);
+                "swarm.me"
+            },
+            role,
+        );
+        if self.profiles.len() > 1 {
+            let start = text.len();
+            text.push_str("\nTeammates:");
+            for (peer, role) in &self.profiles {
+                if peer.as_ref() == name {
+                    continue;
+                }
+                if text.len() - start + peer.len() + role.as_ref().map_or(0, |r| r.len())
+                    > PROFILE_BYTES
+                {
+                    text.truncate(start);
+                    let _ = write!(
+                        text,
+                        "\nTeam: {} workers (swarm.find())",
+                        self.profiles.len()
+                    );
+                    break;
+                }
+                text.push_str("\n  ");
+                append_profile(&mut text, peer, role.as_deref());
             }
         }
-        if self.profiles.len() <= 1 {
-            return intro;
-        }
-        let start = intro.len();
-        intro.push_str("\nTeam:");
-        for (peer, role) in &self.profiles {
-            if peer.as_ref() == name {
-                continue;
-            }
-            intro.push_str("\n  ");
-            append_profile(&mut intro, peer, role.as_deref());
-            if intro.len() > INTRO_BYTES {
-                intro.truncate(start);
-                intro.push_str(&team_hint);
-                break;
-            }
-        }
-        intro
+        text
     }
 }

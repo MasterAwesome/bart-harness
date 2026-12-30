@@ -2238,6 +2238,13 @@ if _CONFIG["delegating_session"] or _CONFIG["subagent"]:
             raise BartError("expected a nonempty string")
         return value
 
+    def _swarm_id(value, *, required=False):
+        if value is None and not required:
+            return None
+        if type(value) is not int or not 1 <= value <= (1 << 63) - 1:
+            raise BartError("message must be a positive integer")
+        return value
+
     class _Board:
         def _request(self, op, **kwargs):
             return _call("swarm", op=op, **kwargs)
@@ -2261,15 +2268,26 @@ if _CONFIG["delegating_session"] or _CONFIG["subagent"]:
                 raise BartError("query must be a string")
             return self._request("find", query=query, **_swarm_page(after, limit, str))
 
-        def read(self, *, after=0, limit=50, topic=None):
+        def read(self, *, after=0, limit=50, topic=None, thread=None):
             if topic is not None:
                 _swarm_label(topic)
-            return self._request("read", topic=topic, **_swarm_page(after, limit, int))
+            return self._request("read", topic=topic, thread=_swarm_id(thread), **_swarm_page(after, limit, int))
 
-        def post(self, text, *, topic=None):
+        def pins(self, *, after=0, limit=50, topic=None):
             if topic is not None:
                 _swarm_label(topic)
-            return self._request("post", text=_swarm_label(text), to=[], topic=topic, queue=False, urgent=False)
+            return self._request("read", topic=topic, pinned=True, **_swarm_page(after, limit, int))
+
+        def pin(self, message):
+            self._request("pin", message=_swarm_id(message, required=True), pinned=True)
+
+        def unpin(self, message):
+            self._request("pin", message=_swarm_id(message, required=True), pinned=False)
+
+        def post(self, text, *, topic=None, reply_to=None):
+            if topic is not None:
+                _swarm_label(topic)
+            return self._request("post", text=_swarm_label(text), to=[], topic=topic, reply_to=_swarm_id(reply_to), queue=False, urgent=False)
 
         def _submit(self, text, to, topic, urgent):
             if type(urgent) is not bool:
@@ -2352,7 +2370,15 @@ if _CONFIG["delegating_session"]:
     class _MainBoard(_Board):
         @_Board.objective.setter
         def objective(self, text):
-            self._request("set_objective", text=None if text is None else _swarm_label(text))
+            if text is None:
+                raise BartError("Use swarm.finish(reason) to close an idle objective, or submit the next step if work remains.")
+            self._request("set_objective", text=_swarm_label(text))
+
+        def yield_turn(self):
+            _call("swarm_yield")
+
+        def finish(self, reason):
+            return self._request("finish", reason=_swarm_label(reason))
 
         def submit(self, text, *, to=None, topic=None, urgent=False):
             return self._submit(text, to, topic, urgent)
@@ -2360,9 +2386,7 @@ if _CONFIG["delegating_session"]:
         def tasks(self, *, after=0, limit=50, pending=False, message=None):
             if type(pending) is not bool:
                 raise BartError("pending must be a bool")
-            if message is not None and (type(message) is not int or not 1 <= message <= (1 << 63) - 1):
-                raise BartError("message must be a positive integer")
-            return self._request("tasks", pending=pending, message=message, **_swarm_page(after, limit, int))
+            return self._request("tasks", pending=pending, message=_swarm_id(message), **_swarm_page(after, limit, int))
 
         def add(self, *agents, topic=None):
             if topic is not None:

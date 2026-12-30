@@ -228,7 +228,7 @@ impl Session {
         on_event.check()?;
         self.routing.transport.begin_turn().await?;
         let mut recovered = false;
-        loop {
+        let reply = loop {
             on_event.check()?;
             self.refresh_model(on_event).await;
             on_event.check()?;
@@ -238,6 +238,11 @@ impl Session {
                 while let Some(held) = self.inbox.next() {
                     self.add_input(held, true, on_event).await?;
                     on_event.check()?;
+                }
+                if let Some(peer) = self.context.peer.get()
+                    && let Some(note) = peer.preview().await
+                {
+                    self.push(Message::Notification(note), on_event).await;
                 }
             }
             self.refresh_instructions();
@@ -298,8 +303,8 @@ impl Session {
             on_event.event(Event::Responded(assistant.usage));
             let continues = assistant.continues;
             let refused = assistant.refused;
-            let require_receipts =
-                assistant.has_multiple_calls() && self.journal.recording_warning().is_none();
+            let multiple = assistant.has_multiple_calls();
+            let require_receipts = multiple && self.journal.recording_warning().is_none();
             let at = self.journal.history().len();
             self.push(Message::Assistant(assistant), on_event).await;
             if refused {
@@ -308,17 +313,37 @@ impl Session {
             }
             if !self.journal.calls_pending() && !continues {
                 on_event.check()?;
-                return match self.journal.history().get(at) {
-                    Some(Message::Assistant(reply)) => Ok(reply),
-                    _ => Err(Error::Context("missing assistant reply".into())),
-                };
+                if self.inbox.is_empty()
+                    && self.context.swarm_active()
+                    && let Some(agents) = self.context.agents()
+                    && let Some(note) = agents.take_swarm_review().await.map_err(Error::Context)?
+                {
+                    self.push(Message::Notification(note), on_event).await;
+                    continue;
+                }
+                break at;
             }
             Self::check_history_size(self.journal.bytes())?;
             on_event.flush().await;
-            self.run_calls(require_receipts, on_event).await?;
+            let yield_swarm = self.run_calls(require_receipts, on_event).await?;
             if !continues {
+                if yield_swarm
+                    && !multiple
+                    && self.inbox.is_empty()
+                    && self
+                        .context
+                        .agents()
+                        .is_some_and(|agents| agents.swarm_busy())
+                    && !self.context.jobs.has_notifications()
+                {
+                    break at;
+                }
                 self.report_jobs(on_event).await;
             }
+        };
+        match self.journal.history().get(reply) {
+            Some(Message::Assistant(reply)) => Ok(reply),
+            _ => Err(Error::Context("missing assistant reply".into())),
         }
     }
 }

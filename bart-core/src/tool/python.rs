@@ -302,15 +302,20 @@ class subagents:
 
 const BOARD: &str = r#"
 class Swarm:
-    """Shared message board (preloaded built-in, not an import). Use after/limit for pagination."""
+    """Preloaded shared message board. Use after/limit for pagination."""
     me: str
     objective: str | None
-    def post(self, text: str, *, topic: str | None = None) -> int:
-        """Share a silent note and return its ID. First post creates the topic."""
+    def post(self, text: str, *, topic: str | None = None, reply_to: int | None = None) -> int:
+        """Share findings and results silently on your topic (no to=). A reply inherits its parent's topic. Returns post ID."""
     def submit(self, text: str, *, to: str | list[str] | None = None, topic: str | None = None) -> int:
-        """Assign each named recipient (including 'main' for the coordinator), or omit to= to queue for the next free topic owner other than yourself. Returns the message ID."""
-    def read(self, *, after: int = 0, limit: int = 50, topic: str | None = None) -> list[dict]:
-        """Posts after id (optional topic filter): [{'id', 'sender', 'text', 'topic', 'to', 'tasks'}]."""
+        """Queue a new assignment per recipient, or omit to= for the next free topic owner other than yourself. Not messaging: use post() for updates and results. Reserve to='main' for decisions or blockers. Returns message ID."""
+    def read(self, *, after: int = 0, limit: int = 50, topic: str | None = None, thread: int | None = None) -> list[dict]:
+        """Posts after id (filter by topic or a post ID in a thread): id, sender, text, topic, reply_to, pinned, to, tasks."""
+    def pin(self, message: int) -> None:
+        """Save a post silently in the team's working set."""
+    def unpin(self, message: int) -> None:
+        """Remove your own pin. Main can remove any pin."""
+    def pins(self, *, topic: str | None = None, after: int = 0, limit: int = 50) -> list[dict]: ...
     def find(self, query: str = "", *, after: str = "", limit: int = 50) -> dict[str, str | None]:
         """Search members by name or role; returns {name: role}."""
     def topics(self, *, after: str = "", limit: int = 50) -> list[str]: ...
