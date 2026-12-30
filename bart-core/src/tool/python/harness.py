@@ -1968,6 +1968,8 @@ bart_builtins = dict(bart=bart, run=run, RunError=RunError, bg_run=bg_run, read=
 _DISPLAY_HOOK = "__bart_display__"
 _VIEW_CALLABLE_HOOK = "__bart_view_callable__"
 _PRINT_OR_DISPLAY_HOOK = "__bart_print_or_display__"
+_PRINT_CALLABLE_HOOK = "__bart_print_callable__"
+_DISPLAYED = object()
 
 
 def _view_callable(function):
@@ -1983,7 +1985,7 @@ def _view_callable(function):
 
 def _is_auto_display(function):
     mcp = bart_builtins["mcp"]
-    if function in (read, run, run_escaping) or function is mcp:
+    if function is read or function is run or function is run_escaping or function is mcp:
         return True
     if (web_search := helpers.get("web_search")) is not None and function is web_search:
         return True
@@ -1995,11 +1997,21 @@ def _is_auto_display(function):
     return False
 
 
-def _print_or_display(outer, inner, invoke):
-    if outer is builtins.print and _is_auto_display(inner):
-        _display_value(invoke(_view_callable(inner)))
-        return
-    outer(invoke(inner))
+def _print_callable(outer, inner):
+    if outer is not builtins.print or not _is_auto_display(inner):
+        return inner
+    view = _view_callable(inner)
+
+    def preview(*args, **kwargs):
+        _display_value(view(*args, **kwargs))
+        return _DISPLAYED
+
+    return preview
+
+
+def _print_or_display(outer, value):
+    if value is not _DISPLAYED:
+        outer(value)
 
 
 def _displayable(value):
@@ -2017,7 +2029,7 @@ def _display_value(value):
 
 class _ExpressionDisplay(ast.NodeTransformer):
     @staticmethod
-    def _rewrite_print(value):
+    def view_expression(value, *, display=False):
         if (
             isinstance(value, ast.Call)
             and isinstance(value.func, ast.Name)
@@ -2031,39 +2043,28 @@ class _ExpressionDisplay(ast.NodeTransformer):
             )
         ):
             inner = value.args[0]
-            call = ast.copy_location(ast.Call(
-                func=ast.Name(id="__bart_fn__", ctx=ast.Load()),
-                args=inner.args, keywords=inner.keywords), inner)
-            invoke = ast.copy_location(ast.Lambda(
-                args=ast.arguments(posonlyargs=[], args=[ast.arg(arg="__bart_fn__")],
-                                   kwonlyargs=[], kw_defaults=[], defaults=[]),
-                body=call), inner)
+            inner.func = ast.copy_location(ast.Call(
+                func=ast.Name(id=_PRINT_CALLABLE_HOOK, ctx=ast.Load()),
+                args=[value.func, inner.func], keywords=[]), inner.func)
             return ast.copy_location(ast.Call(
                 func=ast.Name(id=_PRINT_OR_DISPLAY_HOOK, ctx=ast.Load()),
-                args=[value.func, inner.func, invoke], keywords=[]), value)
-        return None
-
-    @classmethod
-    def view_expression(cls, value):
-        if rewritten := cls._rewrite_print(value):
-            return rewritten
+                args=[value.func, inner], keywords=[]), value)
         # Select the view before a bare call so MCP can return plain values elsewhere.
         if isinstance(value, ast.Call):
             value.func = ast.copy_location(ast.Call(
                 func=ast.Name(id=_VIEW_CALLABLE_HOOK, ctx=ast.Load()),
                 args=[value.func], keywords=[]), value.func)
+        if display:
+            return ast.copy_location(ast.Call(
+                func=ast.Name(id=_DISPLAY_HOOK, ctx=ast.Load()),
+                args=[value], keywords=[]), value)
         return value
 
     def visit_Expr(self, node):
         if isinstance(node.value, ast.Constant):
             return node
         node = self.generic_visit(node)
-        if rewritten := self._rewrite_print(node.value):
-            node.value = rewritten
-            return node
-        node.value = ast.copy_location(ast.Call(
-            func=ast.Name(id=_DISPLAY_HOOK, ctx=ast.Load()),
-            args=[self.view_expression(node.value)], keywords=[]), node.value)
+        node.value = self.view_expression(node.value, display=True)
         return node
 
 
@@ -2073,6 +2074,7 @@ helpers.update({
     _DISPLAY_HOOK: _display_value,
     _VIEW_CALLABLE_HOOK: _view_callable,
     _PRINT_OR_DISPLAY_HOOK: _print_or_display,
+    _PRINT_CALLABLE_HOOK: _print_callable,
 })
 namespace = {"__name__": "__main__", "__builtins__": helpers, "collections": collections,
              "importlib": importlib, "json": json,
@@ -2083,7 +2085,7 @@ def restore():
     """Removes globals that shadow a helper, and says which."""
     names = (
         bart_builtins.keys()
-        | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK, _PRINT_OR_DISPLAY_HOOK}
+        | {_DISPLAY_HOOK, _VIEW_CALLABLE_HOOK, _PRINT_OR_DISPLAY_HOOK, _PRINT_CALLABLE_HOOK}
         | set(_enabled)
     )
     if rebound := sorted(names & namespace.keys()):
