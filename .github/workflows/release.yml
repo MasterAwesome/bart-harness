@@ -1,0 +1,147 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the crate version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  build-linux:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, asset: bart-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: bart-linux-aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked -p bart --bin bart --release --target ${{ matrix.target }}
+      - run: cp target/${{ matrix.target }}/release/bart ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  build-macos:
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build darwin arm64
+        run: |
+          cargo build --locked -p bart --bin bart --release --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/bart bart-darwin-arm64
+      - name: Build darwin x86_64
+        run: |
+          cargo build --locked -p bart --bin bart --release --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/bart bart-darwin-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bart-darwin
+          path: |
+            bart-darwin-arm64
+            bart-darwin-x86_64
+
+  release:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Wait for CI on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          missing_since=""
+          failed_since=""
+          while true; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=20")
+            if jq -e 'any(.workflow_runs[]; .status == "completed" and .conclusion == "success")' <<< "$runs" >/dev/null; then
+              echo "CI passed for $GITHUB_SHA"
+              exit 0
+            fi
+            if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" >/dev/null; then
+              missing_since=""
+              failed_since=""
+              echo "Waiting for in-progress CI run on $GITHUB_SHA..."
+              sleep 20
+              continue
+            fi
+            now=$(date +%s)
+            if jq -e '.workflow_runs | length == 0' <<< "$runs" >/dev/null; then
+              missing_since=${missing_since:-$now}
+              if (( now - missing_since >= 60 )); then
+                echo "No ci.yml run found for $GITHUB_SHA" >&2
+                exit 1
+              fi
+              sleep 10
+              continue
+            fi
+            failed_since=${failed_since:-$now}
+            if (( now - failed_since >= 90 )); then
+              echo "CI did not succeed for $GITHUB_SHA" >&2
+              exit 1
+            fi
+            echo "CI ended without success; waiting briefly in case retry-unacquired re-queues it..."
+            sleep 15
+          done
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: release-assets
+      - name: Stage files and verify checksums
+        working-directory: release-assets
+        run: |
+          sed "s#^release=.*#release=https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME#" ../.github/install.sh > install.sh
+          files=(bart-linux-x86_64 bart-linux-aarch64 bart-darwin-arm64 bart-darwin-x86_64 install.sh)
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          printf '%s\n' "${files[@]}" SHA256SUMS > "$RUNNER_TEMP/bart-upload-list"
+      - name: Publish staged files
+        working-directory: release-assets
+        run: |
+          mapfile -t files < "$RUNNER_TEMP/bart-upload-list"
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
