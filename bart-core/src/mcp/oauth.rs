@@ -395,14 +395,12 @@ impl StreamableHttpClient for Authorized {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), TransportError> {
         self.call(auth_token, |token| {
-            let uri = uri.clone();
-            let session_id = session_id.clone();
-            let custom_headers = custom_headers.clone();
-            async move {
-                self.http
-                    .delete_session(uri, session_id, token, custom_headers)
-                    .await
-            }
+            self.http.delete_session(
+                uri.clone(),
+                session_id.clone(),
+                token,
+                custom_headers.clone(),
+            )
         })
         .await
     }
@@ -415,15 +413,13 @@ impl StreamableHttpClient for Authorized {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<rmcp::transport::common::client_side_sse::BoxedSseResponse, TransportError> {
         self.call(auth_token, |token| {
-            let uri = uri.clone();
-            let session_id = session_id.clone();
-            let last_event_id = last_event_id.clone();
-            let custom_headers = custom_headers.clone();
-            async move {
-                self.http
-                    .get_stream(uri, session_id, last_event_id, token, custom_headers)
-                    .await
-            }
+            self.http.get_stream(
+                uri.clone(),
+                session_id.clone(),
+                last_event_id.clone(),
+                token,
+                custom_headers.clone(),
+            )
         })
         .await
     }
@@ -437,22 +433,14 @@ impl StreamableHttpClient for Authorized {
         max_sse_event_size: usize,
     ) -> Result<rmcp::transport::common::client_side_sse::BoxedSseResponse, TransportError> {
         self.call(auth_token, |token| {
-            let uri = uri.clone();
-            let session_id = session_id.clone();
-            let last_event_id = last_event_id.clone();
-            let custom_headers = custom_headers.clone();
-            async move {
-                self.http
-                    .get_stream_with_max_sse_event_size(
-                        uri,
-                        session_id,
-                        last_event_id,
-                        token,
-                        custom_headers,
-                        max_sse_event_size,
-                    )
-                    .await
-            }
+            self.http.get_stream_with_max_sse_event_size(
+                uri.clone(),
+                session_id.clone(),
+                last_event_id.clone(),
+                token,
+                custom_headers.clone(),
+                max_sse_event_size,
+            )
         })
         .await
     }
@@ -466,15 +454,13 @@ impl StreamableHttpClient for Authorized {
     ) -> Result<rmcp::transport::streamable_http_client::StreamableHttpPostResponse, TransportError>
     {
         self.call(auth_token, |token| {
-            let uri = uri.clone();
-            let message = message.clone();
-            let session_id = session_id.clone();
-            let custom_headers = custom_headers.clone();
-            async move {
-                self.http
-                    .post_message(uri, message, session_id, token, custom_headers)
-                    .await
-            }
+            self.http.post_message(
+                uri.clone(),
+                message.clone(),
+                session_id.clone(),
+                token,
+                custom_headers.clone(),
+            )
         })
         .await
     }
@@ -489,22 +475,14 @@ impl StreamableHttpClient for Authorized {
     ) -> Result<rmcp::transport::streamable_http_client::StreamableHttpPostResponse, TransportError>
     {
         self.call(auth_token, |token| {
-            let uri = uri.clone();
-            let message = message.clone();
-            let session_id = session_id.clone();
-            let custom_headers = custom_headers.clone();
-            async move {
-                self.http
-                    .post_message_with_max_sse_event_size(
-                        uri,
-                        message,
-                        session_id,
-                        token,
-                        custom_headers,
-                        max_sse_event_size,
-                    )
-                    .await
-            }
+            self.http.post_message_with_max_sse_event_size(
+                uri.clone(),
+                message.clone(),
+                session_id.clone(),
+                token,
+                custom_headers.clone(),
+                max_sse_event_size,
+            )
         })
         .await
     }

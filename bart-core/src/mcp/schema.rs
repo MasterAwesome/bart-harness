@@ -175,13 +175,12 @@ fn children<'a>(key: &str, node: &'a Value, mut visit: impl FnMut(&'a Map<String
     true
 }
 
-fn empty_args_only(schema: &Map<String, Value>) -> bool {
+fn empty_args_only(schema: &Map<String, Value>, dialect: Dialect) -> bool {
     let max = schema.get("maxProperties").and_then(Value::as_u64);
-    let unevaluated = dialect(schema) == Some(Dialect::Modern)
+    let unevaluated = dialect == Dialect::Modern
         && !schema.contains_key("additionalProperties")
         && schema.get("unevaluatedProperties") == Some(&Value::Bool(false));
-    dialect(schema).is_some()
-        && schema.get("type").and_then(Value::as_str) == Some("object")
+    schema.get("type").and_then(Value::as_str) == Some("object")
         && (schema.get("additionalProperties") == Some(&Value::Bool(false))
             || max == Some(0)
             || unevaluated)
@@ -220,22 +219,15 @@ fn dialect(schema: &Map<String, Value>) -> Option<Dialect> {
 }
 
 pub(super) fn summary(schema: &Map<String, Value>) -> Option<String> {
-    if empty_args_only(schema) {
+    let mut view = View::new(schema)?;
+    if empty_args_only(schema, view.dialect) {
         return Some("{}".into());
     }
-    let dialect = dialect(schema)?;
-    let mut view = View {
-        root: schema,
-        refs: BTreeMap::new(),
-        pending: BTreeSet::new(),
-        dialect,
-    };
-    view.count_refs();
-    let root = view.lower(schema, 0)?;
+    let root = view.lower_root()?;
     if !view.pending.is_empty() {
         return None;
     }
-    ty::summary(&root, dialect)
+    ty::summary(&root, view.dialect)
 }
 
 pub(super) fn render_args(schema: &Map<String, Value>, rules: &mut String) -> (String, String) {
@@ -246,27 +238,18 @@ pub(super) fn render_return(schema: &Map<String, Value>, rules: &mut String) -> 
     render_with(schema, rules, Slot::Return)
 }
 
+#[derive(Clone, Copy)]
 enum Slot {
     Args,
     Return,
 }
 
 fn render_with(schema: &Map<String, Value>, rules: &mut String, slot: Slot) -> (String, String) {
-    dialect(schema)
-        .and_then(|dialect| {
-            let mut view = View {
-                root: schema,
-                refs: BTreeMap::new(),
-                pending: BTreeSet::new(),
-                dialect,
-            };
-            view.count_refs();
-            let root = view.lower(schema, 0)?;
+    View::new(schema)
+        .and_then(|mut view| {
+            let root = view.lower_root()?;
             let definitions = view.definitions()?;
-            Some(match slot {
-                Slot::Args => ty::render_args(&root, &definitions, dialect, rules),
-                Slot::Return => ty::render_return(&root, &definitions, dialect, rules),
-            })
+            Some(ty::render(&root, &definitions, view.dialect, rules, slot))
         })
         .unwrap_or_else(|| (format!("Schema[{}]", compact(schema)), String::new()))
 }
@@ -297,6 +280,20 @@ fn pointer(reference: &str) -> Option<Cow<'_, str>> {
 }
 
 impl<'a> View<'a> {
+    fn new(root: &'a Map<String, Value>) -> Option<Self> {
+        Some(Self {
+            root,
+            refs: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            dialect: dialect(root)?,
+        })
+    }
+
+    fn lower_root(&mut self) -> Option<Ty<'a>> {
+        self.count_refs();
+        self.lower(self.root, 0)
+    }
+
     fn count_refs(&mut self) {
         // A reachable cycle has an entry target with at least two incoming references.
         let mut todo = vec![self.root];

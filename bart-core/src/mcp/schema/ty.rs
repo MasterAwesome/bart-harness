@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::{Dialect, Keys};
+use super::{Dialect, Keys, Slot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Atom {
@@ -173,30 +173,74 @@ pub(super) fn summary(ty: &Ty<'_>, dialect: Dialect) -> Option<String> {
     (text.len() <= 200 && !text.contains('\n')).then_some(text)
 }
 
-pub(super) fn render_args(
+pub(super) fn render(
     ty: &Ty<'_>,
     definitions: &[(Reference<'_>, Ty<'_>)],
     dialect: Dialect,
     rules: &mut String,
+    slot: Slot,
 ) -> (String, String) {
-    Printer {
+    let printer = Printer {
         dialect,
         descriptions: true,
+    };
+    let (base, meta) = parts(ty);
+    let mut tail = String::new();
+    let head = if let (Slot::Args, Ty::Object(object)) = (slot, base)
+        && !object.fields.is_empty()
+    {
+        let has_descriptions = object
+            .fields
+            .iter()
+            .any(|field| parts(&field.ty).1.is_some_and(|m| m.description.is_some()));
+        let inline = (!has_descriptions).then(|| {
+            format!(
+                "{{{}}}",
+                joined(&object.fields, ", ", |field| printer.field(field, false))
+            )
+        });
+        let head = match inline {
+            Some(line) if line.len() <= 140 && !line.contains('\n') => line,
+            _ => format!(
+                "{{\n  {}\n}}",
+                joined(&object.fields, "\n  ", |field| printer.field(field, true))
+            ),
+        };
+        if let Some(extra) = &object.extra {
+            let _ = write!(tail, "\nextra args: {}", printer.extra(extra));
+        }
+        if !object.required_only.is_empty() {
+            let _ = write!(tail, "\nrequired keys: {}", compact(&object.required_only));
+        }
+        if let Some(meta) = meta {
+            let notes = printer.notes(meta, Layout::Root);
+            if !notes.is_empty() {
+                let _ = write!(tail, "\nargs annotations: ({})", notes.join(", "));
+            }
+            if let Some(default) = meta.default {
+                let _ = write!(tail, "\nargs default: {}", literal(default));
+            }
+        }
+        head
+    } else {
+        printer.ty(ty, Prec::Default, Layout::Root)
+    };
+    printer.write_defs(&mut tail, definitions);
+    if let Some(meta) = meta
+        && !meta.rules.is_empty()
+    {
+        let prefix = match slot {
+            Slot::Args => "",
+            Slot::Return => "return ",
+        };
+        let _ = write!(
+            rules,
+            "\n{prefix}{}: {}",
+            printer.rules_label(),
+            compact(&meta.rules)
+        );
     }
-    .render_args(ty, definitions, rules)
-}
-
-pub(super) fn render_return(
-    ty: &Ty<'_>,
-    definitions: &[(Reference<'_>, Ty<'_>)],
-    dialect: Dialect,
-    rules: &mut String,
-) -> (String, String) {
-    Printer {
-        dialect,
-        descriptions: true,
-    }
-    .render_return(ty, definitions, rules)
+    (head, tail)
 }
 
 fn parts<'a, 'b>(ty: &'b Ty<'a>) -> (&'b Ty<'a>, Option<&'b Meta<'a>>) {
@@ -221,85 +265,6 @@ struct Printer {
 }
 
 impl Printer {
-    fn render_args(
-        self,
-        ty: &Ty<'_>,
-        definitions: &[(Reference<'_>, Ty<'_>)],
-        rules: &mut String,
-    ) -> (String, String) {
-        let (base, meta) = parts(ty);
-        let mut tail = String::new();
-        let head = if let Ty::Object(object) = base
-            && !object.fields.is_empty()
-        {
-            let has_descriptions = object
-                .fields
-                .iter()
-                .any(|field| parts(&field.ty).1.is_some_and(|m| m.description.is_some()));
-            let inline = (!has_descriptions).then(|| {
-                format!(
-                    "{{{}}}",
-                    joined(&object.fields, ", ", |field| self.field(field, false))
-                )
-            });
-            let head = match inline {
-                Some(line) if line.len() <= 140 && !line.contains('\n') => line,
-                _ => format!(
-                    "{{\n  {}\n}}",
-                    joined(&object.fields, "\n  ", |field| self.field(field, true))
-                ),
-            };
-            if let Some(extra) = &object.extra {
-                let _ = write!(tail, "\nextra args: {}", self.extra(extra));
-            }
-            if !object.required_only.is_empty() {
-                let _ = write!(tail, "\nrequired keys: {}", compact(&object.required_only));
-            }
-            if let Some(meta) = meta {
-                let notes = self.notes(meta, Layout::Root);
-                if !notes.is_empty() {
-                    let _ = write!(tail, "\nargs annotations: ({})", notes.join(", "));
-                }
-                if let Some(default) = meta.default {
-                    let _ = write!(tail, "\nargs default: {}", literal(default));
-                }
-            }
-            head
-        } else {
-            self.ty(ty, Prec::Default, Layout::Root)
-        };
-        self.write_defs(&mut tail, definitions);
-        if let Some(meta) = meta
-            && !meta.rules.is_empty()
-        {
-            let _ = write!(rules, "\n{}: {}", self.rules_label(), compact(&meta.rules));
-        }
-        (head, tail)
-    }
-
-    fn render_return(
-        self,
-        ty: &Ty<'_>,
-        definitions: &[(Reference<'_>, Ty<'_>)],
-        rules: &mut String,
-    ) -> (String, String) {
-        let (_, meta) = parts(ty);
-        let head = self.ty(ty, Prec::Default, Layout::Root);
-        let mut defs = String::new();
-        self.write_defs(&mut defs, definitions);
-        if let Some(meta) = meta
-            && !meta.rules.is_empty()
-        {
-            let _ = write!(
-                rules,
-                "\nreturn {}: {}",
-                self.rules_label(),
-                compact(&meta.rules)
-            );
-        }
-        (head, defs)
-    }
-
     fn write_defs(self, out: &mut String, definitions: &[(Reference<'_>, Ty<'_>)]) {
         for (reference, ty) in definitions {
             let name = reference.alias.map_or_else(
