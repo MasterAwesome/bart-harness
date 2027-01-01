@@ -678,14 +678,13 @@ pub enum Status {
 }
 
 impl Output {
-    #[cfg(test)]
     #[must_use]
-    fn success(text: String) -> Self {
+    fn plain(text: String, status: Status) -> Self {
         Self {
             notes: String::new(),
             prefix_len: None,
             text,
-            status: Status::Succeeded,
+            status,
             jobs: Vec::new(),
             waited_jobs: Vec::new(),
             yield_swarm: false,
@@ -700,20 +699,11 @@ impl Output {
 
     #[must_use]
     pub(crate) fn error(notes: String) -> Self {
+        let text = output::render("", &notes);
         Self {
-            text: output::render("", &notes),
             notes,
             prefix_len: Some(0),
-            status: Status::Failed,
-            jobs: Vec::new(),
-            waited_jobs: Vec::new(),
-            yield_swarm: false,
-            media: Vec::new(),
-            generated: Vec::new(),
-            saved: None,
-            cell: None,
-            diffs: Vec::new(),
-            activities: Activities::default(),
+            ..Self::plain(text, Status::Failed)
         }
     }
 

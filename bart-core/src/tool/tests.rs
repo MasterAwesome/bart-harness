@@ -5,8 +5,7 @@ use crate::history::{Completeness, InlineMedia, SavedArtifact, test_support::PNG
 async fn delivered_text_fits_the_budget_whatever_is_added_late() {
     let dir = test_support::TempDir::new("deliver-fit");
     let context = test_support::context(dir.path(), Confinement::Unrestricted, 1000);
-    let mut output = Output::success("界".repeat(2000));
-    output.status = Status::Failed;
+    let mut output = Output::plain("界".repeat(2000), Status::Failed);
     output.media = vec![InlineMedia::new(PNG.to_vec(), None, "plot".into()).unwrap(); 3];
     let path = context.artifacts.dir().join("output-4.log");
     std::fs::write(&path, &output.text).unwrap();
@@ -46,7 +45,7 @@ async fn metadata_is_bounded_separate_and_delivery_is_idempotent() {
     let dir = test_support::TempDir::new("deliver-metadata");
     let context = test_support::context(dir.path(), Confinement::Unrestricted, 32 * 1024);
     let source = format!("{}TAIL", "α".repeat(20_000));
-    let mut result = Output::success(source.clone());
+    let mut result = Output::plain(source.clone(), Status::Succeeded);
     result.notes = (0..5000).map(|n| format!("record {n}\n")).collect();
     deliver(&mut result, &context).await;
     assert_eq!(&result.text[..32768], &source[..32768]);

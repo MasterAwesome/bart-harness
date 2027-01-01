@@ -357,7 +357,7 @@ pub(super) fn ordered(history: Cow<'_, [Message]>, labels: bool) -> Cow<'_, [Mes
                 before
             };
             if !before.is_empty() {
-                ordered.push(Message::User(before.to_owned().into()));
+                ordered.push(Message::User(before.into()));
             }
             let mut attachment = file.clone();
             attachment.label.clear();
@@ -366,7 +366,7 @@ pub(super) fn ordered(history: Cow<'_, [Message]>, labels: bool) -> Cow<'_, [Mes
             messages.next();
         }
         if !rest.is_empty() {
-            ordered.push(Message::User(rest.to_owned().into()));
+            ordered.push(Message::User(rest.into()));
         }
     }
     Cow::Owned(ordered)

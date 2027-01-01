@@ -49,18 +49,16 @@ impl Notice {
         match self {
             Self::Reply(note) => note,
             Self::Tagged { sender, post, body } => {
-                Notification {
-                    text: if body.len() <= grant {
-                        body.as_str().into()
-                    } else {
-                        format!("Swarm #{post} from {sender}\n\nRead with swarm.read(after={}, limit=1).", post - 1).into()
-                    },
-                    kind: NotificationKind::Swarm {
-                        sender: Some(sender),
-                        woke: false,
-                        usage: None,
-                    },
-                }
+                let text = if body.len() <= grant {
+                    body.as_str().into()
+                } else {
+                    format!(
+                        "Swarm #{post} from {sender}\n\nRead with swarm.read(after={}, limit=1).",
+                        post - 1
+                    )
+                    .into()
+                };
+                Notification::swarm(text, Some(sender), None)
             }
             Self::SwarmFinished(batch) => {
                 let mut text = match &batch.reports {
@@ -74,14 +72,7 @@ impl Notice {
                 };
                 text.push('\n');
                 text.push_str(SWARM_REVIEW);
-                Notification {
-                    text: text.into(),
-                    kind: NotificationKind::Swarm {
-                        sender: None,
-                        woke: false,
-                        usage: batch.usage,
-                    },
-                }
+                Notification::swarm(text.into(), None, batch.usage)
             }
         }
     }

@@ -6,7 +6,39 @@ use std::{
 use tokio::sync::Semaphore;
 
 use super::{Cache, Error, Provider, Request, Tools};
-use crate::history::{Message, Notification, NotificationKind, ToolDefinition as Definition};
+use crate::history::{
+    Assistant, Media, Message, Notification, NotificationKind, ToolDefinition as Definition,
+    ToolResult,
+};
+
+pub(super) enum Entry<'a> {
+    Text(Cow<'a, str>),
+    Media(&'a Media),
+    Assistant(&'a Assistant),
+    ToolResult(&'a ToolResult),
+}
+
+pub(super) fn inputs(
+    history: &[Message],
+    start: usize,
+) -> impl Iterator<Item = (usize, Entry<'_>)> {
+    let history = history.get(start..).unwrap_or_default();
+    history.iter().enumerate().filter_map(move |(at, message)| {
+        let entry = match message {
+            Message::User(_)
+            | Message::UserSource(_)
+            | Message::Checkpoint(_)
+            | Message::Instruction(_)
+            | Message::Swarm(_)
+            | Message::Skill(_)
+            | Message::Notification(_) => Entry::Text(input_text(history, at)?),
+            Message::Media(image) => Entry::Media(image),
+            Message::Assistant(assistant) => Entry::Assistant(assistant),
+            Message::ToolResult(result) => Entry::ToolResult(result),
+        };
+        Some((start + at, entry))
+    })
+}
 
 fn job_event(message: &Message) -> Option<&Notification> {
     match message {

@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::{Error, Event, Reporter, Session, routing::Routing};
 use crate::{
     diagnostics::Attempts,
-    history::{Assistant, Content, Message},
+    history::{Assistant, Message, parts_text},
     provider::{self, Delta, Request, Retry},
 };
 
@@ -55,14 +55,7 @@ impl Session {
             if assistant.refused || assistant.continues {
                 return None;
             }
-            let text: String = assistant
-                .parts
-                .iter()
-                .filter_map(|part| match &part.content {
-                    Content::Text(text) => Some(text.as_ref()),
-                    _ => None,
-                })
-                .collect();
+            let text = parts_text(&assistant.parts);
             let title = serde_json::from_str::<Name>(&text).ok()?.name;
             let base = title.trim().to_owned();
             match record {

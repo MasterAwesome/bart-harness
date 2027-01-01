@@ -108,10 +108,10 @@ impl Output {
             let content = match block["type"].as_str() {
                 Some("text") => block["text"]
                     .as_str()
-                    .map(|text| Content::Text(text.to_owned().into())),
+                    .map(|text| Content::Text(text.into())),
                 Some("thinking") => block["thinking"]
                     .as_str()
-                    .map(|text| Content::Reasoning(text.to_owned().into())),
+                    .map(|text| Content::Reasoning(text.into())),
                 Some("redacted_thinking") => {
                     self.message_parts.push(Part {
                         content: Content::Other,

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     agent::prompt::SWARM_REVIEW,
-    history::{AgentOutcome, Notification, NotificationKind, Usage},
+    history::{AgentOutcome, Notification, Usage},
     tool::{Context, Jobs},
 };
 use rusqlite::Connection;
@@ -85,11 +85,7 @@ impl Batch {
             self.first_task = Some(self.first_task.map_or(id, |first| first.min(id)));
         }
         if let Some(next) = usage {
-            if let Some(total) = &mut self.usage {
-                total.accumulate(next);
-            } else {
-                self.usage = Some(next);
-            }
+            Usage::accumulate(&mut self.usage, next);
         }
         if drained {
             self.running -= 1;
@@ -134,14 +130,7 @@ impl Peer {
             })
             .await
             .ok()??;
-        Some(Notification {
-            text: text.into(),
-            kind: NotificationKind::Swarm {
-                sender: None,
-                woke: false,
-                usage: None,
-            },
-        })
+        Some(Notification::swarm(text.into(), None, None))
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -298,15 +287,8 @@ impl AgentSupervisor {
         let Some(goal) = self.boards.run(|db| store::objective(db)).await? else {
             return Ok(None);
         };
-        Ok(Some(Notification {
-            text: format!("The team is idle with an open objective: {goal}\n\n{SWARM_REVIEW}")
-                .into(),
-            kind: NotificationKind::Swarm {
-                sender: None,
-                woke: false,
-                usage: None,
-            },
-        }))
+        let text = format!("The team is idle with an open objective: {goal}\n\n{SWARM_REVIEW}");
+        Ok(Some(Notification::swarm(text.into(), None, None)))
     }
 
     pub(in crate::agent) fn swarm_busy(&self) -> bool {

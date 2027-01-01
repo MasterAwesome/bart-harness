@@ -3,7 +3,8 @@ use std::{collections::HashMap, sync::Mutex};
 use reqwest::StatusCode;
 use serde_json::Value;
 
-use super::{HttpProtocol, ImageDetail, error::context_overflow};
+use super::{Capability, HttpProtocol, ImageDetail, Request, error::context_overflow};
+use crate::history::Message;
 
 const MAX_PROFILES: usize = 4096;
 
@@ -32,6 +33,22 @@ pub(super) struct Sent {
     pub(super) media_resolution: Option<MediaResolution>,
 }
 
+impl Sent {
+    pub(super) fn responses(request: &Request, history: &[Message]) -> Self {
+        Self {
+            verbosity: request.verbosity.is_some(),
+            image_detail: Self::detail(request.image_detail, history),
+            media_resolution: None,
+        }
+    }
+
+    pub(super) fn detail(detail: ImageDetail, history: &[Message]) -> Option<ImageDetail> {
+        (detail != ImageDetail::Omit && history.iter().any(|message| {
+            matches!(message, Message::Media(media) if Capability::input(&media.media_type) == Capability::Image)
+        })).then_some(detail)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Profile {
     verbosity_unsupported: bool,
@@ -40,11 +57,19 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub(super) fn verbosity(self, requested: Option<&str>) -> Option<&str> {
+    pub(super) fn apply<'a>(self, request: &Request<'a>) -> Request<'a> {
+        Request {
+            verbosity: self.verbosity(request.verbosity),
+            image_detail: self.image_detail(request.image_detail),
+            ..*request
+        }
+    }
+
+    fn verbosity(self, requested: Option<&str>) -> Option<&str> {
         (!self.verbosity_unsupported).then_some(requested).flatten()
     }
 
-    pub(super) fn image_detail(self, requested: ImageDetail) -> ImageDetail {
+    fn image_detail(self, requested: ImageDetail) -> ImageDetail {
         self.max_image_detail
             .map_or(requested, |limit| requested.min(limit))
     }

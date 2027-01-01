@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
+use super::prepare::{Entry, inputs};
 use super::{Delta, Error, Request};
 use crate::history::{Arguments, Assistant, Content, Message, Part, ToolCall, Usage};
 
@@ -73,7 +74,7 @@ pub(super) fn models(list: &Value) -> Result<super::Page, Error> {
                     .restrict(super::GenerationMethod::Interactions);
             }
             model.name = row["displayName"].as_str().map(str::to_owned);
-            model.efforts = (row["thinking"] == true).then(|| EFFORTS.map(String::from).to_vec());
+            model.efforts = (row["thinking"] == true).then(|| EFFORTS.map(String::from).into());
             model.context_window = row["inputTokenLimit"].as_u64();
             model.max_output_tokens = row["outputTokenLimit"].as_u64();
             Some(model)
@@ -111,14 +112,11 @@ pub(super) fn body(
         .history
         .iter()
         .filter_map(|message| match message {
-            Message::Assistant(assistant) => Some(&assistant.parts),
+            Message::Assistant(assistant) => Some(assistant.calls()),
             _ => None,
         })
         .flatten()
-        .filter_map(|part| match &part.content {
-            Content::ToolCall(call) => Some((call.id.as_str(), call.name.as_str())),
-            _ => None,
-        })
+        .map(|call| (call.id.as_str(), call.name.as_str()))
         .collect();
     let mut contents: Vec<Value> = Vec::new();
     let mut functions = false;
@@ -134,23 +132,14 @@ pub(super) fn body(
     let turn = turn_start(&request.history);
     let mut emitted_per_part = false;
     let mut global_level: Option<&'static str> = None;
-    for (at, message) in request.history.iter().enumerate() {
+    for (at, message) in inputs(&request.history, 0) {
         match message {
-            Message::User(_)
-            | Message::UserSource(_)
-            | Message::Checkpoint(_)
-            | Message::Instruction(_)
-            | Message::Swarm(_)
-            | Message::Skill(_)
-            | Message::Notification(_) => {
-                let Some(text) = super::prepare::input_text(&request.history, at) else {
-                    continue;
-                };
+            Entry::Text(text) => {
                 if !text.is_empty() {
                     push("user", json!({ "text": text }));
                 }
             }
-            Message::Media(image) => {
+            Entry::Media(image) => {
                 if !image.label.is_empty() {
                     push("user", json!({ "text": image.label }));
                 }
@@ -171,17 +160,17 @@ pub(super) fn body(
                 }
                 push("user", part);
             }
-            Message::ToolResult(result) => {
-                let mut response = json!({
+            Entry::ToolResult(result) => {
+                let mut part = json!({ "functionResponse": {
                     "name": names.get(result.call_id.as_str()).copied().unwrap_or_default(),
                     "response": { if result.is_error { "error" } else { "output" }: result.output },
-                });
+                }});
                 if !result.call_id.starts_with(GENERATED_ID) {
-                    response["id"] = result.call_id.as_str().into();
+                    part["functionResponse"]["id"] = result.call_id.as_str().into();
                 }
-                push("user", json!({ "functionResponse": response }));
+                push("user", part);
             }
-            Message::Assistant(assistant) => {
+            Entry::Assistant(assistant) => {
                 let same = request.same_model(assistant);
                 let mut unsigned_call = !same || at >= turn;
                 for part in &assistant.parts {
@@ -211,14 +200,13 @@ pub(super) fn body(
                             if let Some(text) = call.arguments.rejected_replay(&call.id) {
                                 push("model", json!({"text": text}));
                             }
-                            let mut wire = json!({
+                            let mut part = json!({ "functionCall": {
                                 "name": call.name,
-                                "args": call.arguments.as_object().map_or_else(|| json!({}), |args| Value::Object(args.clone())),
-                            });
+                                "args": call.arguments.as_object().unwrap_or(&Map::new()),
+                            }});
                             if !call.id.starts_with(GENERATED_ID) {
-                                wire["id"] = call.id.as_str().into();
+                                part["functionCall"]["id"] = call.id.as_str().into();
                             }
-                            let mut part = json!({ "functionCall": wire });
                             if std::mem::take(&mut unsigned_call) {
                                 part["thoughtSignature"] = STAND_IN.into();
                             }

@@ -1,8 +1,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::prepare::{Entry, inputs};
 use super::{Delta, Error, Generation, Request, gemini, media};
-use crate::history::{Assistant, Content, InlineMedia, Message, Part, ToolCall, Usage};
+use crate::history::{Assistant, Content, InlineMedia, Part, ToolCall, Usage};
 
 const MAX_CALLS: usize = 4096;
 const MAX_REASONING_DETAILS: usize = 4096;
@@ -25,21 +26,12 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
         .provider
         .at("https://generativelanguage.googleapis.com/v1beta/openai")
         .then(|| gemini::turn_start(&request.history));
-    for (at, message) in request.history.iter().enumerate() {
+    for (at, message) in inputs(&request.history, 0) {
         match message {
-            Message::User(_)
-            | Message::UserSource(_)
-            | Message::Checkpoint(_)
-            | Message::Instruction(_)
-            | Message::Swarm(_)
-            | Message::Skill(_)
-            | Message::Notification(_) => {
-                let Some(text) = super::prepare::input_text(&request.history, at) else {
-                    continue;
-                };
+            Entry::Text(text) => {
                 messages.push(json!({ "role": "user", "content": text }));
             }
-            Message::Media(image) => {
+            Entry::Media(image) => {
                 let mut content = Vec::new();
                 if !image.label.is_empty() {
                     content.push(json!({ "type": "text", "text": image.label }));
@@ -47,12 +39,12 @@ pub(super) fn body(request: &Request) -> std::io::Result<Value> {
                 content.push(media::Input::saved(image)?.chat(request.image_detail)?);
                 messages.push(media::message("user", "content", content));
             }
-            Message::Assistant(assistant) => {
+            Entry::Assistant(assistant) => {
                 let same = request.same_model(assistant);
                 let needs_signature = google_turn.is_some_and(|turn| !same || at >= turn);
                 messages.extend(assistant_message(assistant, same, needs_signature));
             }
-            Message::ToolResult(result) => messages.push(json!({
+            Entry::ToolResult(result) => messages.push(json!({
                 "role": "tool",
                 "tool_call_id": result.call_id,
                 "content": result.output,
@@ -837,13 +829,7 @@ impl Stream {
 }
 
 pub(super) fn collect_search(parts: &[Part], search: &mut super::search::SearchResult) {
-    let text: String = parts
-        .iter()
-        .filter_map(|part| match &part.content {
-            Content::Text(text) => Some(text.as_ref()),
-            _ => None,
-        })
-        .collect();
+    let text = crate::history::parts_text(parts);
     for part in parts {
         let annotations = part
             .replay

@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::prepare::{Entry, inputs};
 use super::{Delta, Error, Request};
-use crate::history::{Arguments, Assistant, Content, Message, Part, ToolCall, Usage};
+use crate::history::{Arguments, Assistant, Content, Part, ToolCall, Usage};
 
 const VERSION: &str = "2023-06-01";
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -134,23 +135,14 @@ pub(super) fn body(request: &Request, max_tokens: u64) -> std::io::Result<Value>
 fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
     let mut messages: Vec<Value> = Vec::new();
     let mut push = |role: &str, block| super::media::append(&mut messages, role, "content", block);
-    for (at, message) in request.history.iter().enumerate() {
+    for (_, message) in inputs(&request.history, 0) {
         match message {
-            Message::User(_)
-            | Message::UserSource(_)
-            | Message::Checkpoint(_)
-            | Message::Instruction(_)
-            | Message::Swarm(_)
-            | Message::Skill(_)
-            | Message::Notification(_) => {
-                let Some(text) = super::prepare::input_text(&request.history, at) else {
-                    continue;
-                };
+            Entry::Text(text) => {
                 if !text.is_empty() {
                     push("user", json!({ "type": "text", "text": text }));
                 }
             }
-            Message::Media(image) => {
+            Entry::Media(image) => {
                 if !image.label.is_empty() {
                     push("user", json!({ "type": "text", "text": image.label }));
                 }
@@ -165,7 +157,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                 block["source"]["data"] = image.base64()?.into();
                 push("user", block);
             }
-            Message::ToolResult(result) => push(
+            Entry::ToolResult(result) => push(
                 "user",
                 json!({
                     "type": "tool_result",
@@ -174,7 +166,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                     "is_error": result.is_error,
                 }),
             ),
-            Message::Assistant(assistant) => {
+            Entry::Assistant(assistant) => {
                 let same = request.same_model(assistant);
                 let official = request.provider.at("https://api.anthropic.com/v1");
                 for part in &assistant.parts {
@@ -205,7 +197,7 @@ fn messages(request: &Request) -> std::io::Result<Vec<Value>> {
                                 "assistant",
                                 json!({
                                     "type":"tool_use", "id":call.id, "name":call.name,
-                                    "input":call.arguments.as_object().map_or_else(|| json!({}), |input| Value::Object(input.clone())),
+                                    "input":call.arguments.as_object().unwrap_or(&Map::new()),
                                 }),
                             );
                         }
@@ -739,11 +731,11 @@ impl Block {
         };
         let content = match self.kind {
             Kind::Text { .. } => match value["text"].as_str() {
-                Some(text) if !text.is_empty() => Content::Text(text.to_owned().into()),
+                Some(text) if !text.is_empty() => Content::Text(text.into()),
                 _ => Content::Other,
             },
             Kind::Thinking { .. } => match value["thinking"].as_str() {
-                Some(text) if !text.is_empty() => Content::Reasoning(text.to_owned().into()),
+                Some(text) if !text.is_empty() => Content::Reasoning(text.into()),
                 _ => Content::Other,
             },
             Kind::Unknown => {

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::prepare::{Entry, inputs};
 use super::{
     Error, Model, Observation, Observer, Protocol, Request, StatusCode, Tools, Trace, Visibility,
     deliver, observe, prepare, quota_retry, unix_now, validate,
@@ -554,21 +555,10 @@ fn result_attachment(message: &Message) -> bool {
 
 fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
     let mut blocks = Vec::new();
-    for (at, message) in history.iter().enumerate() {
+    for (_, message) in inputs(history, 0) {
         let text = match message {
-            Message::User(_)
-            | Message::UserSource(_)
-            | Message::Checkpoint(_)
-            | Message::Instruction(_)
-            | Message::Swarm(_)
-            | Message::Skill(_)
-            | Message::Notification(_) => {
-                let Some(text) = prepare::input_text(history, at) else {
-                    continue;
-                };
-                text.into_owned()
-            }
-            Message::Assistant(assistant) => {
+            Entry::Text(text) => text.into_owned(),
+            Entry::Assistant(assistant) => {
                 let parts: Vec<_> = assistant
                     .parts
                     .iter()
@@ -582,7 +572,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
                 }
                 format!("<assistant>{}</assistant>", json!(parts))
             }
-            Message::ToolResult(result) => {
+            Entry::ToolResult(result) => {
                 let call = crate::xml::attr(&result.call_id);
                 let failure = if result.is_error {
                     r#" failed="true""#
@@ -598,7 +588,7 @@ fn project(history: &[Message]) -> Result<Vec<u8>, Error> {
                     )
                 }
             }
-            Message::Media(image) => {
+            Entry::Media(image) => {
                 if !image.label.is_empty() {
                     blocks.push(json!({"type":"text","text":image.label}));
                 }

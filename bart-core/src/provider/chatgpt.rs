@@ -368,15 +368,11 @@ async fn receive(
             state.http = true;
             return Ok(Outcome::Http(state.current_turn()));
         };
-        let profile = resources
+        let effective = resources
             .profiles
             .profile(protocol, &endpoint_key, request.model)
-            .merge(floor);
-        let effective = Request {
-            verbosity: profile.verbosity(request.verbosity),
-            image_detail: profile.image_detail(request.image_detail),
-            ..*request
-        };
+            .merge(floor)
+            .apply(request);
         let metadata = client_metadata(
             &effective,
             tokens,
@@ -462,13 +458,7 @@ fn frame(
     let previous =
         last.filter(|last| last.options == options && request.history.starts_with(&last.prefix));
     let start = previous.as_ref().map_or(0, |last| last.prefix.len());
-    let sent = super::negotiate::Sent {
-        verbosity: request.verbosity.is_some(),
-        image_detail: (request.image_detail != super::ImageDetail::Omit
-            && super::http::has_image(&request.history[start..]))
-        .then_some(request.image_detail),
-        media_resolution: None,
-    };
+    let sent = super::negotiate::Sent::responses(&request, &request.history[start..]);
     let payload = Create {
         kind: "response.create",
         previous_response_id: previous.as_ref().map(|last| last.response_id.as_str()),

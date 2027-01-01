@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::{AgentSupervisor, Completion, Notice, Phase, Worker};
 use crate::{
     agent::{Event, Input, Opener, Reporter, Session, SessionPlan, Settings},
-    history::{AgentOutcome, Content, Usage},
+    history::{AgentOutcome, Usage, parts_text},
     preferences::State,
 };
 
@@ -392,11 +392,7 @@ impl Runtime {
         };
         let mut collect = |event: Event<'_>| {
             if let Event::Responded(Some(next)) = event {
-                if let Some(total) = usage {
-                    total.accumulate(next);
-                } else {
-                    *usage = Some(next);
-                }
+                Usage::accumulate(usage, next);
             }
             self.report(id, event, briefing.as_ref());
         };
@@ -404,14 +400,7 @@ impl Runtime {
             .turn(Input::from(input), &mut collect)
             .await
             .map_err(|e| e.to_string())?;
-        let result = reply
-            .parts
-            .iter()
-            .filter_map(|part| match &part.content {
-                Content::Text(text) => Some(text.as_ref()),
-                _ => None,
-            })
-            .collect();
+        let result = parts_text(&reply.parts);
         if route.board() {
             child.report_board_jobs(&mut collect).await;
         }

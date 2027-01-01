@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::prepare::{Entry, inputs};
 use super::{Delta, Error, Request, persistent::ReasoningMode};
 use crate::history::{
     Assistant, Content, Message, Part, ToolCall, ToolDefinition as Definition, Usage,
@@ -103,27 +104,16 @@ impl Options {
     ) -> Result<Payload<'a>, Error> {
         let mut items = Vec::with_capacity(request.history.len().saturating_sub(start));
         let persistent = matches!(self.rest.reasoning, Some(Reasoning::Persistent { .. }));
-        for (index, message) in request.history.iter().enumerate().skip(start) {
+        for (index, message) in inputs(&request.history, start) {
             match message {
-                Message::User(_)
-                | Message::UserSource(_)
-                | Message::Checkpoint(_)
-                | Message::Instruction(_)
-                | Message::Swarm(_)
-                | Message::Skill(_)
-                | Message::Notification(_) => {
-                    let Some(text) =
-                        super::prepare::input_text(&request.history[start..], index - start)
-                    else {
-                        continue;
-                    };
+                Entry::Text(text) => {
                     items.push(Input::Message(json!({
                         "type": "message",
                         "role": "user",
                         "content": [{ "type": "input_text", "text": text }],
                     })));
                 }
-                Message::Media(image) => {
+                Entry::Media(image) => {
                     let mut content = Vec::new();
                     if !image.label.is_empty() {
                         content.push(json!({ "type": "input_text", "text": image.label }));
@@ -137,7 +127,7 @@ impl Options {
                     item["type"] = "message".into();
                     items.push(Input::Message(item));
                 }
-                Message::Assistant(assistant) => {
+                Entry::Assistant(assistant) => {
                     let same_model = request.same_model(assistant);
                     for part in &assistant.parts {
                         match &part.replay {
@@ -153,7 +143,7 @@ impl Options {
                         }
                     }
                 }
-                Message::ToolResult(result) => {
+                Entry::ToolResult(result) => {
                     let custom = self.tool_input == InputMode::Custom
                         && custom_output(request, index, &result.call_id);
                     items.push(Input::Output {

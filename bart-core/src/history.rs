@@ -424,6 +424,17 @@ impl JobOutcome {
 }
 
 impl Notification {
+    pub(crate) fn swarm(text: Arc<str>, sender: Option<String>, usage: Option<Usage>) -> Self {
+        Self {
+            text,
+            kind: NotificationKind::Swarm {
+                sender,
+                woke: false,
+                usage,
+            },
+        }
+    }
+
     #[must_use]
     pub fn body(&self) -> &str {
         let suffix = match self.kind {
@@ -471,6 +482,16 @@ pub struct Assistant<M = Arc<Media>> {
 pub struct Part<M = Arc<Media>> {
     pub content: Content<M>,
     pub replay: Option<Arc<Value>>,
+}
+
+pub(crate) fn parts_text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match &part.content {
+            Content::Text(text) => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Part {
@@ -556,9 +577,9 @@ impl Arguments {
         match serde_json::from_str(raw) {
             Ok(value) => Self::Json {
                 value: Arc::new(value),
-                wire: raw.to_owned().into(),
+                wire: raw.into(),
             },
-            Err(_) => Self::Invalid(raw.to_owned().into()),
+            Err(_) => Self::Invalid(raw.into()),
         }
     }
 
@@ -714,19 +735,23 @@ pub struct Usage {
 }
 
 impl Usage {
-    pub(crate) fn accumulate(&mut self, next: Self) {
+    pub(crate) fn accumulate(usage: &mut Option<Self>, next: Self) {
         fn add(total: &mut Option<u64>, value: Option<u64>) {
             if let Some(n) = value {
                 *total = Some(total.unwrap_or_default().saturating_add(n));
             }
         }
-        self.input_tokens = self.input_tokens.saturating_add(next.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(next.output_tokens);
-        add(&mut self.cache_read_tokens, next.cache_read_tokens);
-        add(&mut self.cache_write_tokens, next.cache_write_tokens);
-        add(&mut self.reasoning_tokens, next.reasoning_tokens);
+        let Some(total) = usage else {
+            *usage = Some(next);
+            return;
+        };
+        total.input_tokens = total.input_tokens.saturating_add(next.input_tokens);
+        total.output_tokens = total.output_tokens.saturating_add(next.output_tokens);
+        add(&mut total.cache_read_tokens, next.cache_read_tokens);
+        add(&mut total.cache_write_tokens, next.cache_write_tokens);
+        add(&mut total.reasoning_tokens, next.reasoning_tokens);
         if let Some(cost) = next.cost {
-            self.cost = Some(self.cost.map_or(cost, |sum| sum + cost));
+            total.cost = Some(total.cost.map_or(cost, |sum| sum + cost));
         }
     }
 }

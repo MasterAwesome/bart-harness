@@ -1,5 +1,5 @@
 use super::*;
-use crate::history::{Assistant, Part, ToolCall, ToolResult};
+use crate::history::{Assistant, Content, Part, ToolCall, ToolResult};
 
 fn plan(history: &[Message], window: u64) -> Result<(Plan, Input), Error> {
     Plan::prepare(PlanInput {

@@ -7,7 +7,10 @@ use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use sha1::Digest as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message as WsMessage, protocol::Role},
@@ -208,6 +211,41 @@ fn service_tier_is_limited_to_codex_catalog() {
     );
 }
 
+async fn read_ws_head(tcp: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let mut bytes = [0; 4096];
+        let read = tcp.read(&mut bytes).await.unwrap();
+        assert_ne!(read, 0, "EOF before WebSocket request headers completed");
+        head.extend_from_slice(&bytes[..read]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn upgrade_response(head: &str, extra: &str) -> String {
+    let key = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+        .unwrap()
+        .1
+        .trim();
+    let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(format!(
+        "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    )));
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n{extra}\r\n"
+    )
+}
+
+async fn accept_websocket(mut tcp: TcpStream) -> WebSocketStream<TcpStream> {
+    let head = read_ws_head(&mut tcp).await;
+    tcp.write_all(upgrade_response(&head, "").as_bytes())
+        .await
+        .unwrap();
+    WebSocketStream::from_raw_socket(tcp, Role::Server, None).await
+}
+
 async fn serve() -> (String, Frames) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -218,33 +256,19 @@ async fn serve() -> (String, Frames) {
         let mut connection = 0;
         loop {
             let (mut tcp, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                let mut bytes = [0; 4096];
-                let read = tcp.read(&mut bytes).await.unwrap();
-                head.extend_from_slice(&bytes[..read]);
-            }
-            let head = String::from_utf8(head).unwrap();
+            let head = read_ws_head(&mut tcp).await;
             assert!(
                 !head.to_ascii_lowercase().contains("x-codex-turn-state:"),
                 "WS handshake must not carry x-codex-turn-state: {head}"
             );
-            let key = head
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-                .unwrap()
-                .1
-                .trim();
-            let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(
-                format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
-            ));
             let route = if connection == 0 {
                 "x-codex-turn-state: ignored-101-token\r\n"
             } else {
                 ""
             };
-            tcp.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n{route}\r\n").as_bytes()).await.unwrap();
+            tcp.write_all(upgrade_response(&head, route).as_bytes())
+                .await
+                .unwrap();
             let mut ws = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
             let seen = Arc::clone(&seen);
             let responses = Arc::clone(&responses);
@@ -528,31 +552,32 @@ async fn proxy_child() {
         .await;
 }
 
+async fn stream_error(origin: &str) -> super::super::Error {
+    let dir = tempfile::tempdir().unwrap();
+    let services = Services::new(dir.path().join("auth.json"));
+    save_account(&services, "account").await;
+    let provider = provider(origin);
+    let history = [Message::User("hello".into())];
+    let request = request(&provider, &history);
+    Transport::default()
+        .stream(
+            &crate::http_client::new().unwrap(),
+            &services,
+            &request,
+            |_: super::Delta<'_>| {},
+            None,
+        )
+        .await
+        .unwrap_err()
+}
+
 #[tokio::test]
 async fn websocket_error_event_with_context_overflow_classifies_as_overflow() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut bytes = [0; 4096];
-            let read = tcp.read(&mut bytes).await.unwrap();
-            head.extend_from_slice(&bytes[..read]);
-        }
-        let head = String::from_utf8(head).unwrap();
-        let key = head
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-            .unwrap()
-            .1
-            .trim();
-        let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(format!(
-            "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        )));
-        tcp.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut ws = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_websocket(tcp).await;
         ws.next().await.unwrap().unwrap();
         let overflow = json!({
             "type": "error",
@@ -567,23 +592,7 @@ async fn websocket_error_event_with_context_overflow_classifies_as_overflow() {
             .unwrap();
     });
 
-    let provider = provider(&origin);
-    let history = [Message::User("hello".into())];
-    let request = request(&provider, &history);
-    let dir = tempfile::tempdir().unwrap();
-    let services = Services::new(dir.path().join("auth.json"));
-    save_account(&services, "account").await;
-    let transport = Transport::default();
-    let error = transport
-        .stream(
-            &crate::http_client::new().unwrap(),
-            &services,
-            &request,
-            |_: super::Delta<'_>| {},
-            None,
-        )
-        .await
-        .unwrap_err();
+    let error = stream_error(&origin).await;
     assert!(
         matches!(error, super::super::Error::ContextOverflow(_)),
         "expected ContextOverflow, got {error:?}"
@@ -597,12 +606,7 @@ async fn websocket_upgrade_refusal_without_content_length_and_many_headers_prese
     let resets_at = super::super::unix_now() + 3600;
     tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut bytes = [0; 4096];
-            let read = tcp.read(&mut bytes).await.unwrap();
-            head.extend_from_slice(&bytes[..read]);
-        }
+        read_ws_head(&mut tcp).await;
         let body = json!({
             "error": {
                 "type": "usage_limit_reached",
@@ -621,23 +625,7 @@ async fn websocket_upgrade_refusal_without_content_length_and_many_headers_prese
         tcp.shutdown().await.unwrap();
     });
 
-    let provider = provider(&origin);
-    let history = [Message::User("hello".into())];
-    let request = request(&provider, &history);
-    let dir = tempfile::tempdir().unwrap();
-    let services = Services::new(dir.path().join("auth.json"));
-    save_account(&services, "account").await;
-    let transport = Transport::default();
-    let error = transport
-        .stream(
-            &crate::http_client::new().unwrap(),
-            &services,
-            &request,
-            |_: super::Delta<'_>| {},
-            None,
-        )
-        .await
-        .unwrap_err();
+    let error = stream_error(&origin).await;
     match error {
         super::super::Error::Http {
             status,
@@ -664,12 +652,7 @@ async fn truncated_websocket_upgrade_refusal_does_not_trigger_context_overflow()
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut bytes = [0; 4096];
-            let read = tcp.read(&mut bytes).await.unwrap();
-            head.extend_from_slice(&bytes[..read]);
-        }
+        read_ws_head(&mut tcp).await;
         // Valid JSON prefix that matches context_length_exceeded, but truncated
         // well short of the declared Content-Length.
         let body = r#"{"error":{"code":"context_length_exceeded"}}"#;
@@ -681,23 +664,7 @@ async fn truncated_websocket_upgrade_refusal_does_not_trigger_context_overflow()
         tcp.shutdown().await.unwrap();
     });
 
-    let provider = provider(&origin);
-    let history = [Message::User("hello".into())];
-    let request = request(&provider, &history);
-    let dir = tempfile::tempdir().unwrap();
-    let services = Services::new(dir.path().join("auth.json"));
-    save_account(&services, "account").await;
-    let transport = Transport::default();
-    let error = transport
-        .stream(
-            &crate::http_client::new().unwrap(),
-            &services,
-            &request,
-            |_: super::Delta<'_>| {},
-            None,
-        )
-        .await
-        .unwrap_err();
+    let error = stream_error(&origin).await;
     match error {
         super::super::Error::Http {
             status, message, ..
@@ -709,26 +676,6 @@ async fn truncated_websocket_upgrade_refusal_does_not_trigger_context_overflow()
     }
 }
 
-async fn read_ws_handshake_key(tcp: &mut tokio::net::TcpStream) -> String {
-    let mut head = Vec::new();
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        let mut bytes = [0; 4096];
-        let read = tcp.read(&mut bytes).await.unwrap();
-        head.extend_from_slice(&bytes[..read]);
-    }
-    let head = String::from_utf8(head).unwrap();
-    let key = head
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-        .unwrap()
-        .1
-        .trim();
-    base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(format!(
-        "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    )))
-}
-
 #[tokio::test]
 async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -736,11 +683,8 @@ async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode()
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut tcp, _) = listener.accept().await.unwrap();
-        let accept = read_ws_handshake_key(&mut tcp).await;
-        let mut coalesced = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        )
-        .into_bytes();
+        let head = read_ws_head(&mut tcp).await;
+        let mut coalesced = upgrade_response(&head, "").into_bytes();
         let payload = json!({
             "type": "response.created",
             "response": {"id": "resp-coalesced"}
@@ -758,23 +702,7 @@ async fn peer_initiated_close_receives_close_reply_and_coalesced_frames_decode()
         let _ = close_tx.send(matches!(reply, Some(Ok(WsMessage::Close(_)))));
     });
 
-    let provider = provider(&origin);
-    let history = [Message::User("hello".into())];
-    let request = request(&provider, &history);
-    let dir = tempfile::tempdir().unwrap();
-    let services = Services::new(dir.path().join("auth.json"));
-    save_account(&services, "account").await;
-    let transport = Transport::default();
-    let error = transport
-        .stream(
-            &crate::http_client::new().unwrap(),
-            &services,
-            &request,
-            |_: super::Delta<'_>| {},
-            None,
-        )
-        .await
-        .unwrap_err();
+    let error = stream_error(&origin).await;
     assert!(
         matches!(error, super::super::Error::Interrupted(ref message) if message.contains("closed before the response completed")),
         "expected mid-stream Interrupted after coalesced event, got {error:?}"
@@ -793,13 +721,10 @@ async fn websocket_upgrade_rejects_unoffered_extensions_and_duplicate_accept() {
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let extra = extra.to_owned();
         tokio::spawn(async move {
             let (mut tcp, _) = listener.accept().await.unwrap();
-            let accept = read_ws_handshake_key(&mut tcp).await;
-            let response = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n{extra}\r\n"
-            );
+            let head = read_ws_head(&mut tcp).await;
+            let response = upgrade_response(&head, extra);
             tcp.write_all(response.as_bytes()).await.unwrap();
         });
         let url = reqwest::Url::parse(&format!("http://{addr}/responses")).unwrap();
@@ -1235,33 +1160,8 @@ async fn websocket_downgrades_and_caches_unsupported_quality_options() {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let recorded = Arc::clone(&seen);
     let server = tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
-        let mut head = Vec::new();
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let mut bytes = [0; 4096];
-            let read = tcp.read(&mut bytes).await.unwrap();
-            head.extend_from_slice(&bytes[..read]);
-        }
-        let head = String::from_utf8(head).unwrap();
-        let key = head
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
-            .unwrap()
-            .1
-            .trim();
-        let accept = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(format!(
-            "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        )));
-        tcp.write_all(
-            format!(
-                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-        let mut ws = WebSocketStream::from_raw_socket(tcp, Role::Server, None).await;
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_websocket(tcp).await;
         let mut response_num = 0usize;
         while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
             let frame: Value = serde_json::from_str(&text).unwrap();

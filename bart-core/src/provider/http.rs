@@ -72,16 +72,6 @@ pub(super) fn store_cookies(
     }
 }
 
-pub(super) fn has_image(history: &[crate::history::Message]) -> bool {
-    history.iter().any(|message| {
-        matches!(
-            message,
-            crate::history::Message::Media(media)
-                if super::Capability::input(&media.media_type) == super::Capability::Image
-        )
-    })
-}
-
 fn serialize_body(
     protocol: HttpProtocol,
     request: &Request<'_>,
@@ -96,22 +86,14 @@ fn serialize_body(
                 let options = responses::options(request);
                 prepare::json_body(&options.payload(request, 0)?)?
             };
-            let sent = negotiate::Sent {
-                verbosity: request.verbosity.is_some(),
-                image_detail: (request.image_detail != ImageDetail::Omit
-                    && has_image(&request.history))
-                .then_some(request.image_detail),
-                media_resolution: None,
-            };
-            Ok((body, sent))
+            Ok((body, negotiate::Sent::responses(request, &request.history)))
         }
         HttpProtocol::Chat => {
             let body = chat::body(request).map_err(Error::media_file)?;
             let sent = negotiate::Sent {
                 verbosity: false,
-                image_detail: (request.image_detail != ImageDetail::Omit
-                    && has_image(&request.history))
-                .then_some(ImageDetail::High),
+                image_detail: negotiate::Sent::detail(request.image_detail, &request.history)
+                    .map(|_| ImageDetail::High),
                 media_resolution: None,
             };
             Ok((prepare::json_body(&body)?, sent))
@@ -214,11 +196,7 @@ pub(super) async fn send(
             .profiles
             .profile(protocol, &endpoint_key, request.model)
             .merge(floor);
-        let effective = Request {
-            verbosity: profile.verbosity(request.verbosity),
-            image_detail: profile.image_detail(request.image_detail),
-            ..*request
-        };
+        let effective = profile.apply(request);
         let media_resolution = profile.media_resolution();
         let metadata = metadata.clone();
         let (body, sent_options) = resources

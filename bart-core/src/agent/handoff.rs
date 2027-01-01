@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     conversation::{Estimate, Exchange},
-    history::{Checkpoint, Content, Message},
+    history::{Checkpoint, Message, parts_text},
     provider,
 };
 
@@ -398,14 +398,7 @@ fn classify_summary(assistant: &crate::history::Assistant) -> Result<String, &'s
     if assistant.continues {
         return Err("checkpoint model paused before completing summary; context retained");
     }
-    let text: String = assistant
-        .parts
-        .iter()
-        .filter_map(|p| match &p.content {
-            Content::Text(t) => Some(t.as_ref()),
-            _ => None,
-        })
-        .collect();
+    let text = parts_text(&assistant.parts);
     if text.trim().is_empty() {
         return Err("checkpoint summary is empty; context retained");
     }
