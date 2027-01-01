@@ -1,61 +1,90 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="532" viewBox="0 0 960 532" role="img" aria-labelledby="title desc">
 <title id="title">FrontierHarness v1.1 — Bart, Codex, Pi and OpenCode</title>
-<desc id="desc">Bart: 72.0% passed, $0.065 estimated cost per passed task; OpenCode: 67.7% passed, $0.056 estimated cost per passed task; Codex: 61.8% passed, $0.089 estimated cost per passed task; Pi: 61.3% passed, $0.041 estimated cost per passed task. Same model and reasoning effort. Higher pass rate and lower cost are better.</desc>
-<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#192130}</style>
-<text x="8" y="22" font-size="11" font-weight="600" text-anchor="start" style="fill:#697384">HARNESS EVALUATION</text>
-<text x="8" y="65" font-size="34" font-weight="600" text-anchor="start" style="fill:#192130">FrontierHarness v1.1</text>
-<text x="8" y="94" font-size="15" font-weight="400" text-anchor="start" style="fill:#697384">gpt-6.1-terra  /  medium reasoning effort</text>
-<path d="M8 118 L952 118" stroke="#e5e8ee" fill="none"/>
-<text x="8" y="157" font-size="21" font-weight="600" text-anchor="start" style="fill:#192130">Tasks passed</text>
-<text x="8" y="180" font-size="13" font-weight="400" text-anchor="start" style="fill:#697384">Pass rate (%) · higher is better</text>
-<path d="M96.0 208 L96.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="96.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">0%</text>
-<path d="M168.5 208 L168.5 402" stroke="#e5e8ee" fill="none"/>
-<text x="168.5" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">25%</text>
-<path d="M241.0 208 L241.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="241.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">50%</text>
-<path d="M313.5 208 L313.5 402" stroke="#e5e8ee" fill="none"/>
-<text x="313.5" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">75%</text>
-<path d="M386.0 208 L386.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="386.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">100%</text>
-<text x="84" y="236" font-size="14" font-weight="600" text-anchor="end" style="fill:#192130">Bart</text>
-<rect x="96" y="219" width="208.925" height="25" fill="#aa43c2"/>
-<text x="313.92473118279565" y="238" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">72.0%</text>
-<text x="84" y="285" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">OpenCode</text>
-<rect x="96" y="268" width="196.452" height="25" fill="#97a3b5"/>
-<text x="301.4516129032258" y="287" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">67.7%</text>
-<text x="84" y="334" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">Codex</text>
-<rect x="96" y="317" width="179.301" height="25" fill="#97a3b5"/>
-<text x="284.3010752688172" y="336" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">61.8%</text>
-<text x="84" y="383" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">Pi</text>
-<rect x="96" y="366" width="177.742" height="25" fill="#97a3b5"/>
-<text x="282.741935483871" y="385" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">61.3%</text>
-<text x="498" y="157" font-size="21" font-weight="600" text-anchor="start" style="fill:#192130">Cost per passed task</text>
-<text x="498" y="180" font-size="13" font-weight="400" text-anchor="start" style="fill:#697384">Estimated USD · lower is better</text>
-<path d="M586.0 208 L586.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="586.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">$0.00</text>
-<path d="M658.5 208 L658.5 402" stroke="#e5e8ee" fill="none"/>
-<text x="658.5" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">$0.03</text>
-<path d="M731.0 208 L731.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="731.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">$0.05</text>
-<path d="M803.5 208 L803.5 402" stroke="#e5e8ee" fill="none"/>
-<text x="803.5" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">$0.07</text>
-<path d="M876.0 208 L876.0 402" stroke="#e5e8ee" fill="none"/>
-<text x="876.0" y="424" font-size="12" font-weight="400" text-anchor="middle" style="fill:#697384">$0.10</text>
-<text x="574" y="236" font-size="14" font-weight="600" text-anchor="end" style="fill:#192130">Bart</text>
-<rect x="586" y="219" width="188.543" height="25" fill="#aa43c2"/>
-<text x="783.5432835820895" y="238" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">$0.065</text>
-<text x="574" y="285" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">OpenCode</text>
-<rect x="586" y="268" width="161.640" height="25" fill="#97a3b5"/>
-<text x="756.6404761904762" y="287" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">$0.056</text>
-<text x="574" y="334" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">Codex</text>
-<rect x="586" y="317" width="257.747" height="25" fill="#97a3b5"/>
-<text x="852.7469565217391" y="336" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">$0.089</text>
-<text x="574" y="383" font-size="14" font-weight="400" text-anchor="end" style="fill:#192130">Pi</text>
-<rect x="586" y="366" width="119.053" height="25" fill="#97a3b5"/>
-<text x="714.0526315789474" y="385" font-size="19" font-weight="600" text-anchor="start" style="fill:#192130">$0.041</text>
-<path d="M8 449 L952 449" stroke="#e5e8ee" fill="none"/>
-<text x="8" y="474" font-size="13" font-weight="400" text-anchor="start" style="fill:#697384">62 tasks. Cost per pass = total estimated cost ÷ tasks passed, including failed attempts.</text>
-<text x="8" y="497" font-size="13" font-weight="400" text-anchor="start" style="fill:#697384">Bart 0.0.5 · OpenCode 2.4.2 · Codex 0.172.0 · Pi 1.7.0 (+codemode)</text>
-<text x="8" y="520" font-size="12" font-weight="400" text-anchor="start" style="fill:#697384">Cost estimates use recorded token usage at common list prices, not billed charges.</text>
+<desc id="desc">Bart 0.1.4: 64.0% (119/186), $0.041 per passed task; Codex 0.180.0: 57.5% (107/186), $0.087 per passed task; Pi 1.12.0 (+codemode): 56.5% (105/186), $0.049 per passed task; OpenCode 2.7.0: 54.3% (101/186), $0.063 per passed task. Same gpt-6.1-terra model at medium reasoning effort across 3 interleaved sweeps of 62 tasks. Bart leads on both pass rate and cost per passed task.</desc>
+<style>
+  .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+</style>
+<rect x="0.75" y="0.75" width="958.5" height="530.5" rx="10" fill="#fffcf0" stroke="#dfdcd2" stroke-width="1"/>
+<text x="32" y="34" class="mono" font-size="11" font-weight="600" text-anchor="start" fill="#575653" letter-spacing="0.8">FRONTIERHARNESS v1.1</text>
+<text x="32" y="65" class="sans" font-size="24" font-weight="600" text-anchor="start" fill="#100f0f">Pass rate vs. cost per passed task</text>
+<text x="32" y="88" class="mono" font-size="12.5" font-weight="400" text-anchor="start" fill="#575653">gpt-6.1-terra · medium reasoning · 62 tasks × 3 interleaved sweeps (744 trials)</text>
+<line x1="32.00" y1="106.00" x2="928.00" y2="106.00" stroke="#dfdcd2" stroke-width="1"/>
+<text x="92.0" y="140" class="mono" font-size="12" font-weight="600" text-anchor="start" fill="#575653">Pass rate (%) ↑</text>
+<text x="578.0" y="140" class="mono" font-size="12" font-weight="600" text-anchor="end" fill="#8c2b62">↖ Higher pass rate, lower cost</text>
+<line x1="92.00" y1="422.00" x2="578.00" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="82.0" y="426.0" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#7a7872">50%</text>
+<line x1="92.00" y1="348.67" x2="578.00" y2="348.67" stroke="#eae7dc" stroke-width="1"/>
+<text x="82.0" y="352.66666666666663" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#7a7872">55%</text>
+<line x1="92.00" y1="275.33" x2="578.00" y2="275.33" stroke="#eae7dc" stroke-width="1"/>
+<text x="82.0" y="279.3333333333333" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#7a7872">60%</text>
+<line x1="92.00" y1="202.00" x2="578.00" y2="202.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="82.0" y="206.0" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#7a7872">65%</text>
+<line x1="92.00" y1="158.00" x2="92.00" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="92.0" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.03</text>
+<line x1="166.77" y1="158.00" x2="166.77" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="166.76923076923077" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.04</text>
+<line x1="241.54" y1="158.00" x2="241.54" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="241.53846153846158" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.05</text>
+<line x1="316.31" y1="158.00" x2="316.31" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="316.30769230769226" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.06</text>
+<line x1="391.08" y1="158.00" x2="391.08" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="391.07692307692315" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.07</text>
+<line x1="465.85" y1="158.00" x2="465.85" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="465.84615384615387" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.08</text>
+<line x1="540.62" y1="158.00" x2="540.62" y2="422.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="540.6153846153845" y="442.0" class="mono" font-size="11.5" font-weight="400" text-anchor="middle" fill="#7a7872">$0.09</text>
+<line x1="92.00" y1="158.00" x2="92.00" y2="422.00" stroke="#dfdcd2" stroke-width="1.2"/>
+<line x1="92.00" y1="422.00" x2="578.00" y2="422.00" stroke="#dfdcd2" stroke-width="1.2"/>
+<rect x="172.96" y="216.98" width="405.04" height="205.02" fill="#100f0f" opacity="0.032"/>
+<line x1="92.00" y1="216.98" x2="578.00" y2="216.98" stroke="#b5b1a4" stroke-width="1" stroke-dasharray="4 4" opacity="0.6"/>
+<line x1="172.96" y1="158.00" x2="172.96" y2="422.00" stroke="#b5b1a4" stroke-width="1" stroke-dasharray="4 4" opacity="0.6"/>
+<text x="570.0" y="412.0" class="mono" font-size="10.5" font-weight="400" text-anchor="end" fill="#7a7872">lower pass rate &amp; higher cost than Bart</text>
+<circle cx="172.96" cy="216.98" r="6.5" fill="#8c2b62" stroke="#fffcf0" stroke-width="2"/>
+<text x="187.95811247575955" y="193.98207885304663" class="sans" font-size="14.5" font-weight="700" text-anchor="start" fill="#8c2b62">Bart 0.1.4</text>
+<text x="187.95811247575955" y="210.98207885304663" class="mono" font-size="12" font-weight="600" text-anchor="start" fill="#100f0f">64.0% · $0.041/pass</text>
+<circle cx="516.47" cy="311.61" r="5" fill="#73726c" stroke="#fffcf0" stroke-width="1.8"/>
+<text x="504.4656218547809" y="295.605734767025" class="sans" font-size="13" font-weight="600" text-anchor="end" fill="#100f0f">Codex 0.180.0</text>
+<text x="504.4656218547809" y="311.605734767025" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#575653">57.5% · $0.087</text>
+<circle cx="231.82" cy="327.38" r="5" fill="#73726c" stroke="#fffcf0" stroke-width="1.8"/>
+<text x="244.81846153846155" y="323.3763440860214" class="sans" font-size="13" font-weight="600" text-anchor="start" fill="#100f0f">Pi 1.12.0</text>
+<text x="244.81846153846155" y="339.3763440860214" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">56.5% · $0.049</text>
+<circle cx="338.78" cy="358.92" r="5" fill="#73726c" stroke="#fffcf0" stroke-width="1.8"/>
+<text x="351.782878903275" y="354.9175627240144" class="sans" font-size="13" font-weight="600" text-anchor="start" fill="#100f0f">OpenCode 2.7.0</text>
+<text x="351.782878903275" y="370.9175627240144" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">54.3% · $0.063</text>
+<text x="335.0" y="464" class="mono" font-size="12" font-weight="600" text-anchor="middle" fill="#575653">← Estimated cost per passed task (USD)</text>
+<line x1="608.00" y1="122.00" x2="608.00" y2="470.00" stroke="#dfdcd2" stroke-width="1"/>
+<text x="630.0" y="140" class="mono" font-size="12" font-weight="600" text-anchor="start" fill="#575653" letter-spacing="0.5">RANKED SUMMARY</text>
+<text x="928.0" y="140" class="mono" font-size="12" font-weight="400" text-anchor="end" fill="#7a7872">PASS · COST</text>
+<rect x="622.0" y="152.0" width="314.0" height="68" rx="4" fill="#edeae0"/>
+<rect x="622.0" y="152.0" width="3" height="68" rx="1.5" fill="#8c2b62"/>
+<text x="634.0" y="172" class="sans" font-size="13.5" font-weight="700" text-anchor="start" fill="#8c2b62">Bart 0.1.4</text>
+<text x="924.0" y="172" class="mono" font-size="15" font-weight="700" text-anchor="end" fill="#100f0f">64.0%</text>
+<rect x="634.0" y="182.0" width="290.0" height="6" rx="2" fill="#e8e5da"/>
+<rect x="634.0" y="182.0" width="185.54" height="6" rx="2" fill="#8c2b62"/>
+<text x="634.0" y="207" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">119/186 passed</text>
+<text x="924.0" y="207" class="mono" font-size="11.5" font-weight="600" text-anchor="end" fill="#8c2b62">$0.041/pass</text>
+<text x="634.0" y="250" class="sans" font-size="13.5" font-weight="600" text-anchor="start" fill="#100f0f">Codex 0.180.0</text>
+<text x="924.0" y="250" class="mono" font-size="14" font-weight="600" text-anchor="end" fill="#100f0f">57.5%</text>
+<rect x="634.0" y="260.0" width="290.0" height="6" rx="2" fill="#e8e5da"/>
+<rect x="634.0" y="260.0" width="166.83" height="6" rx="2" fill="#c9c6ba"/>
+<text x="634.0" y="285" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">107/186 · −6.5 pp</text>
+<text x="924.0" y="285" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#575653">$0.087 (2.1×)</text>
+<line x1="630.00" y1="305.00" x2="928.00" y2="305.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="634.0" y="328" class="sans" font-size="13.5" font-weight="600" text-anchor="start" fill="#100f0f">Pi 1.12.0 (+codemode)</text>
+<text x="924.0" y="328" class="mono" font-size="14" font-weight="600" text-anchor="end" fill="#100f0f">56.5%</text>
+<rect x="634.0" y="338.0" width="290.0" height="6" rx="2" fill="#e8e5da"/>
+<rect x="634.0" y="338.0" width="163.71" height="6" rx="2" fill="#c9c6ba"/>
+<text x="634.0" y="363" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">105/186 · −7.5 pp</text>
+<text x="924.0" y="363" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#575653">$0.049 (1.2×)</text>
+<line x1="630.00" y1="383.00" x2="928.00" y2="383.00" stroke="#eae7dc" stroke-width="1"/>
+<text x="634.0" y="406" class="sans" font-size="13.5" font-weight="600" text-anchor="start" fill="#100f0f">OpenCode 2.7.0</text>
+<text x="924.0" y="406" class="mono" font-size="14" font-weight="600" text-anchor="end" fill="#100f0f">54.3%</text>
+<rect x="634.0" y="416.0" width="290.0" height="6" rx="2" fill="#e8e5da"/>
+<rect x="634.0" y="416.0" width="157.47" height="6" rx="2" fill="#c9c6ba"/>
+<text x="634.0" y="441" class="mono" font-size="11.5" font-weight="400" text-anchor="start" fill="#575653">101/186 · −9.7 pp</text>
+<text x="924.0" y="441" class="mono" font-size="11.5" font-weight="400" text-anchor="end" fill="#575653">$0.063 (1.5×)</text>
+<line x1="32.00" y1="486.00" x2="928.00" y2="486.00" stroke="#dfdcd2" stroke-width="1"/>
+<text x="32" y="511" class="mono" font-size="11.2" font-weight="400" text-anchor="start" fill="#7a7872">Cost/pass = total estimated spend ÷ passed trials (common list prices, incl. failed attempts).</text>
+<text x="928" y="511" class="mono" font-size="11.2" font-weight="400" text-anchor="end" fill="#7a7872">Zoomed scatter · 0–100% bars</text>
 </svg>
