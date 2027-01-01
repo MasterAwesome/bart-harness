@@ -145,13 +145,13 @@ fn header(surface: &Surface) -> String {
     format!(
         r#"{intro} a persistent Python 3 interpreter with Bart built-ins. Cells run sequentially and share a namespace until restart. Errors don't roll back changes.
 
-Group independent checks. End the cell when results determine the next step. Direct helper calls show their results without print() (source, command output and exit status), even in loops:
+Group independent checks. End the cell when results determine the next step. Bare read() and run() show previews even in loops:
 
     read("src/main.rs")
     read("tests/main.rs")
     run(["cargo", "test"], check=True, tail=20)
 
-Assign a helper's return value only when Python parses, filters, or loops over it (skips the preview); print computed values.
+Assign only for processing (skips preview). Print computed values. Displays normalize line endings and controls. For exact text, print repr() of a short slice of returned text or r.stdout.
 
 Check callers and tests before editing. Verify repairs through the public API on the failing case and a nearby unaffected case. Reload edited modules or test in a fresh process. Sample unfamiliar data and cross-check independently.
 
@@ -214,7 +214,7 @@ fn commands(escape: bool, autonomous: bool) -> String {
     };
     format!(
         r#"def run(argv, *, check: bool, timeout={default}, cwd=None, env=None, head=None, tail=None, input=None{options}) -> Result:
-    """Shows command output and exit status without print(); head/tail limit preview lines, not saved output. Long logs default to both ends.
+    """Previews output and exit status. head/tail limit preview lines, not saved output. Long logs default to both ends.
     Literal argv, no shell/glob. Use cwd/env, not os.chdir/os.environ. input: UTF-8 str or bytes ≤4 MiB then EOF, no added newline.
     Required check: False allows nonzero (127 missing, 126 not executable); True raises RunError (a BartError with .result) on failure.
     Timeout ({min}–{max}s) or unknown outcome always raises. Failures noted even if assigned. Survivors: bart.jobs[r.retained_job].{approval}"""
