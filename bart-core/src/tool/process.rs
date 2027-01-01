@@ -17,6 +17,7 @@ use crate::{
     child::Prepared as Command,
     confinement::{Descendants, Place, launch},
     history::{JobOutcome, SavedArtifact},
+    terminal_text::Pipe,
 };
 
 use super::output::{self, CaptureFailure, CommandOutput, SaveProblem, SavedStream};
@@ -379,24 +380,21 @@ impl Scope {
                         drain.as_mut().reset(time::Instant::now() + DRAIN);
                     }
                 }
-                (source, read) = async {
+                (source, ended, bytes, read) = async {
                     tokio::select! {
-                        read = self.pipe.read(&mut buffer), if !end_stdout => (0, read),
-                        read = self.stderr.read(&mut err_buffer), if !end_stderr => (1, read),
+                        read = self.pipe.read(&mut buffer), if !end_stdout =>
+                            (Pipe::Stdout, &mut end_stdout, &buffer, read),
+                        read = self.stderr.read(&mut err_buffer), if !end_stderr =>
+                            (Pipe::Stderr, &mut end_stderr, &err_buffer, read),
                     }
                 }, if !(end_stdout && end_stderr) => match read {
-                    Ok(0) => if source == 0 { end_stdout = true } else { end_stderr = true },
+                    Ok(0) => *ended = true,
                     Err(error) => {
-                        if source == 0 { end_stdout = true; } else { end_stderr = true; }
+                        *ended = true;
                         collector.capture_failed(CaptureFailure::Read(error));
                     },
                     Ok(n) => {
-                        let buffer = if source == 0 { &buffer } else { &err_buffer };
-                        collector.stream_bytes(source, &buffer[..n]);
-                        stream.render(&buffer[..n], |line, end| {
-                            watch.observe(line);
-                            collector.part(line, end);
-                        });
+                        capture_chunk(source, &bytes[..n], collector, &mut stream, &mut watch);
                         let flush_deadline = if timed_out || cancelled {
                             drain.deadline()
                         } else {
@@ -464,13 +462,10 @@ impl Scope {
             let _ = reply.send(super::jobs::HandoffResult::Finished);
         }
         if let Some(outcome) = adoption {
-            for (source, (ended, pipe)) in [
-                (&mut end_stdout, &self.pipe),
-                (&mut end_stderr, &self.stderr),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (source, ended, pipe) in [
+                (Pipe::Stdout, &mut end_stdout, &self.pipe),
+                (Pipe::Stderr, &mut end_stderr, &self.stderr),
+            ] {
                 if *ended {
                     continue;
                 }
@@ -481,10 +476,7 @@ impl Scope {
                             break;
                         }
                         Ok(n) => {
-                            collector.stream_bytes(source, &buffer[..n]);
-                            stream.render(&buffer[..n], |line, end| {
-                                collector.part(line, end);
-                            });
+                            capture_chunk(source, &buffer[..n], collector, &mut stream, &mut watch);
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                         Err(error) => {
@@ -548,6 +540,20 @@ impl Scope {
             observation,
         }
     }
+}
+
+fn capture_chunk(
+    source: Pipe,
+    bytes: &[u8],
+    collector: &mut CommandOutput,
+    stream: &mut super::live::Stream,
+    watch: &mut Watch,
+) {
+    collector.stream_bytes(source as usize, bytes);
+    stream.render_pipe(source, bytes, |line, end| {
+        watch.observe(line);
+        collector.part(line, end);
+    });
 }
 
 pub(crate) fn copy_job_result(

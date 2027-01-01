@@ -627,7 +627,8 @@ impl Background {
             capture,
         } = self;
         let id = reservation.id;
-        let mut run = live.start(&format!("job {id}: {display}"), &display, Some(id));
+        let title = format!("job {id}: {}", display.replace('\n', " ⏎ "));
+        let mut run = live.start(&title, &display, Some(id));
         run.progress().file(collector.path());
         tokio::spawn(async move {
             if let Err(error) = process

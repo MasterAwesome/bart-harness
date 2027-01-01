@@ -1,7 +1,12 @@
 use std::fmt::Write as _;
 
 pub fn quote(value: &str) -> String {
-    if !value.chars().any(crate::terminal_text::unsafe_character) {
+    quote_word(value, false)
+}
+
+fn quote_word(value: &str, multiline: bool) -> String {
+    let needs_escape = |c| crate::terminal_text::unsafe_character(c) && !(multiline && c == '\n');
+    if !value.chars().any(needs_escape) {
         return format!("'{}'", value.replace('\'', "'\"'\"'"));
     }
     let mut quoted = String::from("$'");
@@ -9,7 +14,8 @@ pub fn quote(value: &str) -> String {
         match c {
             '\\' => quoted.push_str("\\\\"),
             '\'' => quoted.push_str("\\'"),
-            c if crate::terminal_text::unsafe_character(c) => {
+            '\t' | '\r' if multiline => quoted.extend(c.escape_default()),
+            c if needs_escape(c) => {
                 let _ = write!(quoted, "\\u{:04x}", u32::from(c));
             }
             c => quoted.push(c),
@@ -29,7 +35,7 @@ pub(crate) fn argv(args: &[String]) -> String {
             {
                 arg.clone()
             } else {
-                quote(arg)
+                quote_word(arg, true)
             }
         })
         .collect::<Vec<_>>()

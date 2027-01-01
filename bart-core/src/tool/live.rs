@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     history::{Activities, Activity, ActivityState as State},
-    terminal_text::TerminalText,
+    terminal_text::{Pipe, TerminalText},
 };
 
 use super::Status;
@@ -231,12 +231,18 @@ impl Progress {
 
     pub(super) fn push(&self, bytes: &[u8]) {
         let mut terminal = TerminalText::default();
-        self.render(&mut terminal, bytes, |_, _| {});
+        self.render(&mut terminal, Pipe::Stdout, bytes, |_, _| {});
         self.render_end(terminal, |_| {});
     }
 
-    fn render(&self, terminal: &mut TerminalText, bytes: &[u8], mut line: impl FnMut(&str, bool)) {
-        terminal.push_parts(bytes, |text, terminated| {
+    fn render(
+        &self,
+        terminal: &mut TerminalText,
+        source: Pipe,
+        bytes: &[u8],
+        mut line: impl FnMut(&str, bool),
+    ) {
+        terminal.push_parts(source, bytes, |text, terminated| {
             line(text, terminated);
             self.line(text);
         });
@@ -334,7 +340,8 @@ impl Run {
 
     pub(super) fn push(&mut self, bytes: &[u8]) {
         let mut terminal = std::mem::take(&mut self.terminal);
-        self.progress.render(&mut terminal, bytes, |_, _| {});
+        self.progress
+            .render(&mut terminal, Pipe::Stdout, bytes, |_, _| {});
         self.terminal = terminal;
     }
 
@@ -398,7 +405,11 @@ impl Stream {
     }
 
     pub(super) fn render(&mut self, bytes: &[u8], line: impl FnMut(&str, bool)) {
-        self.live.render(&mut self.terminal, bytes, line);
+        self.render_pipe(Pipe::Stdout, bytes, line);
+    }
+
+    pub(super) fn render_pipe(&mut self, source: Pipe, bytes: &[u8], line: impl FnMut(&str, bool)) {
+        self.live.render(&mut self.terminal, source, bytes, line);
     }
 
     pub(super) fn finish(&mut self, line: impl FnMut(&str)) {

@@ -149,15 +149,51 @@ enum Rendering {
     Display,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Default)]
+struct Utf8Prefix {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Prefix {
+    fn complete(&mut self, bytes: &mut &[u8]) -> Option<char> {
+        while self.len != 0 {
+            let (&byte, rest) = bytes.split_first()?;
+            self.bytes[self.len] = byte;
+            self.len += 1;
+            match str::from_utf8(&self.bytes[..self.len]) {
+                Ok(text) => {
+                    *bytes = rest;
+                    self.len = 0;
+                    return text.chars().next();
+                }
+                Err(error) if error.error_len().is_some() => {
+                    self.len = 0;
+                    return Some(char::REPLACEMENT_CHARACTER);
+                }
+                Err(_) => *bytes = rest,
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TerminalText {
     rendering: Rendering,
     line: Vec<char>,
     column: usize,
+    redrawn: bool,
     state: State,
     params: String,
     csi_intermediate: bool,
-    utf8: Vec<u8>,
+    utf8: [Utf8Prefix; 2],
     text: String,
 }
 
@@ -181,13 +217,18 @@ impl TerminalText {
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&str)) {
-        self.push_parts(bytes, |part, _| emit(part));
+        self.push_parts(Pipe::Stdout, bytes, |part, _| emit(part));
     }
 
-    pub(crate) fn push_parts(&mut self, bytes: &[u8], mut emit: impl FnMut(&str, bool)) {
+    pub(crate) fn push_parts(
+        &mut self,
+        source: Pipe,
+        bytes: &[u8],
+        mut emit: impl FnMut(&str, bool),
+    ) {
         if matches!(self.rendering, Rendering::Command)
             && matches!(self.state, State::Ground)
-            && self.utf8.is_empty()
+            && self.utf8.iter().all(|prefix| prefix.len == 0)
             && self.column == 0
             && self.line.is_empty()
             && let Ok(text) = str::from_utf8(bytes)
@@ -200,31 +241,13 @@ impl TerminalText {
                 self.column = self.line.len();
                 self.text.clear();
             }
-            self.feed(bytes, &mut emit);
+            self.feed(source, bytes, &mut emit);
         }
     }
 
-    fn feed<F: FnMut(&str, bool)>(&mut self, mut bytes: &[u8], emit: &mut F) {
-        while !self.utf8.is_empty()
-            && let Some((&byte, rest)) = bytes.split_first()
-        {
-            bytes = rest;
-            self.utf8.push(byte);
-            match str::from_utf8(&self.utf8) {
-                Ok(c) => {
-                    let c = c.chars().next().unwrap_or(char::REPLACEMENT_CHARACTER);
-                    self.utf8.clear();
-                    self.input(c, emit);
-                }
-                Err(error) => {
-                    if let Some(invalid) = error.error_len() {
-                        let rest = self.utf8.split_off(invalid);
-                        self.utf8.clear();
-                        self.input(char::REPLACEMENT_CHARACTER, emit);
-                        self.feed(&rest, emit);
-                    }
-                }
-            }
+    fn feed(&mut self, source: Pipe, mut bytes: &[u8], emit: &mut impl FnMut(&str, bool)) {
+        if let Some(c) = self.utf8[source as usize].complete(&mut bytes) {
+            self.input(c, emit);
         }
         let mut chunks = bytes.utf8_chunks().peekable();
         while let Some(chunk) = chunks.next() {
@@ -235,7 +258,9 @@ impl TerminalText {
             if chunks.peek().is_none()
                 && str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
             {
-                self.utf8.extend_from_slice(invalid);
+                let prefix = &mut self.utf8[source as usize];
+                prefix.bytes[..invalid.len()].copy_from_slice(invalid);
+                prefix.len = invalid.len();
             } else if !invalid.is_empty() {
                 self.input(char::REPLACEMENT_CHARACTER, emit);
             }
@@ -254,11 +279,11 @@ impl TerminalText {
                 tail = rest;
             }
             if terminated && self.text.is_empty() {
-                emit(tail.trim_end(), true);
+                emit(tail, true);
             } else {
                 self.text.push_str(tail);
                 if terminated {
-                    emit(self.text.trim_end(), true);
+                    emit(&self.text, true);
                     self.text.clear();
                 }
             }
@@ -266,15 +291,17 @@ impl TerminalText {
     }
 
     pub(crate) fn finish(mut self, mut emit: impl FnMut(&str)) {
-        let mut line = |text: &str, _| emit(text);
-        if !self.utf8.is_empty() {
-            self.input(char::REPLACEMENT_CHARACTER, &mut line);
+        let mut line = |text: &str, _| {
+            if !text.is_empty() {
+                emit(text);
+            }
+        };
+        for prefix in std::mem::take(&mut self.utf8) {
+            if prefix.len != 0 {
+                self.input(char::REPLACEMENT_CHARACTER, &mut line);
+            }
         }
-        if !self.text.trim_end().is_empty() {
-            line(self.text.trim_end(), true);
-        } else if self.line.iter().any(|c| !c.is_whitespace()) {
-            self.commit(true, &mut line);
-        }
+        self.commit(true, &mut line);
     }
 
     fn input(&mut self, c: char, emit: &mut impl FnMut(&str, bool)) {
@@ -400,15 +427,18 @@ impl TerminalText {
             'G' => self.column = (n.max(1) - 1).min(last_column),
             'C' => self.column = self.column.saturating_add(n.max(1)).min(last_column),
             'D' => self.column = self.column.saturating_sub(n.max(1)),
-            'K' => match n {
-                0 => self.line.truncate(self.column),
-                1 => {
-                    let end = (self.column + 1).min(self.line.len());
-                    self.line[..end].fill(' ');
+            'K' => {
+                match n {
+                    0 => self.line.truncate(self.column),
+                    1 => {
+                        let end = (self.column + 1).min(self.line.len());
+                        self.line[..end].fill(' ');
+                    }
+                    2 => self.line.clear(),
+                    _ => {}
                 }
-                2 => self.line.clear(),
-                _ => {}
-            },
+                self.redrawn = !self.line.is_empty() && (self.redrawn || n == 1);
+            }
             _ => {}
         }
     }
@@ -421,6 +451,7 @@ impl TerminalText {
         if self.column == WRAP_COLUMNS {
             self.commit(false, emit);
         }
+        self.redrawn |= self.column != self.line.len();
         if let Some(cell) = self.line.get_mut(self.column) {
             *cell = c;
         } else {
@@ -431,7 +462,7 @@ impl TerminalText {
     }
 
     fn commit(&mut self, terminated: bool, emit: &mut impl FnMut(&str, bool)) {
-        let end = if terminated {
+        let end = if terminated && self.redrawn {
             self.line
                 .iter()
                 .rposition(|c| !c.is_whitespace())
@@ -444,6 +475,7 @@ impl TerminalText {
         self.text.clear();
         self.line.clear();
         self.column = 0;
+        self.redrawn = false;
     }
 }
 
