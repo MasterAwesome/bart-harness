@@ -2,7 +2,6 @@ use crate::tui::tasks::Ticket;
 use crate::tui::widgets::confirm::{Confirm, FrameStamp, Outcome};
 use std::sync::Arc;
 
-use ratatui::layout::Rect;
 use termina::event::KeyEvent;
 
 use crate::{
@@ -52,6 +51,7 @@ fn confirmation<T>(
     })
 }
 
+const CONFIRM_PASTE_ERROR: &str = "paste refused during confirmation";
 const DEFAULT_EFFORT: &str = "provider default";
 
 pub(super) use bart_core::runtime::Entry;
@@ -106,10 +106,6 @@ pub(super) enum Picker {
     Sessions(SessionPicker),
     Rewind(RewindPicker),
     Mcp(McpPicker),
-}
-
-pub(super) fn content_area(area: Rect) -> Rect {
-    area
 }
 
 impl Picker {
@@ -233,6 +229,9 @@ impl Picker {
     }
 
     pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
+        if self.confirmation_active() {
+            return Err(CONFIRM_PASTE_ERROR);
+        }
         match self {
             Self::Models(picker) => picker.paste(text),
             Self::Settings(picker) => {
@@ -240,9 +239,9 @@ impl Picker {
                 picker.refresh();
                 Ok(())
             }
-            Self::Sessions(picker) => picker.paste(text),
-            Self::Rewind(picker) => picker.paste(text),
-            Self::Mcp(picker) => picker.paste(text),
+            Self::Sessions(picker) => picker.menu.paste(text),
+            Self::Rewind(picker) => picker.menu.paste(text),
+            Self::Mcp(picker) => picker.menu.paste(text),
         }
     }
 
@@ -285,9 +284,9 @@ impl Picker {
         match self {
             Self::Models(p) => p.menu(),
             Self::Settings(p) => p.menu(),
-            Self::Sessions(p) => p.menu(),
-            Self::Rewind(p) => p.menu(),
-            Self::Mcp(p) => p.menu(),
+            Self::Sessions(p) => &p.menu,
+            Self::Rewind(p) => &p.menu,
+            Self::Mcp(p) => &p.menu,
         }
     }
 }

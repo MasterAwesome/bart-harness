@@ -199,14 +199,14 @@ impl App {
             )
         });
         if let Some(Surface::Picker(picker)) = &self.active.surface {
-            let area = crate::tui::picker::content_area(frame.area());
+            let area = frame.area();
             if let crate::tui::picker::Picker::Settings(settings) = picker
                 && let Some((path, pending)) = settings.interpreter_draft()
             {
                 picker.menu().draw(frame, area, None);
                 interpreter_dialog(
                     frame,
-                    frame.area(),
+                    area,
                     path,
                     pending,
                     feedback,
@@ -291,12 +291,13 @@ impl App {
         }
         let lead = 2;
         let find_mode = self.active.surface.is_none() && self.active.scrollback.search().in_mode();
-        let transcript_rows = u16::from(find_mode);
-        let top_rows = frame
-            .area()
-            .height
-            .saturating_sub(4 * transcript_rows)
-            .min(2);
+        let (menu, hint_context) = if find_mode {
+            (Vec::new(), HintContext::Normal)
+        } else {
+            self.menu_rows(usize::from(frame.area().width.saturating_sub(3)))
+        };
+        let live_min = u16::from(find_mode || !menu.is_empty());
+        let top_rows = frame.area().height.saturating_sub(4 * live_min).min(2);
         let height = frame.area().height - top_rows;
         let shown = self.composer_rows(frame.area().width);
         let hint_rows = u16::from(
@@ -309,12 +310,11 @@ impl App {
             self.draw_top_bar(frame, top_rows);
         }
         let shown = u16::try_from(shown).unwrap_or(1);
-        let decorated = frame.area().width >= 6
-            && height >= shown.saturating_add(4 + hint_rows + transcript_rows);
-        let status_rows = u16::from(height > 1 + 2 * transcript_rows);
-        let hint_rows = hint_rows.min(height.saturating_sub(status_rows + 1 + transcript_rows));
+        let decorated = frame.area().width >= 6 && height >= shown.saturating_add(6 + hint_rows);
+        let status_rows = u16::from(height > 1 + 2 * live_min);
+        let hint_rows = hint_rows.min(height.saturating_sub(status_rows + 1 + live_min));
         let draft_rows = shown
-            .min(height.saturating_sub(status_rows + hint_rows + transcript_rows))
+            .min(height.saturating_sub(status_rows + hint_rows + live_min))
             .max(u16::from(height > 0));
         let borders = u16::from(decorated) * 2;
         let spacer = u16::from(decorated);
@@ -324,10 +324,17 @@ impl App {
         let pending_rows = u16::try_from(count)
             .unwrap_or(u16::MAX)
             .min(3)
-            .min(available.saturating_sub(transcript_rows));
+            .min(available.saturating_sub(live_min));
+        let live_rows = available - pending_rows;
+        let menu_rows = if menu.is_empty() {
+            0
+        } else {
+            live_rows.min(1 + u16::try_from(menu.len()).unwrap_or(u16::MAX).min(8))
+        };
         let mut y = frame.area().y + top_rows;
-        let [live, _, pending, composer, status, hints] = [
-            available - pending_rows,
+        let [live, suggestions, _, pending, composer, status, hints] = [
+            live_rows - menu_rows,
+            menu_rows,
             spacer,
             pending_rows,
             draft_rows + borders,
@@ -343,7 +350,10 @@ impl App {
             y += height;
             area
         });
-        let hint_context = self.draw_live(frame, live);
+        self.draw_live(frame, live);
+        if suggestions.height > 0 {
+            self.draw_suggestions(frame, suggestions, menu, hint_context);
+        }
 
         frame.render_widget(
             Paragraph::new(self.pending_lines(pending.width, pending.height)),
@@ -496,18 +506,19 @@ impl App {
         let right_width: usize = right_spans.iter().map(Span::width).sum();
 
         let version = concat!(" ", env!("CARGO_PKG_VERSION"));
-        let mut left_len: usize = left.iter().map(Span::width).sum();
-        if left_len + version.len() + 2 + right_width <= width {
-            left.push(Span::styled(version, t.style(Ink::Secondary)));
-            left_len += version.len();
-        }
         let dir = &*self.directory;
-        if !dir.is_empty() {
-            let dir_badge_len = 3 + text_width(dir);
-            if left_len + dir_badge_len + 2 + right_width <= width {
-                left.push(Span::styled(" · ", t.style(Ink::Decoration)));
-                left.push(Span::styled(dir.to_owned(), t.style(Ink::Secondary)));
-            }
+        let mut room = width.saturating_sub(usize::from(logo_area.width) + 2 + right_width);
+        let dir_width = 3 + text_width(dir);
+        let show_dir = !dir.is_empty() && dir_width <= room;
+        if show_dir {
+            room -= dir_width;
+        }
+        if version.len() <= room {
+            left.push(Span::styled(version, t.style(Ink::Secondary)));
+        }
+        if show_dir {
+            left.push(Span::styled(" · ", t.style(Ink::Decoration)));
+            left.push(Span::styled(dir.to_owned(), t.style(Ink::Secondary)));
         }
         let left = Line::from(left);
         let left_w = u16::try_from(left.width())
@@ -753,13 +764,21 @@ impl App {
     fn hint_line(&self, width: usize, context: HintContext, has_agents: bool) -> Line<'static> {
         let interrupt = if width < 8 {
             ("Esc", "")
-        } else if width < 30 {
+        } else if width < 39 {
             ("Esc", "stop")
         } else {
             ("Esc", "interrupt")
         };
         let main = self.active.surface.is_none();
         let slash = ("/", "commands");
+        let empty = self.active.drafts.composer.is_empty();
+        let draft_hint = if empty {
+            ("Ctrl+O", "details")
+        } else {
+            ("Ctrl+J", "newline")
+        };
+        let attach = self.attachment_path().is_some();
+        let submit = ("Enter", if attach { "attach" } else { "send" });
         let units: &[(&str, &str)] = match context {
             HintContext::Mention => &[("Esc", "dismiss"), ("Enter/Tab", "complete")],
             HintContext::Skill if self.active.turn.is_some() => &[
@@ -774,46 +793,37 @@ impl App {
                 ("Enter", "command"),
                 ("Tab", "complete"),
             ],
-            HintContext::Slash if self.active.turn.is_some() && width < 40 => &[
-                interrupt,
-                ("Tab", "run"),
-                ("Enter", "run"),
-                ("↑/↓", "select"),
-            ],
             HintContext::Slash if self.active.turn.is_some() => {
-                &[interrupt, ("Enter/Tab", "run command"), ("↑/↓", "select")]
+                &[interrupt, ("Enter/Tab", "choose"), ("↑↓", "move")]
             }
-            HintContext::Slash if width < 24 => {
-                &[("Tab", "run"), ("Enter", "run"), ("↑/↓", "select")]
-            }
-            HintContext::Slash => &[("Enter/Tab", "run command"), ("↑/↓", "select")],
+            HintContext::Slash => &[("Enter/Tab", "choose"), ("↑↓", "move")],
             HintContext::Command if self.active.turn.is_some() => &[
                 interrupt,
                 ("Enter", "command"),
-                ("Tab", "queue"),
-                ("Ctrl+O", "details"),
+                ("Tab", if attach { "attach" } else { "queue" }),
             ],
-            HintContext::Command => &[("Enter", "command"), ("Ctrl+O", "details")],
-            HintContext::Normal
-                if self.active.drafts.composer.is_empty() && self.active.drafts.has_pending() =>
-            {
+            HintContext::Command => &[("Enter", "command")],
+            HintContext::Normal if empty && self.active.drafts.has_pending() => {
                 if self.active.turn.is_some() {
-                    &[interrupt, ("↑", "edit pending"), ("Ctrl+O", "details")]
+                    &[interrupt, ("↑", "edit pending"), draft_hint]
                 } else {
-                    &[("↑", "edit pending"), slash, ("Ctrl+O", "details")]
+                    &[("↑", "edit pending"), slash, draft_hint]
                 }
             }
-            HintContext::Normal | HintContext::SwarmPrompt if self.active.turn.is_some() => &[
-                interrupt,
-                ("Enter", "steer"),
-                ("Tab", "queue"),
-                ("Ctrl+O", "details"),
-            ],
-            HintContext::SwarmPrompt => &[("Enter", "send"), ("Ctrl+O", "details")],
-            HintContext::Normal if self.active.scrollback.in_history() => {
-                &[("Ctrl+End", "latest"), slash, ("Ctrl+O", "details")]
+            HintContext::Normal | HintContext::SwarmPrompt if self.active.turn.is_some() => {
+                if attach {
+                    &[interrupt, ("Enter/Tab", "attach"), draft_hint]
+                } else {
+                    &[interrupt, ("Enter", "steer"), ("Tab", "queue"), draft_hint]
+                }
             }
-            HintContext::Normal => &[slash, ("Ctrl+O", "details")],
+            HintContext::Normal if self.active.scrollback.in_history() => &[
+                ("Ctrl+End", "latest"),
+                if empty { slash } else { submit },
+                draft_hint,
+            ],
+            HintContext::Normal if empty => &[slash, ("@", "files"), draft_hint],
+            HintContext::Normal | HintContext::SwarmPrompt => &[submit, draft_hint],
         };
         let show_agents = has_agents
             && matches!(
@@ -899,37 +909,10 @@ impl App {
         lines
     }
 
-    fn draw_live(&mut self, frame: &mut Frame, area: Rect) -> HintContext {
-        let t = theme();
-        let find_mode = self.active.surface.is_none() && self.active.scrollback.search().in_mode();
-        let (menu, context) = if find_mode
-            || matches!(&self.active.surface, Some(Surface::Approval(answer)) if answer.answer.pending())
-        {
-            (Vec::new(), HintContext::Normal)
-        } else {
-            let inner_w = area.width.saturating_sub(4);
-            self.menu_rows(usize::from(inner_w.saturating_sub(2)))
-        };
-        let popup_title = match context {
-            HintContext::Mention | HintContext::SlashMention => "files",
-            HintContext::Skill => "skills",
-            _ => "commands",
-        };
-        let transcript_rows = u16::from(find_mode);
-        let menu_height = u16::try_from(menu.len() + 1)
-            .unwrap_or(u16::MAX)
-            .min(area.height.saturating_sub(transcript_rows))
-            .min(9);
-        let (conversation, menu_area) = if menu.is_empty() || menu_height == 0 {
-            (area, None)
-        } else {
-            let [conversation, menu_area] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(menu_height)])
-                    .areas(area);
-            (conversation, Some(menu_area))
-        };
+    fn draw_live(&mut self, frame: &mut Frame, conversation: Rect) {
         self.active.paint.conversation = conversation;
         let in_history = self.active.scrollback.in_history();
+        let find_mode = self.active.scrollback.search().in_mode();
         let history = self
             .active
             .scrollback
@@ -961,26 +944,45 @@ impl App {
                 );
             }
         }
-        let Some(menu_area) = menu_area else {
-            return context;
+    }
+
+    fn draw_suggestions(
+        &self,
+        frame: &mut Frame,
+        menu_area: Rect,
+        menu: Vec<Vec<Span<'static>>>,
+        context: HintContext,
+    ) {
+        let t = theme();
+        let popup_title = match context {
+            HintContext::Mention | HintContext::SlashMention => "files",
+            HintContext::Skill => "skills",
+            _ => "commands",
         };
         frame.render_widget(Clear, menu_area);
-        let [header_area, inner] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(menu_area);
-        let title_w = text_width(popup_title);
-        let rule_rest = usize::from(header_area.width).saturating_sub(title_w + 4);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("─ ", t.style(Ink::Decoration)),
-                Span::styled(popup_title, t.style(Ink::Brand).bold()),
-                Span::styled(
-                    format!(" {}", "─".repeat(rule_rest)),
-                    t.style(Ink::Decoration),
-                ),
-            ])),
-            header_area,
-        );
         let selected = self.active.drafts.menu.min(menu.len().saturating_sub(1));
+        let header = u16::from(menu_area.height > 1);
+        let [header_area, inner] =
+            Layout::vertical([Constraint::Length(header), Constraint::Fill(1)]).areas(menu_area);
+        let mut title = Line::from(vec![
+            Span::styled("─ ", t.style(Ink::Decoration)),
+            Span::styled(popup_title, t.style(Ink::Brand).bold()),
+        ]);
+        let mut room = usize::from(header_area.width).saturating_sub(title.width() + 1);
+        if menu.len() > usize::from(inner.height) {
+            let position = format!("  {}/{}", selected + 1, menu.len());
+            if position.len() <= room {
+                room -= position.len();
+                title
+                    .spans
+                    .push(Span::styled(position, t.style(Ink::Secondary)));
+            }
+        }
+        title.spans.push(Span::styled(
+            format!(" {}", "─".repeat(room)),
+            t.style(Ink::Decoration),
+        ));
+        frame.render_widget(title, header_area);
         let first = selected.saturating_sub(usize::from(inner.height).saturating_sub(1));
         let lines: Vec<_> = menu
             .into_iter()
@@ -1013,12 +1015,7 @@ impl App {
                 Line::from(row).style(row_style)
             })
             .collect();
-        let paragraph = Paragraph::new(lines);
-        let height = u16::try_from(paragraph.line_count(inner.width)).unwrap_or(u16::MAX);
-        let scroll = height.saturating_sub(inner.height);
-        frame.render_widget(paragraph.scroll((scroll, 0)), inner);
-
-        context
+        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn menu_rows(&self, width: usize) -> (Vec<Vec<Span<'static>>>, HintContext) {
@@ -1070,20 +1067,18 @@ impl App {
             );
         }
         let menu = self.menu();
-        let context = if menu.is_empty() {
-            prompt
-        } else {
-            match menu[self.active.drafts.menu.min(menu.len() - 1)] {
-                super::keys::Suggestion::Skill(_) => HintContext::Skill,
-                super::keys::Suggestion::Command(_) => HintContext::Slash,
-            }
+        if menu.is_empty() {
+            return (Vec::new(), prompt);
+        }
+        let context = match menu[self.active.drafts.menu.min(menu.len() - 1)] {
+            super::keys::Suggestion::Skill(_) => HintContext::Skill,
+            super::keys::Suggestion::Command(_) => HintContext::Slash,
         };
-        let name_width = menu
+        let name_width = super::keys::COMMANDS
             .iter()
-            .map(|item| text_width(item.label().0))
+            .map(|(_, name, _)| text_width(name))
             .max()
-            .unwrap_or(0)
-            .clamp(8, 24);
+            .unwrap_or_default();
         (
             menu.into_iter()
                 .map(|item| {

@@ -31,7 +31,7 @@ pub(in crate::tui) struct SessionPicker {
     inventory: Inventory,
     current: Option<String>,
     scope: Scope,
-    menu: Menu,
+    pub(super) menu: Menu,
     pub(super) confirm: Option<(String, Confirm)>,
 }
 impl SessionPicker {
@@ -89,25 +89,19 @@ impl SessionPicker {
     fn refresh(&mut self) {
         let all = self.scope == Scope::All;
         self.menu.clip_note_start = all;
-        self.menu.title = format!(
-            "{} a session · {}",
-            if self.purpose == Purpose::Resume {
-                "resume"
-            } else {
-                "delete"
-            },
-            if all {
-                "all directories"
-            } else {
-                "this directory"
-            }
-        );
+        self.menu.title = if self.purpose == Purpose::Resume {
+            "resume session"
+        } else {
+            "delete session"
+        }
+        .into();
+        self.menu.scope = Some(if all { "all dirs" } else { "this dir" });
+        self.menu.show_filter = true;
         self.menu.hints = &[
-            Hint::Rows("Enter", "choose"),
             Hint::Back("close"),
+            Hint::Rows("Enter", "choose"),
             Hint::Always("Tab", "scope"),
             Hint::Rows("↑↓", "move"),
-            Hint::Always("Type", "filter"),
         ];
         if self.missing_scope().is_some() {
             self.menu.feedback = "Loading sessions…".into();
@@ -193,16 +187,6 @@ impl SessionPicker {
             self.menu.select_key(&key);
         }
         keep
-    }
-    pub(super) fn menu(&self) -> &Menu {
-        &self.menu
-    }
-    pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
-        if self.confirm.is_some() {
-            Err("paste refused during confirmation")
-        } else {
-            self.menu.paste(text)
-        }
     }
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {
         if let Some(choice) = super::confirmation(&mut self.confirm, key, frame, Choice::Delete) {
@@ -308,17 +292,17 @@ mod tests {
         let key = |code| KeyEvent::new(code, Modifiers::NONE);
         let mut resume = SessionPicker::new(Purpose::Resume, Some("active".into()));
         resume.loaded(Scope::All, list.clone());
-        resume.paste("active").unwrap();
-        assert_eq!(resume.menu().selected_key(), None);
+        resume.menu.paste("active").unwrap();
+        assert_eq!(resume.menu.selected_key(), None);
         let mut delete = SessionPicker::new(Purpose::Delete, Some("active".into()));
         delete.loaded(Scope::All, list);
-        delete.paste("locked").unwrap();
-        assert_eq!(delete.menu().selected_key(), Some("locked"));
+        delete.menu.paste("locked").unwrap();
+        assert_eq!(delete.menu.selected_key(), Some("locked"));
         delete.key(key(KeyCode::Enter), None);
         assert!(delete.confirm.is_none());
         delete.key(key(KeyCode::Escape), None);
-        delete.paste("away").unwrap();
-        assert_eq!(delete.menu().selected_key(), None);
+        delete.menu.paste("away").unwrap();
+        assert_eq!(delete.menu.selected_key(), None);
         delete.key(key(KeyCode::Tab), None);
         delete.key(key(KeyCode::Enter), None);
         assert!(matches!(delete.confirm, Some((ref id, _)) if id == "away"));
@@ -344,11 +328,11 @@ mod tests {
         let key = |code| KeyEvent::new(code, Modifiers::NONE);
         let mut picker = SessionPicker::new(Purpose::Delete, None);
         assert_eq!(picker.missing_scope(), Some(Scope::Here));
-        picker.paste("abc").unwrap();
+        picker.menu.paste("abc").unwrap();
         let backend = ratatui::backend::TestBackend::new(60, 12);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| picker.menu().draw(frame, frame.area(), None))
+            .draw(|frame| picker.menu.draw(frame, frame.area(), None))
             .unwrap();
         let rendered: String = terminal
             .backend()
@@ -365,7 +349,7 @@ mod tests {
         picker.loaded(Scope::Here, vec![summary("h1", true), summary("h2", true)]);
         assert_eq!(picker.missing_scope(), None);
         picker.key(key(KeyCode::Down), None);
-        assert_eq!(picker.menu().selected_key(), Some("h2"));
+        assert_eq!(picker.menu.selected_key(), Some("h2"));
 
         picker.loaded(
             Scope::All,
@@ -375,7 +359,7 @@ mod tests {
                 summary("a1", false),
             ],
         );
-        assert_eq!(picker.menu().selected_key(), Some("h2"));
+        assert_eq!(picker.menu.selected_key(), Some("h2"));
         assert_eq!(picker.missing_scope(), None);
 
         let mut here_only = SessionPicker::new(Purpose::Delete, None);

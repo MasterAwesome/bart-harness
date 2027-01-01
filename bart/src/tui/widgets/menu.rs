@@ -45,6 +45,7 @@ pub(in crate::tui) struct Section {
     pub(in crate::tui) rows: Vec<Row>,
 }
 pub(in crate::tui) enum Hint {
+    Clear,
     Back(&'static str),
     Rows(&'static str, &'static str),
     Always(&'static str, &'static str),
@@ -54,6 +55,8 @@ pub(in crate::tui) struct Menu {
     pub(in crate::tui) title: String,
     pub(in crate::tui) sections: Vec<Section>,
     pub(in crate::tui) filter: String,
+    pub(in crate::tui) show_filter: bool,
+    pub(in crate::tui) scope: Option<&'static str>,
     pub(in crate::tui) feedback: String,
     pub(in crate::tui) body: Option<String>,
     pub(in crate::tui) hints: &'static [Hint],
@@ -192,6 +195,66 @@ impl Menu {
         }
         Outcome::Stay
     }
+    fn header(&self, pad: &str, width: usize) -> Line<'static> {
+        let t = theme();
+        let mut title_spans = vec![Span::raw(pad.to_owned())];
+        title_spans.extend(gradient_spans(
+            "▚▞",
+            t.color(Ink::Brand),
+            t.color(Ink::BrandAlt),
+            Style::new().bold(),
+        ));
+        title_spans.push(Span::raw(" "));
+        let room = width.saturating_sub(3);
+        let primary = t.style(Ink::Primary).bold();
+        let separator = Span::styled(" · ", t.style(Ink::Decoration));
+        if self.filter.is_empty() {
+            let scope = self.scope.filter(|label| text::width(label) + 6 <= room);
+            let available = room - scope.map_or(0, |label| text::width(label) + 3);
+            title_spans.push(Span::styled(
+                text::clip_end(&self.title, available),
+                primary,
+            ));
+            if let Some(label) = scope {
+                title_spans.push(separator.clone());
+                title_spans.push(Span::styled(label, primary));
+            }
+            let spare = available.saturating_sub(text::width(&self.title) + 3);
+            if self.show_filter
+                && let Some(prompt) = ["type to filter", "filter…"]
+                    .into_iter()
+                    .find(|s| text::width(s) <= spare)
+            {
+                title_spans.push(separator);
+                title_spans.push(Span::styled(prompt, t.style(Ink::Secondary)));
+            }
+        } else {
+            let (label, style) = match self.scope {
+                Some(label) => (label, primary),
+                None => ("filter", t.style(Ink::Secondary)),
+            };
+            let prefix = text::width(label) + 2;
+            let mut query_room = room;
+            if prefix < room {
+                query_room -= prefix;
+                let available = query_room.saturating_sub(3);
+                let reserve = text::width(&self.filter).min(available / 2);
+                if available - reserve >= 8 {
+                    let title = text::clip_end(&self.title, available - reserve);
+                    query_room = available - text::width(&title);
+                    title_spans.push(Span::styled(title, primary));
+                    title_spans.push(separator);
+                }
+                title_spans.push(Span::styled(label, style));
+                title_spans.push(Span::styled(": ", style));
+            }
+            title_spans.push(Span::styled(
+                text::clip_start(&self.filter, query_room),
+                t.style(Ink::Accent),
+            ));
+        }
+        Line::from(title_spans)
+    }
     pub(in crate::tui) fn draw(
         &self,
         frame: &mut Frame,
@@ -209,40 +272,7 @@ impl Menu {
         let content_w = width.saturating_sub(pad_x * 2);
         let pad_str = " ".repeat(pad_x);
 
-        let mut title_spans = vec![Span::raw(pad_str.clone())];
-        title_spans.extend(gradient_spans(
-            "▚▞",
-            t.color(Ink::Brand),
-            t.color(Ink::BrandAlt),
-            Style::new().bold(),
-        ));
-        title_spans.push(Span::raw(" "));
-        let title_room = content_w.saturating_sub(3);
-        if self.filter.is_empty() {
-            title_spans.push(Span::styled(
-                text::clip_end(&self.title, title_room),
-                t.style(Ink::Primary).bold(),
-            ));
-        } else {
-            let full = format!("{} · filter: {}", self.title, self.filter);
-            if text::width(&full) <= title_room {
-                title_spans.push(Span::styled(
-                    self.title.clone(),
-                    t.style(Ink::Primary).bold(),
-                ));
-                title_spans.push(Span::styled(" · ", t.style(Ink::Decoration)));
-                title_spans.push(Span::styled(
-                    format!("filter: {}", self.filter),
-                    t.style(Ink::Accent),
-                ));
-            } else {
-                title_spans.push(Span::styled(
-                    text::clip_end(&full, title_room),
-                    t.style(Ink::Primary).bold(),
-                ));
-            }
-        }
-        let mut lines = vec![Line::from(title_spans)];
+        let mut lines = vec![self.header(&pad_str, content_w)];
         if ruled {
             lines.push(Line::styled("─".repeat(width), t.style(Ink::Decoration)));
         }
@@ -457,16 +487,11 @@ impl Menu {
         }
         let selected = self.selected_row().is_some();
         if height > 1 {
+            let filtered = !self.filter.is_empty();
             let hints = self.hints.iter().filter_map(|hint| match *hint {
+                Hint::Clear => filtered.then_some(("Esc", "clear")),
+                Hint::Back(action) => Some(("Esc", if filtered { "clear" } else { action })),
                 Hint::Rows(key, action) => selected.then_some((key, action)),
-                Hint::Back(action) => Some((
-                    "Esc",
-                    if self.filter.is_empty() {
-                        action
-                    } else {
-                        "clear"
-                    },
-                )),
                 Hint::Always(key, action) => Some((key, action)),
             });
             let mut spans = vec![Span::raw(pad_str)];

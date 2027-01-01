@@ -930,7 +930,7 @@ impl SettingsPicker {
                 self.menu.paste(text)
             }
             Interaction::Routing(picker) => picker.paste(text),
-            Interaction::Confirming(..) => Err("paste refused during confirmation"),
+            Interaction::Confirming(..) => Err(super::CONFIRM_PASTE_ERROR),
             Interaction::Interpreter(input, pending) => {
                 if pending.is_some()
                     || text.chars().any(char::is_control)
@@ -1013,42 +1013,39 @@ impl SettingsPicker {
             .menu
             .selected_row()
             .is_some_and(|row| row.state == RowState::Ready);
+        self.menu.show_filter = matches!(self.mode, Interaction::Browsing);
         self.menu.hints = match self.menu.selected_key() {
             _ if matches!(self.mode, Interaction::Interpreter(..)) => &[],
-            _ if !ready => &[
-                Hint::Back("back"),
-                Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
-            ],
+            _ if !ready => &[Hint::Back("back"), Hint::Rows("↑↓", "move")],
             Some(CAPABILITIES) => &[
-                Hint::Rows("Enter", "expand/collapse"),
                 Hint::Back("back"),
+                Hint::Rows("Enter", "expand/collapse"),
                 Hint::Rows("↑↓", "move"),
             ],
             Some(RETRY_MCP) => &[
-                Hint::Rows("Enter", "retry"),
                 Hint::Back("back"),
+                Hint::Rows("Enter", "retry"),
                 Hint::Rows("↑↓", "move"),
             ],
-            Some(name) if Toggle::find(&self.preferences, name).is_some() => &[
-                Hint::Rows("Space/Enter", "toggle"),
-                Hint::Always("Type", "filter"),
-                Hint::Back("back"),
-            ],
-            Some(PYTHON) if matches!(self.preferences.python, Python::Custom(_)) => {
-                &[Hint::Rows("Enter", "edit path"), Hint::Rows("←→", "switch")]
+            Some(name) if Toggle::find(&self.preferences, name).is_some() => {
+                &[Hint::Back("back"), Hint::Rows("Enter", "toggle")]
             }
+            Some(PYTHON) if matches!(self.preferences.python, Python::Custom(_)) => &[
+                Hint::Back("back"),
+                Hint::Rows("Enter", "edit path"),
+                Hint::Rows("←→", "switch"),
+            ],
             Some(CONTEXT) if matches!(self.mode, Interaction::Editing(_)) => &[
-                Hint::Rows("Enter", "save tokens"),
                 Hint::Always("Esc", "cancel"),
+                Hint::Rows("Enter", "save tokens"),
             ],
             Some(CONTEXT)
                 if self.setup == Some(Setup::Window) || self.custom_window().is_some() =>
             {
                 &[
-                    Hint::Rows("Enter", "edit tokens"),
-                    Hint::Rows("←→", "switch"),
                     Hint::Back("back"),
+                    Hint::Rows("Enter", "edit"),
+                    Hint::Rows("←→", "switch"),
                 ]
             }
             Some(CONTEXT) => &[
@@ -1061,28 +1058,27 @@ impl SettingsPicker {
                     || self.preferences.permissions.approval.mode() == Mode::Auto =>
             {
                 &[
-                    Hint::Rows("Enter", "configure auto"),
-                    Hint::Rows("←→", "mode"),
                     Hint::Back("back"),
+                    Hint::Rows("Enter", "set up auto"),
+                    Hint::Rows("←→", "mode"),
                     Hint::Rows("↑↓", "move"),
                 ]
             }
             Some("Approval") => &[
-                Hint::Rows("←→", "mode"),
                 Hint::Back("back"),
+                Hint::Rows("←→", "mode"),
                 Hint::Rows("↑↓", "move"),
             ],
             Some(label) if tool_route(label).is_some() => &[
-                Hint::Rows("Enter", "configure"),
-                Hint::Rows("←→", "switch"),
                 Hint::Back("back"),
+                Hint::Rows("Enter", "set up"),
+                Hint::Rows("←→", "switch"),
                 Hint::Rows("↑↓", "move"),
             ],
             _ => &[
-                Hint::Rows("←→", "change"),
                 Hint::Back("back"),
+                Hint::Rows("←→", "change"),
                 Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
             ],
         };
     }

@@ -93,6 +93,13 @@ struct Call {
 pub(super) struct DetailSequence(usize);
 
 impl DetailSequence {
+    fn find_mut(self, details: &mut [Detail]) -> Option<&mut Detail> {
+        details
+            .iter_mut()
+            .rev()
+            .find(|detail| detail.sequence == self)
+    }
+
     fn take_next(&mut self) -> Self {
         let current = *self;
         self.0 += 1;
@@ -574,11 +581,7 @@ impl Transcript {
             .iter()
             .rev()
             .find(|call| call.id == review.call_id())
-            && let Some(detail) = self
-                .details
-                .iter_mut()
-                .rev()
-                .find(|detail| detail.sequence == call.detail)
+            && let Some(detail) = call.detail.find_mut(&mut self.details)
         {
             detail.review = Some(Clean::new(&crate::approval::review_line(review)));
         }
@@ -634,12 +637,7 @@ impl Transcript {
                     hunks: Clean::diff(&diff.hunks),
                 })
                 .collect();
-            if let Some(detail) = self
-                .details
-                .iter_mut()
-                .rev()
-                .find(|detail| detail.sequence == call.detail)
-            {
+            if let Some(detail) = call.detail.find_mut(&mut self.details) {
                 detail.highlights.clear();
                 detail.output = output;
                 for diff in &call.diffs {
@@ -860,11 +858,7 @@ impl Transcript {
         if !self.calls.is_empty() {
             for call in &mut self.calls {
                 if call.result.is_none()
-                    && let Some(detail) = self
-                        .details
-                        .iter_mut()
-                        .rev()
-                        .find(|detail| detail.sequence == call.detail)
+                    && let Some(detail) = call.detail.find_mut(&mut self.details)
                 {
                     detail.output = Clean::literal("interrupted; effects unknown");
                 }
@@ -961,13 +955,7 @@ impl Transcript {
             });
             (sequence, crate::terminal_text::Display::default())
         });
-        let sequence = *sequence;
-        if let Some(detail) = self
-            .details
-            .iter_mut()
-            .rev()
-            .find(|detail| detail.sequence == sequence)
-        {
+        if let Some(detail) = sequence.find_mut(&mut self.details) {
             detail.output.append(delta, filter);
         }
         self.bound_details();

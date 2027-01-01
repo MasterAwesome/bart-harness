@@ -246,7 +246,7 @@ impl Search {
             Style::new(),
         );
         let reserve = hints.width() + usize::from(!hints.spans.is_empty());
-        let mut spans = vec![
+        let spans = vec![
             Span::raw(lead),
             Span::raw(text::clip_start(
                 &self.query,
@@ -254,16 +254,7 @@ impl Search {
             )),
             Span::styled(" ", Style::new().reversed()),
         ];
-        if !hints.spans.is_empty() {
-            spans.push(Span::raw(" "));
-            spans.extend(
-                hints
-                    .spans
-                    .into_iter()
-                    .map(|span| span.style(super::theme().style(Ink::Secondary))),
-            );
-        }
-        Some(Line::from(spans))
+        Some(with_hints(spans, " ", hints))
     }
 
     pub(super) fn nav_line(&self, width: u16) -> Option<Line<'static>> {
@@ -289,21 +280,25 @@ impl Search {
             remaining,
             Style::new(),
         );
-        let mut spans = vec![Span::styled(
+        let spans = vec![Span::styled(
             lead,
             Style::new().fg(brand()).add_modifier(Modifier::BOLD),
         )];
-        if !hints.spans.is_empty() {
-            spans.push(Span::raw("  "));
-            spans.extend(
-                hints
-                    .spans
-                    .into_iter()
-                    .map(|span| span.style(super::theme().style(Ink::Secondary))),
-            );
-        }
-        Some(Line::from(spans))
+        Some(with_hints(spans, "  ", hints))
     }
+}
+
+fn with_hints(
+    mut spans: Vec<Span<'static>>,
+    gap: &'static str,
+    hints: Line<'static>,
+) -> Line<'static> {
+    if !hints.spans.is_empty() {
+        spans.push(Span::raw(gap));
+        let style = super::theme().style(Ink::Secondary);
+        spans.extend(hints.spans.into_iter().map(|span| span.style(style)));
+    }
+    Line::from(spans)
 }
 
 fn offset_index(index: usize, count: usize, delta: isize) -> usize {

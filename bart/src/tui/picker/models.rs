@@ -602,14 +602,15 @@ impl ModelPicker {
             } => error.to_string(),
             _ => String::new(),
         };
+        self.menu.show_filter = false;
         self.menu.hints = match &self.stage {
             Stage::SigningIn(_, Some(_)) => &[
-                Hint::Always("c", "copy link"),
                 Hint::Always("Esc", "cancel"),
+                Hint::Always("c", "copy link"),
             ],
             Stage::SigningIn(_, None) => &[Hint::Always("Esc", "cancel")],
             Stage::Voices(renderer, _) if renderer.voices.is_empty() => {
-                &[Hint::Always("Enter", "save"), Hint::Back("back")]
+                &[Hint::Back("back"), Hint::Always("Enter", "save")]
             }
             Stage::Models {
                 models: Models::Failed(_),
@@ -617,12 +618,12 @@ impl ModelPicker {
             } if !self.menu.filter.is_empty()
                 && matches!(self.route, Some(Route::Generator(_))) =>
             {
-                &[Hint::Rows("Enter", "choose"), Hint::Back("back")]
+                &[Hint::Back("back"), Hint::Rows("Enter", "choose")]
             }
             Stage::Models {
                 models: Models::Failed(_),
                 ..
-            } => &[Hint::Rows("Enter", "retry"), Hint::Back("back")],
+            } => &[Hint::Back("back"), Hint::Rows("Enter", "retry")],
             Stage::Models {
                 models: Models::Loading,
                 ..
@@ -631,19 +632,24 @@ impl ModelPicker {
                 models: Models::Ready(models),
                 ..
             } if !models.manual && models.listed.is_empty() => {
-                &[Hint::Rows("Enter", "choose"), Hint::Back("back")]
+                &[Hint::Back("back"), Hint::Rows("Enter", "choose")]
             }
-            Stage::Providers if !self.cancellable => &[
-                Hint::Rows("Enter", "choose"),
-                Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
-            ],
-            _ => &[
-                Hint::Rows("Enter", "choose"),
-                Hint::Back("back"),
-                Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
-            ],
+            _ => {
+                self.menu.show_filter = true;
+                if matches!(self.stage, Stage::Providers) && !self.cancellable {
+                    &[
+                        Hint::Clear,
+                        Hint::Rows("Enter", "choose"),
+                        Hint::Rows("↑↓", "move"),
+                    ]
+                } else {
+                    &[
+                        Hint::Back("back"),
+                        Hint::Rows("Enter", "choose"),
+                        Hint::Rows("↑↓", "move"),
+                    ]
+                }
+            }
         };
         self.menu.set_sections(vec![Section {
             title: Clean::default(),

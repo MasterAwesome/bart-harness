@@ -10,18 +10,18 @@ use crate::tui::{
 use std::sync::Arc;
 use termina::event::KeyEvent;
 pub(in crate::tui) struct RewindPicker {
-    menu: Menu,
+    pub(super) menu: Menu,
     pub(super) confirm: Option<(usize, Confirm)>,
 }
 impl RewindPicker {
     pub(super) fn new(messages: Vec<(usize, Arc<str>)>) -> Self {
         let mut menu = Menu::default();
         menu.title = "Rewind targets".into();
+        menu.show_filter = true;
         menu.hints = &[
-            Hint::Rows("Enter", "review"),
             Hint::Back("close"),
+            Hint::Rows("Enter", "review"),
             Hint::Rows("↑↓", "move"),
-            Hint::Always("Type", "filter"),
         ];
         menu.set_sections(vec![Section {
             title: Default::default(),
@@ -38,16 +38,6 @@ impl RewindPicker {
         Self {
             menu,
             confirm: None,
-        }
-    }
-    pub(super) fn menu(&self) -> &Menu {
-        &self.menu
-    }
-    pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
-        if self.confirm.is_some() {
-            Err("paste refused during confirmation")
-        } else {
-            self.menu.paste(text)
         }
     }
     pub(super) fn key(&mut self, key: KeyEvent, frame: Option<FrameStamp>) -> Choice {

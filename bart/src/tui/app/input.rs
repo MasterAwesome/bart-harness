@@ -1,6 +1,18 @@
 use super::*;
 
 impl App {
+    pub(super) fn attachment_path(&self) -> Option<&str> {
+        self.active
+            .drafts
+            .composer
+            .text()
+            .rsplit('\n')
+            .next()?
+            .strip_prefix("/attach ")
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    }
+
     pub(super) fn prepare_or_commit(&mut self, delivery: Delivery) {
         if self.active.switching == Switching::Cancelling {
             self.set_status(
@@ -20,18 +32,7 @@ impl App {
             self.set_status(StatusKind::Info, INPUT_FULL);
             return;
         }
-        if let Some(path) = self
-            .active
-            .drafts
-            .composer
-            .text()
-            .rsplit('\n')
-            .next()
-            .and_then(|line| line.strip_prefix("/attach "))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-        {
+        if let Some(path) = self.attachment_path().map(PathBuf::from) {
             self.active.drafts.composer.remove_last_line();
             self.start_task(Task::Attach(path));
             return;

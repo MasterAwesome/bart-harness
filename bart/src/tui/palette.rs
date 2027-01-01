@@ -97,15 +97,8 @@ impl Theme {
         code: Color::Cyan,
         keyword: Color::Blue,
         literal: Color::Yellow,
-        text: Color::Reset,
         border: Color::DarkGray,
-        surface: Color::Reset,
-        surface_hi: Color::Reset,
-        band: Color::Reset,
-        muted: Color::Reset,
-        added: Color::Reset,
-        removed: Color::Reset,
-        truecolor: false,
+        ..Self::MONO
     };
 
     pub(super) const MONO: Self = Self {

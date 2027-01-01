@@ -6,20 +6,11 @@ impl Transcript {
     }
 
     pub(super) fn start_compaction(&mut self) {
-        let sequence = self.next_detail.take_next();
-        let order_hint = self.latest_order_hint();
-        self.details.push(Detail {
-            kind: DetailKind::Compaction { running: true },
-            sequence,
-            live_run_id: None,
-            order_hint,
-            title: Clean::literal("Compaction · waiting"),
-            review: None,
-            code: Clean::default(),
-            output: Clean::default(),
-            highlights: Vec::new(),
-        });
-        self.compaction = Some(sequence);
+        self.compaction = Some(self.push_note(
+            DetailKind::Compaction { running: true },
+            Clean::literal("Compaction · waiting"),
+            Clean::default(),
+        ));
         let mut held: usize = self.details.iter().map(Detail::bytes).sum();
         let mut removed = 0;
         while removed + 1 < self.details.len()
@@ -33,22 +24,12 @@ impl Transcript {
     }
 
     pub(super) fn compaction_detail(&mut self) -> Option<&mut Detail> {
-        let sequence = self.compaction?;
-        self.details
-            .iter_mut()
-            .rev()
-            .find(|detail| detail.sequence == sequence)
+        self.compaction?.find_mut(&mut self.details)
     }
 
     pub(super) fn finish_compaction(&mut self, status: &str) -> Option<DetailSequence> {
-        let sequence = self.compaction.take();
-        if let Some(sequence) = sequence
-            && let Some(detail) = self
-                .details
-                .iter_mut()
-                .rev()
-                .find(|detail| detail.sequence == sequence)
-        {
+        let sequence = self.compaction.take()?;
+        if let Some(detail) = sequence.find_mut(&mut self.details) {
             detail.title = if status == "completed" {
                 Clean::literal("Compaction summary")
             } else {
@@ -58,36 +39,38 @@ impl Transcript {
                 *running = false;
             }
         }
-        sequence
+        Some(sequence)
     }
 
     pub(in crate::tui) fn compaction_note(&mut self, output: &str) -> DetailSequence {
-        let sequence = self.note("Compaction summary", output);
-        if let Some(detail) = self
-            .details
-            .last_mut()
-            .filter(|detail| detail.sequence == sequence)
-        {
-            detail.kind = DetailKind::Compaction { running: false };
-        }
+        let sequence = self.push_note(
+            DetailKind::Compaction { running: false },
+            Clean::literal("Compaction summary"),
+            Clean::new(output),
+        );
+        self.bound_details();
         sequence
     }
 
     pub(in crate::tui) fn note(&mut self, title: &str, output: &str) -> DetailSequence {
-        let order_hint = self.latest_order_hint();
+        let sequence = self.push_note(DetailKind::Note, Clean::new(title), Clean::new(output));
+        self.bound_details();
+        sequence
+    }
+
+    fn push_note(&mut self, kind: DetailKind, title: Clean, output: Clean) -> DetailSequence {
         let sequence = self.next_detail.take_next();
         self.details.push(Detail {
-            kind: DetailKind::Note,
+            kind,
             sequence,
             live_run_id: None,
-            order_hint,
-            title: Clean::new(title),
+            order_hint: self.latest_order_hint(),
+            title,
             review: None,
             code: Clean::default(),
-            output: Clean::new(output),
+            output,
             highlights: Vec::new(),
         });
-        self.bound_details();
         sequence
     }
 
@@ -133,23 +116,16 @@ impl Transcript {
             self.details.remove(index);
             self.ui_notices_omitted = true;
         }
-        let order_hint = self.latest_order_hint();
-        self.details.push(Detail {
-            kind: DetailKind::UiNotice {
+        self.push_note(
+            DetailKind::UiNotice {
                 kind,
                 repeats: 1,
                 truncated,
                 older_omitted: false,
             },
-            sequence: self.next_detail.take_next(),
-            live_run_id: None,
-            order_hint,
-            title: Clean::literal("UI notice"),
-            review: None,
-            code: Clean::default(),
+            Clean::literal("UI notice"),
             output,
-            highlights: Vec::new(),
-        });
+        );
         self.bound_details();
         self.label_ui_omission();
     }

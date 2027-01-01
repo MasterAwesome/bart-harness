@@ -22,46 +22,22 @@ pub(super) enum Slash {
     Quit,
 }
 pub(super) const COMMANDS: [(Slash, &str, &str); 16] = [
-    (Slash::Attach, "attach", "attach a file (/attach PATH)"),
+    (Slash::Attach, "attach", "attach a file: /attach PATH"),
     (Slash::New, "new", "start a new session"),
-    (Slash::Fork, "fork", "branch this session into a new one"),
-    (Slash::Rename, "rename", "name this session"),
+    (Slash::Fork, "fork", "branch this session"),
+    (Slash::Rename, "rename", "name session: /rename NAME"),
     (Slash::Resume, "resume", "continue an earlier session"),
     (Slash::Delete, "delete", "delete a session"),
     (Slash::Settings, "settings", "change Bart preferences"),
-    (Slash::Model, "model", "choose the provider and model"),
-    (Slash::Effort, "effort", "choose the reasoning effort"),
-    (
-        Slash::Copy,
-        "copy",
-        "copy an answer as markdown (/copy [N])",
-    ),
-    (
-        Slash::Mcps,
-        "mcps",
-        "MCP servers and their tools; enable or disable one",
-    ),
-    (
-        Slash::Compact,
-        "compact",
-        "compact context and retain Python state",
-    ),
-    (
-        Slash::Rewind,
-        "rewind",
-        "remove a message you sent, and what followed it",
-    ),
-    (
-        Slash::Agents,
-        "agents",
-        "show agents, swarm boards and transcripts",
-    ),
-    (
-        Slash::Swarm,
-        "swarm",
-        "coordinate agents on a shared board (/swarm PROMPT)",
-    ),
-    (Slash::Quit, "quit", "leave bart"),
+    (Slash::Model, "model", "choose provider and model"),
+    (Slash::Effort, "effort", "set reasoning effort"),
+    (Slash::Copy, "copy", "copy answer: /copy [N]"),
+    (Slash::Mcps, "mcps", "manage MCP servers"),
+    (Slash::Compact, "compact", "condense; keep Python state"),
+    (Slash::Rewind, "rewind", "delete message and the rest"),
+    (Slash::Agents, "agents", "view agents & swarm boards"),
+    (Slash::Swarm, "swarm", "team task: /swarm PROMPT"),
+    (Slash::Quit, "quit", "exit Bart"),
 ];
 
 #[derive(Clone, Copy)]

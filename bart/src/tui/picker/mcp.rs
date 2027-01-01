@@ -8,7 +8,7 @@ use termina::event::{KeyCode, KeyEvent};
 pub(in crate::tui) struct McpPicker {
     registry: Arc<Registry>,
     server: Option<String>,
-    menu: Menu,
+    pub(super) menu: Menu,
 }
 impl McpPicker {
     pub(super) fn new(registry: Arc<Registry>) -> Self {
@@ -22,20 +22,16 @@ impl McpPicker {
     }
     pub(super) fn refresh(&mut self) {
         self.menu.title = self.server.clone().unwrap_or_else(|| "MCP servers".into());
+        self.menu.show_filter = true;
         self.menu.hints = if self.server.is_none() {
             &[
-                Hint::Rows("Enter", "view"),
                 Hint::Back("close"),
+                Hint::Rows("Enter", "view"),
                 Hint::Rows("Space", "toggle"),
                 Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
             ]
         } else {
-            &[
-                Hint::Back("back"),
-                Hint::Rows("↑↓", "move"),
-                Hint::Always("Type", "filter"),
-            ]
+            &[Hint::Back("back"), Hint::Rows("↑↓", "move")]
         };
         self.menu.feedback.clear();
         let rows = if let Some(server) = &self.server {
@@ -88,12 +84,6 @@ impl McpPicker {
             title: Default::default(),
             rows,
         }]);
-    }
-    pub(super) fn menu(&self) -> &Menu {
-        &self.menu
-    }
-    pub(super) fn paste(&mut self, text: &str) -> Result<(), &'static str> {
-        self.menu.paste(text)
     }
     pub(super) fn key(&mut self, key: KeyEvent) -> Choice {
         if key.code == KeyCode::Char(' ') && self.server.is_none() {
